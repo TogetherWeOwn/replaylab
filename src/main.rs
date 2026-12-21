@@ -6,11 +6,25 @@ use std::{
     path::{Path, PathBuf},
 };
 mod capture;
+mod collect;
 mod dataset;
+mod fetch;
 mod geo;
+mod ingest;
 mod install;
+mod inventory;
+mod locations;
+mod npc;
 mod plan;
+mod preview;
+mod proof;
+mod propose;
+mod quality;
+mod readout;
 mod replay;
+mod review;
+mod roster;
+mod screen;
 fn write(p: &Path, v: &impl Serialize) -> Result<()> {
     fs::write(p, serde_json::to_vec_pretty(v)?)?;
     Ok(())
@@ -29,16 +43,46 @@ struct Args {
 #[derive(Subcommand)]
 enum Action {
     Doctor,
+    /// Hold complete low-support training scenes and preserve fixed evaluation.
+    Screen(screen::Screen),
+    /// Print the currently released hero IDs and display names.
+    Roster,
+    /// Initialize the local hero order using a previous classes.json. Never renumber.
+    PinClasses {
+        seed: PathBuf,
+    },
+    /// Download and index recent completed public replays into the local library.
+    Fetch(fetch::Fetch),
+    /// Rank unused recordings by training gaps and create a bounded review queue.
+    Collect(collect::Collect),
     Filter {
         classes: PathBuf,
         #[arg(long, value_delimiter = ',')]
         exclude: Vec<u32>,
     },
     Capture(capture::Capture),
+    /// Read exact clocks from the game console. Optionally propose/verify a fly step.
+    Readout(readout::Readout),
+    /// Verify a local sheet of raw console pairs, scene margins and photographs.
+    VerifyFrames(proof::VerifyFrames),
+    /// Import observations from a collection into separate pending folders.
+    Ingest(ingest::Ingest),
+    /// Suggest a hero box for review from a matching later background.
+    Propose(propose::Propose),
+    /// Require explicit whole-frame review of verified fly captures.
+    Review(review::Review),
     Pairs {
         frames: PathBuf,
         clean: PathBuf,
         out: PathBuf,
+    },
+    /// Verify a dataset written by this version and print coverage JSON.
+    Stats {
+        dataset: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        min_train_images: usize,
+        #[arg(long, default_value_t = 0)]
+        min_train_groups: usize,
     },
     Export {
         manifest: PathBuf,
@@ -48,16 +92,28 @@ enum Action {
         /// Diagnostic export with a single 'hero' class. Original identities stay in the audit.
         #[arg(long)]
         pool_heroes: bool,
+        #[command(flatten)]
+        report: quality::Options,
     },
+    /// Rank clean free-camera review opportunities for specific classes or coverage gaps.
+    Scout(plan::scout::Scout),
+    /// Check fixed NPC locations using independent same-build replays.
+    Locations(locations::Locations),
     Plan {
         index: PathBuf,
         out: PathBuf,
         #[arg(long)]
         hero: Option<u32>,
+        /// Filter an index built with --npcs to one team or neutral class.
+        #[arg(long, conflicts_with = "hero")]
+        unit: Option<String>,
         #[arg(long, default_value_t = 2)]
         fly: u32,
     },
     Index {
+        /// Resolve unit roles from this game's installed definitions for NPC views.
+        #[arg(long)]
+        npcs: bool,
         input: PathBuf,
         out: PathBuf,
         #[arg(long, value_delimiter = ',')]
@@ -89,26 +145,77 @@ fn main() -> Result<()> {
     let cmd = Args::parse().command;
     let dir = home()?;
     match cmd {
+        Action::Screen(a) => screen::run(a)?,
+        Action::Collect(a) => collect::run(&dir, a)?,
+        Action::Fetch(a) => fetch::run(&dir, a)?,
         Action::Index {
             input,
             out,
             ticks,
             stride,
-        } => replay::run(&input, &out, ticks, stride, install::identity()?.1.client)?,
+            npcs,
+        } => {
+            if npcs {
+                let reg = npc::Catalog::current(&dir)?;
+                replay::run_with_units(&input, &out, ticks, stride, reg.source.client, Some(reg))?;
+            } else {
+                replay::run(&input, &out, ticks, stride, install::identity()?.1.client)?
+            }
+        }
+        Action::Locations(a) => locations::run(&dir, a)?,
+        Action::Scout(a) => plan::scout::run(&dir, a)?,
         Action::Plan {
             index,
             out,
             hero,
             fly,
-        } => plan::run(&dir, &index, &out, hero, fly)?,
+            unit,
+        } => plan::run(&dir, &index, &out, hero, fly, unit.as_deref())?,
         Action::Pairs { frames, clean, out } => dataset::pairs(&frames, &clean, &out)?,
         Action::Export {
             manifest,
             out,
             size,
             pool_heroes,
-        } => dataset::export(&manifest, &out, size, pool_heroes)?,
+            mut report,
+        } => {
+            let mut r = roster::Roster::current(&dir)?;
+            r.pin(&dir, None)?;
+            report.roster = Some(r);
+            dataset::export(&manifest, &out, size, pool_heroes, &report)?
+        }
+        Action::PinClasses { seed } => {
+            let mut roster = roster::Roster::current(&dir)?;
+            roster.pin(&dir, Some(&seed))?;
+            println!("Pinned {} hero identities", roster.order.len());
+        }
+        Action::Roster => println!(
+            "{}",
+            serde_json::to_string_pretty(&roster::Roster::current(&dir)?)?
+        ),
+        Action::Stats {
+            dataset,
+            min_train_images,
+            min_train_groups,
+        } => quality::inspect(
+            &dataset,
+            &quality::Options {
+                stats: true,
+                preview: false,
+                min_train_images,
+                min_train_groups,
+                roster: None,
+                npcs: false,
+                add: vec![],
+            },
+            false,
+        )?,
+        Action::Review(a) => review::run(&dir, a)?,
+        Action::Propose(a) => propose::run(&dir, a)?,
         Action::Capture(c) => capture::capture(c)?,
+        Action::Readout(a) => readout::run(a)?,
+        Action::VerifyFrames(a) => proof::run(a)?,
+        Action::Ingest(i) => ingest::run(i)?,
         Action::Filter { classes, exclude } => println!(
             "{}",
             serde_json::to_string(&dataset::filter(&classes, &exclude)?)?

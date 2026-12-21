@@ -6,6 +6,8 @@ use std::{
 };
 #[derive(Default)]
 struct Study {
+    units: Option<crate::npc::Catalog>,
+    prior_troopers: Map<u32, Set<Presence>>,
     match_id: Option<u32>,
     frames: Vec<Frame>,
     ticks: Set<u32>,
@@ -60,14 +62,77 @@ fn window(x: &Entity) -> Option<(i32, f32, f32, f32, u32)> {
         *id,
     ))
 }
+// Troopers can re-enter with the same entity, serial and positive health while
+// only spawn particles are rendered. Use this check for view selection only.
+const PREVIOUS: [u32; 3] = [8, 32, 64];
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Presence(u32, u32, u32, u8, u8);
+fn present(x: &Entity) -> Option<Presence> {
+    if x.class().name() != "CNPC_Trooper" || x.left_stream() || integer(x, "m_iHealth")? <= 0 {
+        return None;
+    }
+    let Ok(FieldValue::Unsigned8(0)) = x.get_property("m_lifeState") else {
+        return None;
+    };
+    let Ok(FieldValue::Unsigned8(side)) = x.get_property("m_iTeamNum") else {
+        return None;
+    };
+    let Ok(FieldValue::Unsigned8(generation)) = x.get_property("m_ubInterpolationFrame") else {
+        return None;
+    };
+    Some(Presence(
+        x.index(),
+        x.serial(),
+        uint(x, "m_nSubclassID")?,
+        *side,
+        *generation,
+    ))
+}
+impl Study {
+    fn selected(&self, tick: u32) -> bool {
+        tick > 0
+            && tick != u32::MAX
+            && (self.ticks.contains(&tick) || (self.stride > 0 && tick.is_multiple_of(self.stride)))
+    }
+    fn stable(&self, tick: u32, key: Presence) -> bool {
+        PREVIOUS.into_iter().all(|d| {
+            tick.checked_sub(d)
+                .and_then(|k| self.prior_troopers.get(&k))
+                .is_some_and(|s| s.contains(&key))
+        })
+    }
+}
+#[test]
+fn returning_trooper_needs_prior_samples() {
+    let p = Presence(15, 9, 83, 2, 1);
+    let mut s = Study::default();
+    for t in [72, 104] {
+        s.prior_troopers.insert(t, Set::from([p]));
+    }
+    assert!(!s.stable(136, p));
+    s.prior_troopers
+        .insert(128, Set::from([Presence(15, 9, 83, 2, 0)]));
+    assert!(!s.stable(136, p));
+    s.prior_troopers.insert(128, Set::from([p]));
+    assert!(s.stable(136, p));
+    assert!(!s.stable(136, Presence(15, 10, 83, 2, 1)));
+    assert!(!s.stable(136, Presence(15, 9, 83, 3, 1)));
+    assert!(!s.stable(5, p));
+}
 impl Observer for Study {
     fn on_tick_end(&mut self, c: &Context) -> ObserverResult {
         let tick = c.tick();
-        if tick == 0
-            || tick == u32::MAX
-            || !(self.ticks.contains(&tick)
-                || (self.stride > 0 && tick.is_multiple_of(self.stride)))
+        if self.units.is_some()
+            && PREVIOUS
+                .into_iter()
+                .any(|d| tick.checked_add(d).is_some_and(|v| self.selected(v)))
         {
+            self.prior_troopers
+                .retain(|t, _| t.saturating_add(64) >= tick);
+            self.prior_troopers
+                .insert(tick, c.entities().iter().filter_map(present).collect());
+        }
+        if !self.selected(tick) {
             return Ok(());
         }
         let mut actors = Vec::new();
@@ -77,6 +142,7 @@ impl Observer for Study {
                 name,
                 "CCitadelPlayerPawn" | "CItemXP" | "CNecro_HauntingSkullEntity"
             ) && !name.starts_with("CNPC_")
+                && !(self.units.is_some() && name == "CCitadel_Destroyable_Building")
             {
                 continue;
             }
@@ -98,7 +164,29 @@ impl Observer for Study {
             let hp = integer(x, "m_iHealth");
             let skull = integer(x, "m_eSkullState");
             let orb = window(x);
+            let unit = self
+                .units
+                .as_ref()
+                .filter(|_| name.starts_with("CNPC_") || name == "CCitadel_Destroyable_Building")
+                .map(|registry| {
+                    let model = match x
+                        .get_property("CBodyComponent.m_skeletonInstance.m_modelState.m_hModel")
+                    {
+                        Ok(FieldValue::Unsigned64(v)) => Some(*v),
+                        _ => None,
+                    };
+                    registry.observed(
+                        uint(x, "m_nSubclassID"),
+                        model,
+                        team,
+                        name,
+                        !x.left_stream(),
+                    )
+                });
             actors.push(Actor {
+                trooper_history: (self.units.is_some() && name == "CNPC_Trooper")
+                    .then(|| present(x).is_some_and(|k| self.stable(tick, k))),
+                unit,
                 entity: x.index(),
                 serial: x.serial(),
                 kind: name.into(),
@@ -205,6 +293,10 @@ fn origin(x: &Entity) -> Option<[f32; 3]> {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Actor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<crate::npc::Unit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trooper_history: Option<bool>,
     pub entity: u32,
     pub serial: u32,
     pub kind: String,
@@ -243,12 +335,23 @@ pub fn run(
     stride: u32,
     client: u32,
 ) -> anyhow::Result<()> {
+    run_with_units(input, out, ticks, stride, client, None)
+}
+pub fn run_with_units(
+    input: &Path,
+    out: &Path,
+    ticks: Vec<u32>,
+    stride: u32,
+    client: u32,
+    units: Option<crate::npc::Catalog>,
+) -> anyhow::Result<()> {
     ensure!(!out.exists(), "Choose a new index directory");
     let demo = crate::install::sha(input)?;
     let mut p = Parser::from_reader(BufReader::new(File::open(input)?))?;
     let r = p.register_observer::<Study>();
     r.borrow_mut().ticks = ticks.into_iter().collect();
     r.borrow_mut().stride = stride;
+    r.borrow_mut().units = units;
     let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.run_to_end()));
     parsed.map_err(|_| {
         anyhow::anyhow!("Unrecognized replay encoding. Recording held out without writing labels.")
@@ -316,6 +419,13 @@ pub fn run(
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
     let stage = tempfile::tempdir_in(parent)?;
+    if let Some(registry) = &s.units {
+        ensure!(
+            registry.source.client == build && registry.source == crate::install::identity()?.1,
+            "NPC definitions changed during indexing"
+        );
+        crate::write(&stage.path().join("npcs.json"), &registry.report(&index))?;
+    }
     crate::write(&stage.path().join("launches.json"), &launches)?;
     crate::write(&stage.path().join("index.json"), &index)?;
     std::fs::rename(stage.path(), out)?;

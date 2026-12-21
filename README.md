@@ -4,7 +4,7 @@ Private Windows research project for offline Deadlock replay datasets. One class
 
 Keep game assets, replays, generated geometry, captures, datasets, trained weights and local configuration outside this repository. Only use recordings you have permission to process. No live match controls or account credentials are needed.
 
-The implementation is under validation. This repository does not ship a trained detector.
+The app creates review candidates and audited dataset exports. There is no model training, inference, upload, LLM or live-match input in these binaries. Every example here uses an offline replay.
 
 ## Run locally
 
@@ -20,10 +20,108 @@ Use stable Rust on Windows with Steam, Deadlock and Source2Viewer-CLI installed.
 
 Explicit ticks supplement the periodic samples. Set stride to zero for a single tick. Row numbers are local to a queue. Always check the tick, target and pose before selecting a row. Use a fresh index directory and queue filename. The optional ignored local_mesh test writes geometry into REPLAYLAB_FIXTURE. Use an isolated copy with maps/dl_midtown.gltf and its external buffers. Never point the test at the active cache.
 
-## Validate a free camera
+## Class policy
 
-Use offline playback of the indexed demo only. Choose a zero-based fly row with clear samples. Pause before seeking. On the tested build, seeking to 1791 while paused reached 1792. Check the actual start, apply the camera command from the row and play forward using demo_step_tick 128 for a target of 1920. Read both clocks from the pause message. Then run getpos. A paused camera move can change the angles while leaving the position behind. Repeat the pre-roll if either clock or the camera disagrees.
+Hero-only exports use a pinned identity order. To continue an earlier experiment, seed it once with `pin-classes old-export/classes.json` before the first export. New identities append to the ledger. `filter old-export/classes.json --exclude 2,20` takes game hero IDs and returns the numeric indices to keep. A pooled diagnostic export loses that ability.
 
-Record the exact setpos and setang output as a single quoted --getpos argument. Supply --replay with the original demo. See capture --help for the other required inputs. The capture command reads supplied evidence. It does not operate the game or prove that a screenshot came from the reported instant. Fly readbacks must match the plan within 0.032 game units per axis and 0.01 degrees per angle. Player views have no equivalent pose check yet.
+Use `--npcs` at index, review and export for joint hero and NPC coverage. Re-index prior NPC recordings before using them to plan new trooper shots. The replay stores the source role and side. The exporter maps them to a separate, pinned visual class list. Keep the classes and roster supplied with each export. Re-export older experimental team-labeled data from the original screenshots, masks and decisions.
 
-Photo mode can hide the pause panel in Fly Cam. Check the actual image for residual overlays and return photo mode to its starting value. A clean view can still contain a corner watermark. Keep candidates pending until every visible instance is accounted for at each output size. Never use a projected center as a box. Keep all views of a match together. Team and observer roles belong only in the audit record.
+* Ranged, melee and medic troopers have separate Amber and Sapphire classes. The game supplies different models. Guardians use the same model with different team materials. Base Guardians, Shrines and Patrons have different team assets. A separate team annotation needs visible evidence in the actual frame.
+* Walkers, base sentries and each type of summon have one class per type across both sides. A viewpoint-relative material or a shared mesh alone cannot identify the absolute team. Preserve the side in the audit. Re-evaluate the visual cues after a build or skin change.
+* Jungle creatures use one class per visually distinct type. Weak bookmoths and library watchers are distinct. A neutral has no Amber or Sapphire suffix. Zipline carriers are excluded. Review unresolved definitions separately.
+* A character's visible appearance controls eligibility. Exclude Ivy in clear Stone Form. Keep Metal Skin when the image gives no clear signal. An invisible game rule cannot be learned from the image. Hold the full frame whenever a visible eligible instance might be missing.
+* Orb timing and Deadhead states are research metadata. They are outside this export scope. A timed orb window cannot prove the orb is still on screen. Avoid boundary ticks and verify particle buildup by playing forward. Do not mix earlier exports into a dataset with expanded scope without reviewing them again.
+
+## Acquire and sample
+
+These PowerShell examples use fresh destinations. The numbers are illustrative. Define the independent matches held out for testing before collecting data.
+
+    $lab = (Resolve-Path .\target\release\replaylab.exe).Path
+    Set-Location $env:REPLAYLAB_HOME
+    & $lab fetch --count 2 --max-lookups 12 --budget-gib 12
+    & $lab fetch --hero 86 --count 1
+    & $lab index match.dem index-dir --npcs --stride 640
+    & $lab plan index-dir queue.json --unit trooper_medic_sapphire --fly 4
+    & $lab scout index-dir audit-queue.json --class walker,guardian_sapphire --isolated --limit 4 --per-class 2
+    & $lab locations sites.json index-a index-b index-c
+
+Fetch uses the public [Deadlock API](https://api.deadlock-api.com/openapi.json) for recent completed match metadata and cached locations. It retrieves a matching Valve recording. Some recordings use HTTP. A local digest detects later changes but cannot authenticate an unsigned download. The downloader rejects changed clients, validates the match and replay clock, limits decoded size and disk use, observes retry windows and skips earlier recordings. Files under library/<match> stay local. An empty feed or expiring replay can prevent a download. No eviction or infinite loop runs.
+
+Scout ranks a bounded set of clear fly poses. Use `--probes` to change the number of views per requested class inspected in detail. A clear ray can miss moving occluders and effects. The planner requires a lane trooper to be in the stream and alive with matching identity, team and interpolation counter at the target and 8, 32 and 64 ticks earlier. This deliberately drops uncertain opportunities. It never removes actors from a full-frame review. An actor near the image margin also needs a second look even if every sampled ray hit scenery. The isolated switch filters proposed views. It cannot certify visibility. Pass the previous scout queue with `--after` to avoid adjacent moments in this match. The optional locations check requires three or more independently indexed matches on the same build. It checks each match against the others, rejects conflicting or incomplete positions, and records the model-independent objective side. Position never assigns an image class.
+
+## Local window capture and verification
+
+Use a borderless 2560 by 1440 Deadlock window, standard console layout and the indexed recording in Fly Cam. Confirm the match ID against the replay overlay first. Keep other games, private windows and live play out of the workflow. The companion binary `replaylab-still.exe` uses [Windows Graphics Capture](https://docs.rs/windows-capture/2.0.1/windows_capture/) for the Deadlock client window only. It writes one PNG under `REPLAYLAB_HOME/stills` or `%LOCALAPPDATA%/ReplayLab/stills`. Launching from Explorer may use the default. No Steam screenshot command, clipboard or upload is used. It checks the executable path and viewport. It cannot independently establish offline status.
+
+1. In the console of the paused replay, enter the calibration command below. Save a local window capture with the console open as the reference. Recalibrate when font, resolution or display settings change.
+2. Seek before the target, pause, then step a few ticks. Capture the console as before.png. The app reads the two clocks from the actual pause message and checks the second engine confirmation. Start at least 128 ticks before the target. Commands in the queue's text fields are ignored.
+3. Use the numeric step printed by readout. After playback settles, enter `getpos` and capture the console as arrived.png. Supply the actual start tick to the second readout. Reject a stale console, clock mismatch or pose mismatch. Do not repair a one-tick discrepancy by editing the annotation.
+4. Close the console without moving the camera. Save a new frame. Restore the original photo mode after the session. Inspect the result for replay overlays and moving objects. A replay image may differ from normal player vision.
+
+Calibration command
+
+    echo 0123456789.-0123456789.-0123456789.-0123456789.-0123456789.-0123456789.-; getpos
+
+The pose tolerance is 0.032 game units per axis and 0.01 degrees per angle. The following example uses a confirmed start at 1792. File paths and clocks are illustrative.
+
+    & $lab readout reference.png before.png --queue queue.json --row 0
+    & $lab readout reference.png arrived.png --queue queue.json --row 0 --arrived --from 1792
+    & $lab verify-frames sheet.json pending
+
+Example sheet for one recording
+
+    {
+      "reference": "reference.png",
+      "replay": "match.dem",
+      "match_id": 123456789,
+      "shots": [
+        {"queue":"queue.json","row":0,"before":"before.png","arrived":"arrived.png","image":"frame.png"}
+      ]
+    }
+
+Paths resolve from the sheet. Use actual captures and correctly matched queue rows. The verifier rechecks the recording, source game, reference, both clocks, camera pose and the scene exposed to the right of and below the console. It rejects duplicate or changed shots and stages the whole batch. A passing result means pending pixel review. Matching margins cannot prove that the center of the image contains the intended subject.
+
+The game operator still has to load the replay and deliver the commands. The binaries do not synthesize user input. For older manual imports, see `capture --help` and `ingest --help`. These imports trust operator-supplied readbacks and lack the screenshot-pair check. Player viewpoints still lack independent pose validation.
+
+## Review and export
+
+    & $lab review index-dir pending draft --npcs --locations sites.json --split val
+    Copy-Item draft/template.json draft/decisions.json
+    # Inspect the frames and edit the copy before the next command.
+    & $lab review index-dir pending checked --npcs --locations sites.json --split val --decisions draft/decisions.json
+    & $lab export checked/reviewed.json review640 --npcs --size 640 --preview --stats --min-train-images 10 --min-train-groups 3
+    & $lab stats review640 --min-train-images 10 --min-train-groups 3
+
+Use the appropriate split and a fresh destination every time. Keep every view of one match in one split. The optional locations reference must be the same at review and approval. To combine multiple manifests, repeat `--add other/reviewed.json`. Omit `--npcs` at each stage for a hero-only experiment. A hero-only review cannot authorize a joint export.
+
+* Inspect each source at native resolution and the intended training sizes. Check actors outside the geometry shortlist too. Specify each visible box as [left, top, right, bottom] in native pixels with exclusive right and bottom edges. Include the visible silhouette and carried equipment. Exclude shadows, trails, UI and unrelated effects.
+* Keep all actor IDs, role strings and hashes intact. Mark heroes, distinct neutral types and shared-team objects `visible`. Mark split-team NPCs `visible_team_confirmed` only if a real team cue survives at the target size. A source actor can have a team suffix even if the detector class is shared. See visual_classes in evidence.json.
+* Use `not_visible` with null bounds only after checking the scene. The `stone_form` exception is exclusive to Ivy. A positive health value can survive after the entity leaves the replay stream. Never infer an object from a stale record, nor mark an uncertain frame empty.
+* Set `verified_full_frame` and list the actual `reviewed_sizes`, such as [320, 640], only after all objects are resolved. Leave any uncertain frame on hold. The proposal command can compare a later fixed-camera background, but a proposal cannot approve a box. A manual decision records the reviewer’s judgment. Use independent checks for accuracy.
+
+## Inspection without training
+
+A normal export has no preview directory. Use `--preview` to draw copies in `previews/<split>`. The renderer reads the written YOLO text, then draws a class-specific color, readable class name and bounding box. Keep these copies outside every image list. The only image roots in data.yaml are under images. The names in classes.json and data.yaml are the stable keys. The local YAML contains the absolute export path.
+
+`--stats` writes stats.json and stats.csv. The stats command reads the dataset again, verifies hashes, labels, sizes, classes, groups and file counts, and prints a fresh JSON report. Reapply the same count targets when comparing a report. A class can have many boxes in a handful of nearly identical scenes. Check the distinct groups, reviewed image counts, sizes and source teams per split, including zero rows. The example thresholds are small smoke tests. They say nothing about detector performance.
+
+For the existing local mask pilot only, prepare paired manifests from each frame's frame.json, image.png and ids.png with clean.png and clean-mask.png in a corresponding alternate directory. Keep both versions of a scene in the same split. The optional screen checks visibility support in the training split and keeps evaluation intact. Compare each set at the same size.
+
+    & $lab pairs frames clean paired
+    & $lab screen paired screened --size 320
+    & $lab export screened/mixed.json mixed640 --size 640 --preview --stats
+    & $lab export screened/clean.json clean640 --size 640
+    & $lab export screened/hud.json hud640 --size 640
+
+A joint export requires the original instance masks and the source role information. It can hold additional frames for missing team evidence. Inspect npc-review.json. Mask support proves bounds against that render only. A preview of the same label is a useful diagnostic but cannot independently establish whether it was the right object.
+
+## Continue in bounded rounds
+
+    & $lab collect review640 round1 --image-goal 10 --group-goal 3 --reviewed-only --limit 8
+    & $lab collect review640 round2 --image-goal 10 --group-goal 3 --reviewed-only --limit 8 --after round1/collection.json --reserve mixed640 --download 1
+    & $lab scout new-index npc-round.json --gaps review640 --images 10 --groups 3 --isolated --limit 6
+    & $lab scout new-index npc-next.json --gaps review640 --after npc-round.json --isolated --limit 6
+
+Collect prioritizes underrepresented hero identities using verified local recordings first. A positive download limit lets it look for more completed recordings if needed. Reserve entire datasets to keep their matches out of the round. Use scout on a fresh NPC-aware index to cover all class types. It ranks by reviewed training coverage. Additional views, downloads and proposed labels do not increment the accepted totals. Re-export accepted groups and check the new report before another round.
+
+Group by source match for real recordings and scene for renders. Keep independent evaluation matches out of image selection for training. Test unusual occlusions, views, weather, HUD cues, near duplicates and effects in a separate sample. A passing count check does not authorize unattended labeling, large-scale generation, upload or training.

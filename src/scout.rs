@@ -1,0 +1,327 @@
+//! Choose review examples from an NPC-aware offline index. A clean sightline
+//! and an apparently isolated target never imply an approved annotation.
+use super::*;
+use serde_json::json;
+use std::collections::{BTreeMap as Tree, BTreeSet as Set};
+
+#[derive(clap::Args)]
+pub struct Scout {
+    /// Index directory created with --npcs.
+    pub index: PathBuf,
+    /// New capture queue (JSON).
+    pub out: PathBuf,
+    /// Exact class keys, such as trooper_medic_sapphire or hero_86.
+    #[arg(long = "class", value_delimiter = ',')]
+    pub classes: Vec<String>,
+    /// Audit this export again and sample its underrepresented classes.
+    #[arg(long)]
+    pub gaps: Option<PathBuf>,
+    #[arg(long, default_value_t = 10)]
+    pub images: usize,
+    #[arg(long, default_value_t = 3)]
+    pub groups: usize,
+    #[arg(long, default_value_t = 2)]
+    pub per_class: usize,
+    /// Search this many angles for each actor.
+    #[arg(long, default_value_t = 8)]
+    pub fly: u32,
+    /// Maximum candidate views to trace in detail per class, spread across the replay.
+    #[arg(long, default_value_t = 96)]
+    pub probes: usize,
+    /// Total frames to prepare for inspection.
+    #[arg(long, default_value_t = 12)]
+    pub limit: usize,
+    /// Select only views with a single potentially visible subject.
+    #[arg(long)]
+    pub isolated: bool,
+    #[arg(long)]
+    pub tick: Option<u32>,
+    #[arg(long)]
+    pub actor: Option<u32>,
+    /// Skip moments already assigned to other batches.
+    #[arg(long)]
+    pub after: Vec<PathBuf>,
+}
+
+fn near_wall(map: &Map, c: &Candidate) -> bool {
+    let (d, r, down) = axes(c.angles);
+    let at = Vec3::from(c.position);
+    // Catch a free camera embedded in a wall beside an otherwise clear ray.
+    for du in [-1.4_f32, -0.7, 0., 0.7, 1.4] {
+        for dv in [-0.8_f32, 0., 0.8] {
+            let v = d + du * r + dv * down;
+            if map.trace(at, at + v * 0.65 * M).wall.is_some()
+                || map.trace(at, at - v * 0.35 * M).wall.is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+#[derive(Serialize)]
+struct Ranked {
+    #[serde(flatten)]
+    row: Candidate,
+    other_candidates: usize,
+    primary_clear: usize,
+    primary_samples: usize,
+    distance_m: f32,
+}
+fn rank(map: &Map, frame: &Frame, c: Candidate) -> Option<Ranked> {
+    if c.mode != "fly"
+        || c.mask != 0
+        || c.foreground != 0
+        || c.clear < 15
+        || c.clip
+        || near_wall(map, &c)
+    {
+        return None;
+    }
+    let [x, y, z] = c.position;
+    let [p, q] = c.angles;
+    let projected = inspect_view(
+        map,
+        frame,
+        [x.into(), y.into(), z.into(), p.into(), q.into(), 0.],
+        c.target,
+        2560,
+        1440,
+    );
+    let target = projected.iter().find(|p| p.primary)?;
+    if target.class != c.identity
+        || target.clear < 30
+        || target.clear != target.on_screen
+        || target.surface_mask != 0
+    {
+        return None;
+    }
+    let other_candidates = projected.iter().filter(|p| !p.primary && p.watch).count();
+    Some(Ranked {
+        row: c,
+        other_candidates,
+        primary_clear: target.clear,
+        primary_samples: target.on_screen,
+        distance_m: target.depth_m,
+    })
+}
+fn gap_keys(report: &serde_json::Value, images: usize, groups: usize) -> Result<Vec<String>> {
+    let mut keys = vec![];
+    for c in report["classes"].as_array().context("Missing classes")? {
+        let key = c["class"].as_str().context("No class")?;
+        let counts = &c["split"]["train"];
+        let n = counts["reviewed_images"]
+            .as_u64()
+            .context("No image count")? as usize;
+        let g = counts["reviewed_groups"]
+            .as_u64()
+            .context("No group count")? as usize;
+        if n < images || g < groups {
+            keys.push((g.min(groups), n.min(images), key.to_string()));
+        }
+    }
+    keys.sort();
+    Ok(keys.into_iter().map(|(_, _, k)| k).collect())
+}
+fn fresh(used: &[u32], t: u32) -> bool {
+    used.iter().all(|v| t.abs_diff(*v) >= 640)
+}
+pub fn run(home: &Path, a: Scout) -> Result<()> {
+    ensure!(
+        !a.out.exists()
+            && a.limit > 0
+            && a.limit <= 512
+            && a.per_class > 0
+            && a.per_class <= 64
+            && (1..=36).contains(&a.fly)
+            && a.images > 0
+            && a.groups > 0
+            && (1..=4096).contains(&a.probes),
+        "Use a new queue path and bounded positive sampling counts"
+    );
+    ensure!(
+        a.gaps.is_some() || !a.classes.is_empty(),
+        "Choose --class or a dataset with --gaps"
+    );
+    let idx: Index = read(&a.index.join("index.json"))?;
+    let registry = npc::Catalog::current(home)?;
+    registry.verify(&idx, &a.index.join("npcs.json"))?;
+    let source = &registry.source;
+    let dir = install::active(home, source)?;
+    let allowed = registry
+        .classes()
+        .into_iter()
+        .chain(registry.visual_classes())
+        .chain(roster::Roster::current(home)?.names.into_keys())
+        .collect::<Set<_>>();
+    let keys = if let Some(path) = &a.gaps {
+        let report = quality::read_report(path)?;
+        ensure!(
+            report["match_splits"]
+                .get(idx.match_id.to_string())
+                .is_none(),
+            "Use a fresh match for coverage collection"
+        );
+        let mut v = gap_keys(&report, a.images, a.groups)?;
+        if !a.classes.is_empty() {
+            v.retain(|n| a.classes.contains(n));
+        }
+        v
+    } else {
+        a.classes.clone()
+    };
+    let selected = keys.iter().collect::<Set<_>>();
+    ensure!(
+        selected.len() == keys.len() && keys.iter().chain(&a.classes).all(|s| allowed.contains(s)),
+        "Unknown or repeated class"
+    );
+    let mut used = vec![];
+    for path in &a.after {
+        let q: serde_json::Value = read(path)?;
+        ensure!(
+            q["match_id"] == idx.match_id && q["demo"] == idx.demo,
+            "Previous queue is for another replay"
+        );
+        if let Some(history) = q.get("exclude_ticks") {
+            used.extend(serde_json::from_value::<Vec<u32>>(history.clone())?);
+        }
+        for r in q["rows"].as_array().context("No queue rows")? {
+            used.push(serde_json::from_value::<u32>(r["tick"].clone())?);
+        }
+    }
+    let map = Map::open(&dir)?;
+    let mut ranked = Tree::new();
+    let mut empty = vec![];
+    for key in &keys {
+        let hero = key
+            .strip_prefix("hero_")
+            .map(str::parse::<u32>)
+            .transpose()?;
+        let unit = hero.is_none().then_some(key.as_str());
+        let mut candidates: Vec<_> = idx
+            .frames
+            .par_iter()
+            .filter(|f| {
+                f.tick >= 1920 && a.tick.is_none_or(|t| t == f.tick) && fresh(&used, f.tick)
+            })
+            .filter(|f| {
+                f.actors.iter().any(|o| {
+                    if !o.hp.is_some_and(|h| h > 0) || a.actor.is_some_and(|n| n != o.entity) {
+                        return false;
+                    }
+                    if let Some(id) = hero {
+                        o.hero == Some(id)
+                    } else {
+                        o.unit.as_ref().is_some_and(|v| {
+                            v.in_stream
+                                && v.class
+                                    .as_deref()
+                                    .is_some_and(|s| s == key || npc::visual(s) == key)
+                        })
+                    }
+                })
+            })
+            .flat_map_iter(|f| {
+                let m = &map;
+                frame(m, &idx, f, hero, a.fly, unit)
+                    .into_iter()
+                    .filter(|r| {
+                        (r.identity == *key || npc::visual(&r.identity) == key)
+                            && a.actor.is_none_or(|n| n == r.target)
+                            && r.mode == "fly"
+                            && r.mask == 0
+                            && r.foreground == 0
+                            && r.clear == 15
+                            && !r.clip
+                    })
+                    .map(move |r| (f, r))
+            })
+            .collect();
+        // Deterministic shuffle to avoid repeatedly selecting the same pose or the start of a match.
+        candidates.sort_unstable_by_key(|(_, r)| {
+            let seed = r.tick.wrapping_mul(2654435761)
+                ^ r.target.wrapping_mul(7919)
+                ^ r.angles[1].to_bits().rotate_left(11);
+            (
+                seed.wrapping_mul(2246822519),
+                r.tick,
+                r.target,
+                r.angles[1].to_bits(),
+            )
+        });
+        candidates.truncate(a.probes);
+        let mut options: Vec<_> = candidates
+            .into_par_iter()
+            .filter_map(|(f, r)| rank(&map, f, r))
+            .filter(|r| !a.isolated || r.other_candidates == 0)
+            .collect();
+        options.sort_by_key(|r| {
+            (
+                r.other_candidates,
+                std::cmp::Reverse(r.primary_clear),
+                (r.distance_m * 100.).round() as u32,
+                r.row.tick,
+                r.row.target,
+                r.row.angles[1].to_bits(),
+            )
+        });
+        if options.is_empty() {
+            empty.push(key.clone());
+        }
+        ranked.insert(key.clone(), options.into_iter());
+    }
+    let mut rows = vec![];
+    for _ in 0..a.per_class {
+        for k in &keys {
+            if rows.len() >= a.limit {
+                break;
+            }
+            if let Some(r) = ranked
+                .get_mut(k)
+                .unwrap()
+                .find(|r| fresh(&used, r.row.tick))
+            {
+                used.push(r.row.tick);
+                rows.push(r);
+            }
+        }
+        if rows.len() >= a.limit {
+            break;
+        }
+    }
+    used.sort_unstable();
+    used.dedup();
+    rows.sort_by_key(|r| r.row.tick);
+    ensure!(
+        install::identity()?.1 == *source,
+        "Game changed while scouting"
+    );
+    println!(
+        "{} review candidates from {} requested identities. {} have no qualifying view.",
+        rows.len(),
+        keys.len(),
+        empty.len()
+    );
+    write(
+        &a.out,
+        &json!({"source":source,"match_id":idx.match_id,"demo":idx.demo,
+       "index_sha256":install::sha(&a.index.join("index.json"))?,"status":"pending","rows":rows,
+       "no_view":empty,"requested":keys,"isolated":a.isolated,"exclude_ticks":used}),
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn uses_real_train_counts_and_spaces_moments() -> Result<()> {
+        let stats = json!({"classes":[
+            {"class":"guardian_sapphire","split":{"train":{"reviewed_images":0,"reviewed_groups":0,"images":300},"test":{"reviewed_images":99}}},
+            {"class":"hero_1","split":{"train":{"reviewed_images":10,"reviewed_groups":2}}},
+            {"class":"hero_2","split":{"train":{"reviewed_images":10,"reviewed_groups":3}}}
+        ]});
+        assert_eq!(gap_keys(&stats, 10, 3)?, ["guardian_sapphire", "hero_1"]);
+        assert!(!fresh(&[100, 2000], 1361));
+        assert!(fresh(&[100, 2000], 1360));
+        Ok(())
+    }
+}

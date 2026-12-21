@@ -9,7 +9,7 @@ struct Queue {
     demo: String,
     rows: Vec<Value>,
 }
-fn confirmed(row: &Value, reported: u32, engine: u32, roll: u32) -> Result<()> {
+pub(crate) fn confirmed(row: &Value, reported: u32, engine: u32, roll: u32) -> Result<()> {
     ensure!(
         row["tick"].as_u64() == Some(reported as u64)
             && row["engine"].as_u64() == Some(engine as u64),
@@ -86,7 +86,10 @@ pub fn capture(a: Capture) -> Result<()> {
  "png_hash":sha(&p)?,"dimensions":[w,h],"from":a.from,"reported_demo_tick":a.demo_tick,"reported_engine_tick":a.engine_tick}),
     )?;
     fs::rename(tmp.path(), &dest)?;
-    println!("Pending review: {}", dest.display());
+    println!(
+        "Pending pixel review for match {} row {}",
+        a.match_id, a.row
+    );
     Ok(())
 }
 #[test]
@@ -98,7 +101,7 @@ fn rejects_mistimed_seek() {
     assert!(confirmed(&r, 2391, 8349, 2390).is_err());
 }
 
-fn verify_pose(row: &Value, line: Option<&str>) -> Result<Option<[f64; 6]>> {
+pub(crate) fn verify_pose(row: &Value, line: Option<&str>) -> Result<Option<[f64; 6]>> {
     match row["mode"].as_str() {
         Some("player") => {
             ensure!(line.is_none(), "Player views need separate review");

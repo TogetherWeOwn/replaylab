@@ -8,6 +8,99 @@ use install::sha;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::io::Write;
 
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct SourceRef {
+    pub file: PathBuf,
+    pub sha256: String,
+}
+impl SourceRef {
+    pub fn from_file(path: &Path) -> Result<Self> {
+        Ok(Self {
+            file: path.canonicalize()?,
+            sha256: sha(path)?,
+        })
+    }
+}
+fn source_classes(b: &Batch) -> Result<()> {
+    let names = mapping(&b.classes)?;
+    ensure!(
+        b.samples
+            .iter()
+            .flat_map(|x| &x.objects)
+            .all(|o| names.contains_key(o.class.as_str())),
+        "Object class absent from its own manifest"
+    );
+    Ok(())
+}
+/// Re-read the authoritative cast rather than trusting IDs copied into a mask manifest.
+fn validate_origin(s: &Sample) -> Result<()> {
+    let Some(origin) = &s.origin else {
+        ensure!(
+            s.evidence == "reviewed" && s.split != "train",
+            "Training or synthetic sample is missing a source record. Regenerate pairs or review."
+        );
+        return Ok(());
+    };
+    ensure!(sha(&origin.file)? == origin.sha256, "Changed source record");
+    match s.evidence.as_str() {
+        "synthetic_mask" => {
+            let m: Legacy = read(&origin.file)?;
+            ensure!(
+                s.split == m.split
+                    && s.group == m.group
+                    && s.image
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|v| v.to_str())
+                        == Some(&m.id)
+                    && s.mask.as_ref().and_then(|p| p.parent()) == s.image.parent(),
+                "Wrong scene or split"
+            );
+            if s.view == "hud" {
+                ensure!(
+                    m.hashes.get("image.png") == Some(&s.hash)
+                        && m.hashes.get("ids.png") == s.mask_hash.as_ref(),
+                    "Source hashes"
+                );
+            } else {
+                ensure!(s.view == "clean", "Unknown rendered view")
+            }
+            let cast: Map<_, _> = m.actors.iter().map(|o| (o.id, o)).collect();
+            ensure!(
+                cast.len() == m.actors.len() && !cast.contains_key(&0),
+                "Invalid cast IDs"
+            );
+            for o in &s.objects {
+                let b = cast.get(&o.id).context("Unknown source actor")?;
+                ensure!(
+                    b.kind == "hero"
+                        && o.class == format!("hero_{}", b.hero.context("Missing source hero")?)
+                        && o.team == b.team
+                        && o.relation == b.relation,
+                    "Changed identity or actor role"
+                );
+                if s.view == "hud" {
+                    ensure!(
+                        b.bbox == Some(o.bbox) && b.visible_px == o.pixels,
+                        "Changed visible box"
+                    )
+                }
+            }
+            for (id, kind) in &s.mask_excludes {
+                ensure!(
+                    cast.get(id)
+                        .is_some_and(|o| o.kind == *kind && o.kind != "hero"),
+                    "A visible hero cannot be excluded as scenery or another family"
+                )
+            }
+        }
+        "reviewed" => review::check_decision(&origin.file, s)?,
+        _ => bail!("Unsupported evidence"),
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
@@ -27,6 +120,8 @@ pub struct Sample {
     pub split: String,
     pub image: PathBuf,
     pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<SourceRef>,
     pub view: String,
     pub evidence: String,
     pub mask: Option<PathBuf>,
@@ -48,10 +143,17 @@ fn identity(s: &str) -> bool {
             .parse::<u32>()
             .is_ok_and(|v| v > 0 && v.to_string() == raw);
     }
-    matches!(
-        s,
-        "deadhead" | "trooper" | "neutral" | "guardian" | "walker" | "orb_open" | "orb_closed"
-    )
+    let npc_key = npc::shared(s)
+        || s.starts_with("neutral_")
+        || s.ends_with("_amber")
+        || s.ends_with("_sapphire");
+    npc_key
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        || matches!(
+            s,
+            "deadhead" | "trooper" | "neutral" | "guardian" | "walker" | "orb_open" | "orb_closed"
+        )
 }
 fn mapping(classes: &[String]) -> Result<Map<&str, usize>> {
     let mut ids = Map::new();
@@ -64,7 +166,7 @@ fn mapping(classes: &[String]) -> Result<Map<&str, usize>> {
     ensure!(!ids.is_empty());
     Ok(ids)
 }
-fn groups(b: &Batch) -> Result<()> {
+pub(crate) fn groups(b: &Batch) -> Result<()> {
     let mut groups = Map::new();
     let mut hashes = Set::new();
     for s in &b.samples {
@@ -88,7 +190,9 @@ fn groups(b: &Batch) -> Result<()> {
     ensure!(!b.samples.is_empty());
     Ok(())
 }
-fn bounds(mask: &image::ImageBuffer<image::Luma<u16>, Vec<u16>>) -> Map<u16, ([u32; 4], u64)> {
+pub(crate) fn bounds(
+    mask: &image::ImageBuffer<image::Luma<u16>, Vec<u16>>,
+) -> Map<u16, ([u32; 4], u64)> {
     let mut out = Map::new();
     for (x, y, id) in mask.enumerate_pixels() {
         if id[0] == 0 {
@@ -103,7 +207,7 @@ fn bounds(mask: &image::ImageBuffer<image::Luma<u16>, Vec<u16>>) -> Map<u16, ([u
     }
     out
 }
-fn validate(s: &Sample, wh: (u32, u32), size: u32) -> Result<()> {
+pub(crate) fn validate(s: &Sample, wh: (u32, u32), size: u32) -> Result<()> {
     ensure!(s.reviewed_sizes.contains(&size), "Unreviewed size");
     ensure!(
         matches!(s.evidence.as_str(), "reviewed" | "synthetic_mask"),
@@ -120,6 +224,12 @@ fn validate(s: &Sample, wh: (u32, u32), size: u32) -> Result<()> {
         ensure!(
             a < c && b < d && c <= wh.0 && d <= wh.1,
             "Box outside frame"
+        );
+    }
+    if s.evidence == "reviewed" {
+        ensure!(
+            s.mask.is_none() && s.mask_hash.is_none() && s.mask_excludes.is_empty(),
+            "Reviewed frames cannot bypass a supplied mask"
         );
     }
     if s.evidence == "synthetic_mask" {
@@ -153,7 +263,7 @@ fn validate(s: &Sample, wh: (u32, u32), size: u32) -> Result<()> {
     }
     Ok(())
 }
-fn letter(w: u32, h: u32, size: u32) -> (u32, u32, u32, u32) {
+pub(crate) fn letter(w: u32, h: u32, size: u32) -> (u32, u32, u32, u32) {
     let scale = size as f64 / w.max(h) as f64;
     let nw = ((w as f64 * scale).round() as u32).max(1);
     let nh = ((h as f64 * scale).round() as u32).max(1);
@@ -175,10 +285,43 @@ fn yolo(b: [u32; 4], w: u32, h: u32, size: u32) -> Result<[f64; 4]> {
     ]
     .map(|v| v / size as f64))
 }
-pub fn export(input: &Path, out: &Path, size: u32, pool: bool) -> Result<()> {
+pub fn export(
+    input: &Path,
+    out: &Path,
+    size: u32,
+    pool: bool,
+    options: &quality::Options,
+) -> Result<()> {
     ensure!(matches!(size, 320 | 640));
     ensure!(!out.exists(), "Choose a fresh output");
-    let b: Batch = read(input)?;
+    let mut b: Batch = read(input)?;
+    source_classes(&b)?;
+    let mut roster = options.roster.clone();
+    for file in &options.add {
+        let extra: Batch = read(file)?;
+        source_classes(&extra)?;
+        for key in extra.classes {
+            if !b.classes.contains(&key) {
+                b.classes.push(key);
+            }
+        }
+        b.samples.extend(extra.samples);
+    }
+    let registry = if options.npcs {
+        ensure!(!pool, "Cannot pool heroes in an NPC export");
+        let dir = home()?;
+        let registry = npc::Catalog::current(&dir)?;
+        let r = roster
+            .as_mut()
+            .context("Current roster required for NPCs")?;
+        r.units(&dir, &registry)?;
+        Some(registry)
+    } else {
+        None
+    };
+    if let Some(ref mut r) = roster {
+        r.extend(&mut b.classes)?;
+    }
     let ids = mapping(&b.classes)?;
     groups(&b)?;
     let parent = out
@@ -191,9 +334,10 @@ pub fn export(input: &Path, out: &Path, size: u32, pool: bool) -> Result<()> {
     let mut manifest = fs::File::create(root.join("audit.jsonl"))?;
     let mut seen = Set::new();
     ensure!(
-        b.classes.iter().all(|k| k.starts_with("hero_")),
-        "Only hero classes are enabled until the other entity families are validated"
+        options.npcs || b.classes.iter().all(|k| k.starts_with("hero_")),
+        "Unit-aware manifests require --npcs"
     );
+    let mut held = Vec::new();
     let names = if pool {
         vec!["hero".to_owned()]
     } else {
@@ -201,13 +345,28 @@ pub fn export(input: &Path, out: &Path, size: u32, pool: bool) -> Result<()> {
     };
     let mut counts = vec![0; names.len()];
     let mut splits = Set::new();
-    for (i, s) in b.samples.iter().enumerate() {
+    for (i, s) in b.samples.iter_mut().enumerate() {
         ensure!(sha(&s.image)? == s.hash, "Image changed at frame {i}");
+        validate_origin(s).with_context(|| format!("Origin of frame {i}"))?;
         let im = image::open(&s.image)?;
         let (w, h) = im.dimensions();
         validate(s, (w, h), size).with_context(|| format!("Frame {i}"))?;
+        if s.evidence == "reviewed" {
+            review::scope(s, registry.as_ref())?;
+        } else if let Some(reg) = &registry {
+            if let Some(reason) = reg.populate(s, (w, h), size)? {
+                held.push(serde_json::json!({"index":i,"input":s.hash,"group":s.group,"split":s.split,"reason":reason}));
+                continue;
+            }
+            validate(s, (w, h), size)?;
+        }
         let mut labels = String::new();
         for o in &s.objects {
+            ensure!(
+                npc::validate_team(&o.class, o.team),
+                "Invalid side for unit {}",
+                o.class
+            );
             let cls = *ids
                 .get(o.class.as_str())
                 .context("Missing class in mapping")?;
@@ -224,7 +383,7 @@ pub fn export(input: &Path, out: &Path, size: u32, pool: bool) -> Result<()> {
             x.into(),
             y.into(),
         );
-        let name = format!("f{i:06}");
+        let name = format!("f{:06}", seen.len());
         let split = &s.split;
         splits.insert(split.as_str());
         let images = root.join("images").join(split);
@@ -235,14 +394,28 @@ pub fn export(input: &Path, out: &Path, size: u32, pool: bool) -> Result<()> {
         rgb.save(&p)?;
         let digest = sha(&p)?;
         ensure!(seen.insert(digest.clone()), "Repeated encoded frame at {i}");
-        fs::write(labs.join(format!("{name}.txt")), labels)?;
+        let label_path = labs.join(format!("{name}.txt"));
+        fs::write(&label_path, labels)?;
+        let label_sha256 = sha(&label_path)?;
         writeln!(
             manifest,
             "{}",
-            serde_json::json!({"id":name,"group":s.group,"split":split,"view":s.view,"input":s.hash,"output":digest,"objects":s.objects,"evidence":s.evidence,"excluded_mask_ids":s.mask_excludes,"pooled":pool,"mask_sha256":s.mask_hash})
+            serde_json::json!({"id":name,"source_dimensions":[w,h],"size":size,"label_sha256":label_sha256,"group":s.group,"split":split,"view":s.view,"input":s.hash,"origin_sha256":s.origin.as_ref().map(|o|&o.sha256),"output":digest,"objects":s.objects,"evidence":s.evidence,"excluded_mask_ids":s.mask_excludes,"pooled":pool,"mask_sha256":s.mask_hash})
         )?;
     }
     drop(manifest);
+    ensure!(!seen.is_empty(), "No complete frames for this scope");
+    if let Some(reg) = &registry {
+        ensure!(
+            reg.source == install::identity()?.1,
+            "Game changed during export"
+        );
+        write(
+            &root.join("npc-review.json"),
+            &serde_json::json!({"game":reg.source,"definition_sha256":reg.digest,"visual_classes":reg.class_links(),"held":held,"held_count":held.len(),"eligible":seen.len(),"scope":"heroes_and_npcs","coverage_only":true}),
+        )?;
+        println!("{} complete frames held for NPC evidence", held.len());
+    }
     let mut yaml = format!(
         "path: {}\n",
         serde_json::to_string(
@@ -267,6 +440,10 @@ pub fn export(input: &Path, out: &Path, size: u32, pool: bool) -> Result<()> {
     }
     fs::write(root.join("data.yaml"), yaml)?;
     write(&root.join("classes.json"), &names)?;
+    if let Some(r) = &roster {
+        write(&root.join("roster.json"), r)?;
+    }
+    quality::inspect(root, options, true)?;
     fs::rename(root, out)?;
     println!(
         "{} images, {} labels at {size}. Counts {counts:?}",
@@ -383,6 +560,7 @@ pub fn pairs(frames: &Path, clean: &Path, out: &Path) -> Result<()> {
                 image,
                 mask: Some(mask),
                 hash,
+                origin: Some(SourceRef::from_file(&d.join("frame.json"))?),
                 mask_hash: Some(mask_hash),
                 objects,
                 evidence: "synthetic_mask".into(),
@@ -468,6 +646,7 @@ mod regression {
             hash: name.into(),
             view: "hud".into(),
             evidence: "reviewed".into(),
+            origin: None,
             mask: None,
             mask_hash: None,
             reviewed_sizes: vec![640],
@@ -578,6 +757,7 @@ mod export_contract {
         let mut sample = Sample {
             image: image.clone(),
             hash: sha(&image)?,
+            origin: None,
             mask: Some(p.clone()),
             mask_hash: Some(sha(&p)?),
             group: "game-1".into(),
@@ -593,22 +773,96 @@ mod export_contract {
         assert!(validate(&sample, (32, 18), 320).is_err());
         sample.mask_excludes.insert(2, "lane".into());
         validate(&sample, (32, 18), 320)?;
+        let cast = d.path().join("frame.json");
+        write(
+            &cast,
+            &serde_json::json!({"id":d.path().file_name().unwrap().to_str().unwrap(),"group":"game-1","split":"train","hashes":{},"actors":[{"kind":"hero","id":1,"hero":7,"team":2,"relation":"ally","visible_px":216},{"kind":"lane","id":2,"visible_px":360}]}),
+        )?;
+        sample.origin = Some(SourceRef::from_file(&cast)?);
+        validate_origin(&sample)?;
+        let mut bad = sample.clone();
+        bad.objects[0].class = "hero_2".into();
+        assert!(validate_origin(&bad).is_err());
+        bad.objects.clear();
+        bad.mask_excludes.insert(1, "lane".into());
+        validate(&bad, (32, 18), 320)?;
+        assert!(validate_origin(&bad).is_err());
         let path = d.path().join("in.json");
         let batch = Batch {
             classes: vec!["hero_2".into(), "hero_7".into()],
             samples: vec![sample],
         };
+        let missing = Batch {
+            classes: vec!["hero_2".into()],
+            samples: batch.samples.clone(),
+        };
+        assert!(source_classes(&missing).is_err());
         write(&path, &batch)?;
         for (pool, folder, expected) in [(true, "pool", "0 "), (false, "identities", "1 ")] {
             let out = d.path().join(folder);
-            export(&path, &out, 320, pool)?;
+            export(
+                &path,
+                &out,
+                320,
+                pool,
+                &quality::Options {
+                    preview: true,
+                    stats: true,
+                    ..Default::default()
+                },
+            )?;
             let l = fs::read_to_string(out.join("labels/train/f000000.txt"))?;
             assert!(l.starts_with(expected));
+            ensure!(out.join("previews/train/f000000.png").is_file());
+            let stats: serde_json::Value = read(&out.join("stats.json"))?;
+            assert_eq!(stats["instances"], 1);
+            assert_eq!(
+                stats["classes"][if pool { 0 } else { 1 }]["split"]["train"]["images"],
+                1
+            );
+            if !pool {
+                assert_eq!(stats["classes"][0]["instances"], 0);
+            }
+            let plain = d.path().join(format!("{folder}-plain"));
+            export(&path, &plain, 320, pool, &Default::default())?;
+            assert!(!plain.join("previews").exists() && !plain.join("stats.csv").exists());
+            for file in [
+                "images/train/f000000.png",
+                "labels/train/f000000.txt",
+                "classes.json",
+                "audit.jsonl",
+            ] {
+                assert_eq!(sha(&plain.join(file))?, sha(&out.join(file))?);
+            }
+            let spec = plain.join("data.yaml");
+            let original = fs::read_to_string(&spec)?;
+            fs::write(&spec, original.replace("  0: ", "  0: wrong_"))?;
+            assert!(quality::inspect(&plain, &Default::default(), false).is_err());
+            fs::write(&spec, &original)?;
+            let rogue = plain.join("images/train/other.png");
+            fs::copy(plain.join("images/train/f000000.png"), &rogue)?;
+            assert!(quality::inspect(&plain, &Default::default(), false).is_err());
+            fs::remove_file(rogue)?;
+            fs::write(plain.join("labels/train/f000000.txt"), "")?;
+            assert!(quality::inspect(&plain, &Default::default(), false).is_err());
             let row: serde_json::Value = read(&out.join("audit.jsonl"))?;
             assert_eq!(row["objects"][0]["class"], "hero_7");
             assert_eq!(row["objects"][0]["relation"], "ally");
             assert_eq!(row["objects"][0]["team"], 2);
-            assert!(export(&path, &out, 320, pool).is_err());
+            assert!(
+                export(
+                    &path,
+                    &out,
+                    320,
+                    pool,
+                    &quality::Options {
+                        preview: true,
+                        stats: true,
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
         }
         Ok(())
     }
@@ -620,6 +874,7 @@ mod export_contract {
         let sample = Sample {
             image: image.clone(),
             hash: sha(&image)?,
+            origin: None,
             mask: None,
             mask_hash: None,
             group: "game-1".into(),
@@ -638,12 +893,12 @@ mod export_contract {
         write(&path, &batch)?;
         for size in [320, 640] {
             let out = d.path().join(size.to_string());
-            export(&path, &out, size, false)?;
+            export(&path, &out, size, false, &Default::default())?;
             assert!(fs::read_to_string(out.join("labels/test/f000000.txt"))?.is_empty());
         }
         GrayImage::new(16, 16).save(&image)?;
         let bad = d.path().join("bad");
-        assert!(export(&path, &bad, 640, false).is_err());
+        assert!(export(&path, &bad, 640, false, &Default::default()).is_err());
         assert!(!bad.exists());
         Ok(())
     }

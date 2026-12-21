@@ -147,7 +147,7 @@ pub fn active(home: &Path, s: &Source) -> Result<PathBuf> {
     valid(&p, s)?;
     Ok(p)
 }
-fn extract(
+pub(crate) fn extract(
     tool: &Path,
     game: &Path,
     input: &str,

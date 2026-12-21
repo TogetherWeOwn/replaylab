@@ -1,0 +1,705 @@
+//! Explicit Deadlock unit taxonomy. Team comes from the source actor, never the viewer,
+//! a world coordinate, health value or attacker. Definitions are read locally.
+use crate::*;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Unit {
+    pub in_stream: bool,
+    pub token: Option<u32>,
+    pub model: Option<String>,
+    pub definition: Option<String>,
+    pub class: Option<String>,
+    pub reason: Option<String>,
+}
+#[derive(Default, Debug)]
+struct Def {
+    name: String,
+    models: Map<String, String>,
+}
+pub struct Catalog {
+    definitions: Map<u32, Def>,
+    pub digest: String,
+    pub source: install::Source,
+}
+
+// Source 2 StringToken, little-endian MurmurHash2. This identifier is not
+// evidence of file integrity. Source binaries and files use SHA-256 separately.
+fn token(s: &str) -> u32 {
+    const M: u32 = 0x5bd1e995;
+    let mut h = 0x31415926 ^ s.len() as u32;
+    let mut chunks = s.as_bytes().chunks_exact(4);
+    for chunk in &mut chunks {
+        let k = u32::from_le_bytes(chunk.try_into().unwrap()).wrapping_mul(M);
+        h = h.wrapping_mul(M) ^ (k ^ (k >> 24)).wrapping_mul(M);
+    }
+    let rest = chunks.remainder();
+    if !rest.is_empty() {
+        for (i, b) in rest.iter().enumerate() {
+            h ^= u32::from(*b) << (8 * i);
+        }
+        h = h.wrapping_mul(M);
+    }
+    h = (h ^ (h >> 13)).wrapping_mul(M);
+    h ^ (h >> 15)
+}
+fn parse(raw: &str) -> Result<Map<u32, Def>> {
+    let mut all = Map::new();
+    let mut current = None;
+    for line in raw.lines() {
+        if line.starts_with('\t') && !line.starts_with("\t\t") && line.trim() != "{" {
+            current = None;
+            if let Some(name) = line.trim().strip_suffix(" =")
+                && !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            {
+                let key = token(name);
+                ensure!(
+                    all.insert(
+                        key,
+                        Def {
+                            name: name.to_string(),
+                            ..Default::default()
+                        }
+                    )
+                    .is_none(),
+                    "Conflicting unit definitions"
+                );
+                current = Some(key);
+            }
+        }
+        if let Some(k) = current
+            && let Some(s) = line.strip_prefix("\t\tm_s")
+            && let Some((kind, value)) = s.split_once("ModelName = resource_name:\"")
+            && let Some(path) = value.strip_suffix(".vmdl\"")
+        {
+            let model = path.rsplit('/').next().context("Missing unit model")?;
+            let group = if kind == "Sapph" { "Sapphire" } else { kind };
+            ensure!(
+                all.get_mut(&k)
+                    .unwrap()
+                    .models
+                    .insert(group.to_string(), model.to_string())
+                    .is_none(),
+                "Duplicate model for team"
+            );
+        }
+    }
+    for key in [
+        "trooper_normal",
+        "trooper_melee",
+        "trooper_medic",
+        "npc_boss_tier1",
+        "npc_super_neutral",
+    ] {
+        let def = all.get(&token(key)).context("Unrecognized NPC schema")?;
+        ensure!(
+            def.name == key && !def.models.is_empty(),
+            "Missing mandatory unit model"
+        );
+    }
+    Ok(all)
+}
+fn side(team: u32) -> Option<&'static str> {
+    match team {
+        2 => Some("amber"),
+        3 => Some("sapphire"),
+        _ => None,
+    }
+}
+fn identification(name: &str, team: u32) -> Option<String> {
+    let class = match name {
+        "trooper_normal" => "trooper_ranged",
+        "trooper_melee" => "trooper_melee",
+        "trooper_medic" => "trooper_medic",
+        "npc_boss_tier1" | "alt_npc_boss_tier1" => "guardian",
+        "npc_barrack_boss_amber" if team == 2 => "base_guardian",
+        "npc_barrack_boss_sapphire" if team == 3 => "base_guardian",
+        "npc_boss_tier2"
+        | "npc_boss_tier2_weak"
+        | "alt_npc_boss_tier2"
+        | "alt_npc_boss_tier2_weak" => "walker",
+        "destroyable_building" => "shrine",
+        "npc_boss_tier3" if team == 2 => "patron",
+        "alt_npc_boss_tier3" if team == 3 => "patron",
+        "npc_base_defense_sentry" => "base_sentry",
+        "npc_shielded_sentry" => "summon_turret",
+        "npc_nurse_leech" => "summon_leech",
+        "npc_necro_skele" => "summon_skeleton",
+        "npc_familiar_helper" => "summon_familiar",
+        "citadel_chesspiece_bishop" => "summon_bishop",
+        "citadel_chesspiece_queen" => "summon_queen",
+        "npc_neutral_bug_rat_swarm" | "npc_ratking_rat" => "summon_rat",
+        _ if team == 0 || team == 4 => {
+            let n = match name {
+                "npc_super_neutral" => "neutral_midboss",
+                "npc_neutral_bug" => "neutral_bug",
+                "npc_neutral_bug_rat" => "neutral_rat",
+                "neutral_sinners_sacrifice" => "neutral_sinners_sacrifice",
+                "neutral_library_weak" => "neutral_bookmoth",
+                "neutral_library_normal" | "neutral_library_strong" => "neutral_library_watcher",
+                _ => {
+                    let (kind, tier) = name.rsplit_once('_')?;
+                    if !matches!(tier, "weak" | "normal" | "strong") {
+                        return None;
+                    }
+                    match kind {
+                        "neutral_trooper" | "neutral_drain_creature" => "neutral_drain_creature",
+                        "neutral_dock_creature"
+                        | "neutral_rooftop_pigeon"
+                        | "neutral_underground"
+                        | "neutral_park_watcher"
+                        | "neutral_plant"
+                        | "neutral_lantern"
+                        | "neutral_specimen"
+                        | "neutral_theater"
+                        | "neutral_street_trash"
+                        | "neutral_mushroom"
+                        | "neutral_barrel_01"
+                        | "neutral_barrel_02" => kind,
+                        _ => return None,
+                    }
+                }
+            };
+            return Some(n.into());
+        }
+        _ => return None,
+    };
+    Some(format!("{class}_{}", side(team)?))
+}
+
+impl Catalog {
+    pub fn current(home: &Path) -> Result<Self> {
+        let (game, source) = install::identity()?;
+        install::active(home, &source)?;
+        let root = home.join("units");
+        fs::create_dir_all(&root)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(root.join("catalog.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock).context("NPC cache is in use")?;
+        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&source)?));
+        let cached = root.join(key);
+        let file = Path::new("scripts/npc_units.vdata");
+        if !cached.exists() {
+            let tmp = tempfile::tempdir_in(&root)?;
+            install::extract(
+                &install::vrf()?,
+                &game,
+                "pak01_dir.vpk",
+                "scripts/npc_units.vdata_c",
+                tmp.path(),
+                false,
+            )?;
+            ensure!(
+                install::identity()?.1 == source,
+                "Game changed while reading NPCs"
+            );
+            let path = tmp.path().join(file);
+            parse(&fs::read_to_string(&path)?)?;
+            write(
+                &tmp.path().join("definition-sha256.json"),
+                &install::sha(&path)?,
+            )?;
+            write(&tmp.path().join("game.json"), &source)?;
+            fs::rename(tmp.path(), &cached)?;
+        }
+        let digest = install::sha(&cached.join(file))?;
+        ensure!(
+            read::<install::Source>(&cached.join("game.json"))? == source
+                && read::<String>(&cached.join("definition-sha256.json"))? == digest,
+            "Unit cache changed"
+        );
+        let definitions = parse(&fs::read_to_string(cached.join(file))?)?;
+        Ok(Self {
+            definitions,
+            digest,
+            source,
+        })
+    }
+    pub fn classes(&self) -> Set<String> {
+        self.definitions
+            .values()
+            .flat_map(|d| {
+                [2, 3, 4]
+                    .into_iter()
+                    .filter_map(|t| identification(&d.name, t))
+            })
+            .collect()
+    }
+    pub fn observed(
+        &self,
+        id: Option<u32>,
+        model: Option<u64>,
+        team: Option<u8>,
+        kind: &str,
+        in_stream: bool,
+    ) -> Unit {
+        let definition = id
+            .and_then(|k| self.definitions.get(&k))
+            .map(|d| d.name.clone());
+        let mut class = None;
+        let reason = match (definition.as_deref(), team) {
+            (None, _) => Some("unknown_definition"),
+            (Some("trooper_zipline_container"), _) => Some("carrier"),
+            (Some(_), None) => Some("team_unavailable"),
+            (Some(_), _) if model.is_none_or(|m| m == 0 || m == u64::MAX) => Some("no_model"),
+            (Some(n), Some(t)) => {
+                let expected = match kind {
+                    "CNPC_Trooper" => {
+                        matches!(n, "trooper_normal" | "trooper_medic" | "trooper_melee")
+                    }
+                    "CNPC_TrooperNeutral" => {
+                        n.starts_with("neutral_") && n != "neutral_sinners_sacrifice" && t == 4
+                    }
+                    "CNPC_TrooperBoss" => {
+                        matches!((n, t), ("npc_boss_tier1", 2) | ("alt_npc_boss_tier1", 3))
+                    }
+                    "CNPC_Boss_Tier2" => matches!(
+                        (n, t),
+                        ("npc_boss_tier2" | "npc_boss_tier2_weak", 2)
+                            | ("alt_npc_boss_tier2" | "alt_npc_boss_tier2_weak", 3)
+                    ),
+                    "CNPC_BarrackBoss" => n.starts_with("npc_barrack_boss_"),
+                    "CNPC_Boss_Tier3" => matches!(n, "npc_boss_tier3" | "alt_npc_boss_tier3"),
+                    "CNPC_MidBoss" => n == "npc_super_neutral" && t == 4,
+                    "CNPC_Neutral_Bug" => matches!(
+                        n,
+                        "npc_neutral_bug" | "npc_neutral_bug_rat" | "npc_neutral_bug_rat_swarm"
+                    ),
+                    "CNPC_Neutral_SinnersSacrifice" => n == "neutral_sinners_sacrifice" && t == 4,
+                    "CNPC_BaseDefenseSentry" => n == "npc_base_defense_sentry",
+                    "CCitadel_Destroyable_Building" => n == "destroyable_building",
+                    "CNPC_Ratking_Rat" => n == "npc_ratking_rat",
+                    "CNPC_NecroSkele" => n == "npc_necro_skele",
+                    "CNPC_ShieldedSentry" => n == "npc_shielded_sentry",
+                    "CNPC_NurseLeech" => n == "npc_nurse_leech",
+                    "CNPC_FamiliarHelper" => n == "npc_familiar_helper",
+                    _ => false,
+                };
+                if !expected {
+                    Some("actor_definition_mismatch")
+                } else if t == 0 {
+                    Some("team_unavailable")
+                } else {
+                    class = identification(n, t.into());
+                    class.is_none().then_some("unmapped_type_or_team")
+                }
+            }
+        };
+        Unit {
+            in_stream,
+            token: id,
+            model: model.map(|v| format!("{v:016x}")),
+            definition,
+            class,
+            reason: reason.map(String::from),
+        }
+    }
+    pub fn report(&self, index: &replay::Index) -> serde_json::Value {
+        let mut counts = self
+            .classes()
+            .into_iter()
+            .map(|n| (n, 0usize))
+            .collect::<Map<_, _>>();
+        let mut held = Map::new();
+        let mut left = Map::new();
+        let mut models: Map<&str, Set<&str>> = Map::new();
+        for a in index.frames.iter().flat_map(|f| &f.actors) {
+            if let Some(u) = &a.unit {
+                if !u.in_stream {
+                    *left
+                        .entry(u.class.as_deref().unwrap_or(&a.kind))
+                        .or_insert(0usize) += 1;
+                    continue;
+                }
+                if let Some(class) = &u.class {
+                    *counts.entry(class.clone()).or_default() += 1;
+                    if let Some(m) = &u.model {
+                        models.entry(class).or_default().insert(m);
+                    }
+                } else {
+                    let key = format!(
+                        "{}:{}:{}",
+                        a.kind,
+                        u.definition.as_deref().unwrap_or("-"),
+                        u.reason.as_deref().unwrap_or("-")
+                    );
+                    *held.entry(key).or_insert(0usize) += 1;
+                }
+            }
+        }
+        json!({"match_id":index.match_id,"source":self.source,"definition_sha256":self.digest,"class_observations":counts,
+            "model_ids":models,"out_of_stream":left,"ignored_or_unknown":held,"observations_only":true,"labels_produced":0})
+    }
+}
+pub fn display(key: &str) -> String {
+    let compact = key.strip_prefix("trooper_").unwrap_or(key);
+    let mut parts = compact.split('_').collect::<Vec<_>>();
+    if matches!(parts.last(), Some(&"amber" | &"sapphire")) {
+        parts.rotate_right(1);
+    }
+    parts
+        .iter()
+        .map(|s| format!("{}{}", s[..1].to_ascii_uppercase(), &s[1..]))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_carrier_or_unseen_team_inference() {
+        assert_eq!(token("trooper_normal"), 1773848083);
+        assert_eq!(token("trooper_medic"), 1003135509);
+        assert_eq!(token("trooper_melee"), 2943225653);
+        assert_eq!(token("trooper_zipline_container"), 3237674373);
+        for team in 0..=4 {
+            assert_eq!(identification("trooper_zipline_container", team), None);
+            assert_eq!(identification("trooper_unknown", team), None);
+        }
+        for name in [
+            "npc_boss_tier1",
+            "npc_boss_tier2",
+            "trooper_normal",
+            "trooper_medic",
+            "trooper_melee",
+            "destroyable_building",
+            "npc_base_defense_sentry",
+        ] {
+            assert!(identification(name, 2).unwrap().ends_with("_amber"));
+            assert!(identification(name, 3).unwrap().ends_with("_sapphire"));
+            assert!(identification(name, 4).is_none());
+        }
+        assert!(identification("npc_barrack_boss_amber", 3).is_none());
+        assert_eq!(
+            identification("neutral_mushroom_normal", 0),
+            identification("neutral_mushroom_strong", 4)
+        );
+        assert_ne!(
+            identification("neutral_library_normal", 0),
+            identification("neutral_library_weak", 0)
+        );
+        assert!(identification("neutral_mushroom_normal", 2).is_none());
+        assert_eq!(
+            identification("npc_super_neutral", 4).as_deref(),
+            Some("neutral_midboss")
+        );
+        assert_eq!(display("trooper_medic_sapphire"), "Sapphire Medic");
+    }
+}
+impl Catalog {
+    pub fn verify(&self, index: &replay::Index, report: &Path) -> Result<()> {
+        ensure!(
+            self.source.client == index.client,
+            "Different NPC client version"
+        );
+        for a in index.frames.iter().flat_map(|f| &f.actors) {
+            if a.kind.starts_with("CNPC_") || a.kind == "CCitadel_Destroyable_Building" {
+                let u = a
+                    .unit
+                    .as_ref()
+                    .context("Index without NPCs. Reindex with --npcs.")?;
+                let model = u
+                    .model
+                    .as_deref()
+                    .map(|s| u64::from_str_radix(s, 16))
+                    .transpose()?;
+                ensure!(
+                    self.observed(u.token, model, a.team, &a.kind, u.in_stream) == *u,
+                    "Changed replay unit identity"
+                );
+            } else {
+                ensure!(a.unit.is_none(), "Spurious unit on other actor");
+            }
+        }
+        ensure!(
+            self.report(index) == read::<serde_json::Value>(report)?,
+            "Unit source or summary changed"
+        );
+        Ok(())
+    }
+}
+#[test]
+fn reads_top_level_only() -> Result<()> {
+    let mut raw = String::new();
+    for n in [
+        "trooper_normal",
+        "trooper_melee",
+        "trooper_medic",
+        "npc_boss_tier1",
+        "npc_super_neutral",
+    ] {
+        raw += &format!(
+            "\t{n} = \n\t{{\n\t\tm_sModelName = resource_name:\"models/test.vmdl\"\n\t\t\tm_sModelName = resource_name:\"wrong.vmdl\"\n\t}}\n"
+        );
+    }
+    let catalog = parse(&raw)?;
+    assert_eq!(catalog[&token("trooper_normal")].models[""], "test");
+    assert!(parse(&(raw.clone() + &raw)).is_err());
+    Ok(())
+}
+
+// Render metadata alone cannot establish that the team is visible. When both sides
+// share a model, retain these frames for separate inspection of the rendered skin.
+#[derive(Deserialize)]
+struct Render {
+    actors: Vec<Part>,
+    viewteam: Option<u32>,
+}
+#[derive(Deserialize)]
+struct Part {
+    id: u16,
+    kind: String,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    team: Option<u32>,
+    #[serde(default)]
+    relation: Option<String>,
+    #[serde(default)]
+    bbox: Option<[u32; 4]>,
+    #[serde(default)]
+    visible_px: u64,
+}
+impl Catalog {
+    fn cast(&self, a: &Part, viewer: Option<u32>) -> Result<String> {
+        let source = a.source.as_deref().context("missing unit definition")?;
+        let team = a.team.context("missing actor team")?;
+        let model = a.model.as_deref().context("missing unit model")?;
+        let name = identification(source, team).context("unknown unit type or team")?;
+        let d = self
+            .definitions
+            .get(&token(source))
+            .filter(|d| d.name == source)
+            .context("definition not in installed game")?;
+        let expected = match team {
+            2 | 3 => {
+                let relation = if team
+                    == viewer
+                        .filter(|v| side(*v).is_some())
+                        .context("viewer team")?
+                {
+                    "ally"
+                } else {
+                    "enemy"
+                };
+                ensure!(
+                    a.relation.as_deref() == Some(relation),
+                    "team and viewer relation conflict"
+                );
+                let which = if team == 2 { "Amber" } else { "Sapphire" };
+                let other = if team == 2 { "Sapphire" } else { "Amber" };
+                let expected = d
+                    .models
+                    .get(which)
+                    .or_else(|| d.models.get(""))
+                    .context("team model missing")?;
+                let different = d.models.get(other).is_some_and(|v| v != expected);
+                ensure!(
+                    shared(visual(&name)) || different || expected.contains(side(team).unwrap()),
+                    "team appearance needs pixel review: {name}"
+                );
+                expected
+            }
+            0 | 4 => {
+                ensure!(
+                    name.starts_with("neutral_") && a.relation.as_deref() == Some("neutral"),
+                    "neutral relation conflict"
+                );
+                d.models.get("").context("neutral model missing")?
+            }
+            _ => bail!("unknown team"),
+        };
+        ensure!(
+            model == expected,
+            "unit model does not match definition and team"
+        );
+        Ok(visual(&name).to_owned())
+    }
+
+    pub fn populate(
+        &self,
+        s: &mut dataset::Sample,
+        wh: (u32, u32),
+        size: u32,
+    ) -> Result<Option<String>> {
+        ensure!(s.evidence == "synthetic_mask", "No unit mask");
+        ensure!(
+            s.objects.iter().all(|x| x.class.starts_with("hero_")),
+            "Unit expansion requires the original hero mask manifest"
+        );
+        let p = &s.origin.as_ref().context("Missing unit cast")?.file;
+        let render: Render = read(p)?;
+        let mask = image::open(s.mask.as_ref().context("Missing unit mask")?)?;
+        let bounds = dataset::bounds(mask.as_luma16().context("Expected 16-bit instances")?);
+        let mut add = vec![];
+        for (&id, kind) in &s.mask_excludes {
+            if kind == "orb" {
+                continue;
+            }
+            let a = render
+                .actors
+                .iter()
+                .find(|x| x.id == id)
+                .context("Unmapped unit")?;
+            ensure!(*kind == a.kind, "Wrong actor family");
+            let &(bbox, pixels) = bounds.get(&id).context("No unit pixels")?;
+            if s.view == "hud" {
+                ensure!(
+                    a.bbox == Some(bbox) && a.visible_px == pixels,
+                    "Unit bounds differ from stored render"
+                );
+            }
+            let class = match self.cast(a, render.viewteam) {
+                Ok(key) => key,
+                Err(e) => return Ok(Some(format!("actor {id}: {e}"))),
+            };
+            let (w, h) = wh;
+            let (nw, nh, _, _) = dataset::letter(w, h, size);
+            let area = (bbox[2] - bbox[0]) as f64 * (bbox[3] - bbox[1]) as f64;
+            let support = pixels as f64 * (nw as f64 / w as f64) * (nh as f64 / h as f64);
+            let shortest = (((bbox[2] - bbox[0]) * nw) as f64 / w as f64)
+                .min(((bbox[3] - bbox[1]) * nh) as f64 / h as f64);
+            if support < 64. || shortest < 8. || pixels as f64 / area < 0.08 {
+                return Ok(Some(format!(
+                    "actor {id}: {class} too little visible support at {size}"
+                )));
+            }
+            add.push(dataset::Item {
+                id,
+                class,
+                bbox,
+                pixels,
+                team: a.team,
+                relation: a.relation.clone(),
+            });
+        }
+        for item in add {
+            s.mask_excludes.remove(&item.id);
+            s.objects.push(item);
+        }
+        ensure!(
+            s.mask_excludes.values().all(|v| v == "orb"),
+            "Unresolved visible unit"
+        );
+        Ok(None)
+    }
+}
+/// Keep actor identity and team in the source audit. Only assign separate
+/// detector IDs when a stable team cue is supported by the game assets and
+/// visible in the reviewed view. Viewer-relative and unknown skins share an ID.
+pub fn shared(role: &str) -> bool {
+    matches!(
+        role,
+        "walker"
+            | "base_sentry"
+            | "summon_turret"
+            | "summon_leech"
+            | "summon_skeleton"
+            | "summon_familiar"
+            | "summon_bishop"
+            | "summon_queen"
+            | "summon_rat"
+    )
+}
+pub fn visual(source: &str) -> &str {
+    match source.rsplit_once('_') {
+        Some((role, "amber" | "sapphire")) if shared(role) => role,
+        _ => source,
+    }
+}
+pub fn source_matches(source: &str, team: Option<u32>) -> bool {
+    if source.starts_with("hero_") {
+        return true;
+    }
+    match team {
+        Some(0 | 4) => {
+            source.starts_with("neutral_")
+                && !source.ends_with("_amber")
+                && !source.ends_with("_sapphire")
+        }
+        Some(n @ (2 | 3)) => {
+            !source.starts_with("neutral_")
+                && source
+                    .rsplit_once('_')
+                    .is_some_and(|(_, v)| Some(v) == side(n))
+        }
+        _ => false,
+    }
+}
+pub fn validate_team(class: &str, team: Option<u32>) -> bool {
+    if shared(class) {
+        return matches!(team, Some(2 | 3));
+    }
+    visual(class) == class && source_matches(class, team)
+}
+impl Catalog {
+    pub fn visual_classes(&self) -> Set<String> {
+        self.classes()
+            .iter()
+            .map(|n| visual(n).to_owned())
+            .collect()
+    }
+    pub fn class_links(&self) -> Map<String, String> {
+        self.classes()
+            .into_iter()
+            .map(|s| {
+                let v = visual(&s).to_string();
+                (s, v)
+            })
+            .collect()
+    }
+}
+#[test]
+fn team_identity_does_not_create_hidden_classes() {
+    for k in [
+        "walker",
+        "base_sentry",
+        "summon_bishop",
+        "summon_leech",
+        "summon_turret",
+        "summon_queen",
+        "summon_skeleton",
+        "summon_familiar",
+        "summon_rat",
+    ] {
+        for (t, s) in [(2, "amber"), (3, "sapphire")] {
+            let original = format!("{k}_{s}");
+            assert_eq!(visual(&original), k);
+            assert!(validate_team(k, Some(t)));
+            assert!(!validate_team(&original, Some(t)));
+            assert!(source_matches(&original, Some(t)));
+            assert!(!source_matches(&original, Some(5 - t)));
+        }
+        assert!(!validate_team(k, Some(4)));
+        assert!(!validate_team(k, None));
+    }
+    for k in [
+        "guardian",
+        "trooper_medic",
+        "trooper_ranged",
+        "trooper_melee",
+        "base_guardian",
+        "shrine",
+        "patron",
+    ] {
+        assert_ne!(
+            visual(&format!("{k}_amber")),
+            visual(&format!("{k}_sapphire"))
+        );
+        assert!(validate_team(&format!("{k}_amber"), Some(2)));
+        assert!(!validate_team(&format!("{k}_sapphire"), Some(2)));
+    }
+    assert_eq!(visual("neutral_library_watcher"), "neutral_library_watcher");
+    assert_eq!(visual("hero_20"), "hero_20");
+}

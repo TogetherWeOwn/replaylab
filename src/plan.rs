@@ -5,6 +5,8 @@ use crate::{
 };
 use glam::Vec3;
 use rayon::prelude::*;
+#[path = "scout.rs"]
+pub mod scout;
 const M: f32 = 1. / 0.0254;
 #[derive(Serialize)]
 struct Candidate {
@@ -64,12 +66,23 @@ fn shoulder(map: &Map, a: &Actor) -> Option<View> {
 fn visible_actor(a: &Actor) -> bool {
     a.hero.is_some_and(|id| id > 0) && a.hp.is_some_and(|hp| hp > 0)
 }
+// Aiming and ray sampling only. This height never defines the edges of a label.
+fn pivot_height(a: &Actor) -> f32 {
+    if a.orb.is_some() || a.skull.is_some() {
+        return 0.;
+    }
+    match a.unit.as_ref().and_then(|u| u.class.as_deref()) {
+        Some(k) if k.starts_with("walker_") || k.starts_with("patron_") => 3.5,
+        Some(k) if k.starts_with("guardian_") => 1.8,
+        Some(k) if k.starts_with("base_guardian_") || k.starts_with("shrine_") => 3.1,
+        Some("neutral_midboss") => 3.,
+        Some(k) if k.starts_with("trooper_") => 0.78,
+        Some(k) if k.starts_with("neutral_") => 0.65,
+        _ => 1.,
+    }
+}
 fn point_test(map: &Map, f: &Frame, v: &View, a: &Actor, id: &str) -> Option<Candidate> {
-    let size = if a.orb.is_some() || a.skull.is_some() {
-        0.
-    } else {
-        1.
-    };
+    let size = pivot_height(a);
     let base = Vec3::from(a.pos);
     let uv = |pt: Vec3| {
         let diff = pt - v.eye;
@@ -90,8 +103,13 @@ fn point_test(map: &Map, f: &Frame, v: &View, a: &Actor, id: &str) -> Option<Can
     for h in [0.18, 0.55, 0.95, 1.35, 1.72] {
         for w in [-0.26, 0., 0.26] {
             let p = base
-                + M * (v.right * w * if size == 0. { 0.4 } else { 1. }
-                    + Vec3::Z * if size == 0. { (h - 0.95) * 0.14 } else { h });
+                + M * (v.right * w * if size == 0. { 0.4 } else { size }
+                    + Vec3::Z
+                        * if size == 0. {
+                            (h - 0.95) * 0.14
+                        } else {
+                            h * size
+                        });
             if uv(p).is_none() {
                 continue;
             }
@@ -105,6 +123,9 @@ fn point_test(map: &Map, f: &Frame, v: &View, a: &Actor, id: &str) -> Option<Can
             let ray = p - v.eye;
             if f.actors.iter().any(|b| {
                 if a.entity == b.entity
+                    || b.unit
+                        .as_ref()
+                        .is_some_and(|u| !u.in_stream || u.reason.as_deref() == Some("carrier"))
                     || !b.hp.is_some_and(|x| x > 0)
                     || !(b.hero.is_some() || b.kind.starts_with("CNPC_"))
                 {
@@ -149,7 +170,14 @@ fn point_test(map: &Map, f: &Frame, v: &View, a: &Actor, id: &str) -> Option<Can
         pre_roll: f.tick.saturating_sub(128).max(1),
     })
 }
-fn frame(map: &Map, index: &Index, f: &Frame, filter: Option<u32>, fly: u32) -> Vec<Candidate> {
+fn frame(
+    map: &Map,
+    index: &Index,
+    f: &Frame,
+    filter: Option<u32>,
+    fly: u32,
+    unit_filter: Option<&str>,
+) -> Vec<Candidate> {
     let Some(now) = index.seconds(f) else {
         return vec![];
     };
@@ -162,6 +190,20 @@ fn frame(map: &Map, index: &Index, f: &Frame, filter: Option<u32>, fly: u32) -> 
         .collect();
     for a in &f.actors {
         if filter.is_some() && filter != a.hero {
+            continue;
+        }
+        if let Some(key) = unit_filter
+            && !a
+                .unit
+                .as_ref()
+                .and_then(|v| v.class.as_deref())
+                .is_some_and(|s| s == key || npc::visual(s) == key)
+        {
+            continue;
+        }
+        // Never aim an automated view at a returning trooper. Keep it in
+        // the list of possible secondary subjects for full-frame review.
+        if a.kind == "CNPC_Trooper" && a.trooper_history != Some(true) {
             continue;
         }
         let id = if visible_actor(a) {
@@ -180,8 +222,14 @@ fn frame(map: &Map, index: &Index, f: &Frame, filter: Option<u32>, fly: u32) -> 
             .into()
         } else if a.skull.is_some() && a.hp.unwrap_or(0) > 0 {
             "deadhead".into()
-        } else if a.kind.starts_with("CNPC_") && a.hp.unwrap_or(0) > 0 {
-            a.kind.clone()
+        } else if let Some(key) = a
+            .unit
+            .as_ref()
+            .filter(|v| v.in_stream)
+            .and_then(|v| v.class.as_ref())
+            && a.hp.unwrap_or(0) > 0
+        {
+            key.clone()
         } else {
             continue;
         };
@@ -193,10 +241,8 @@ fn frame(map: &Map, index: &Index, f: &Frame, filter: Option<u32>, fly: u32) -> 
                 out.push(row)
             }
         }
-        if !visible_actor(a) && a.orb.is_none() && a.skull.is_none() {
-            continue;
-        }
-        let pivot = Vec3::from(a.pos) + Vec3::Z * if visible_actor(a) { M } else { 0. };
+
+        let pivot = Vec3::from(a.pos) + Vec3::Z * pivot_height(a) * M;
         for i in 0..fly {
             let angles = [
                 8. + (i % 3) as f32 * 5.,
@@ -205,7 +251,9 @@ fn frame(map: &Map, index: &Index, f: &Frame, filter: Option<u32>, fly: u32) -> 
             let (dir, right, down) = axes(angles);
             let eye = pivot
                 - dir
-                    * if visible_actor(a) {
+                    * if a.unit.is_some() {
+                        (5. + (i % 4) as f32 * 2.) * M * pivot_height(a).max(0.9)
+                    } else if visible_actor(a) {
                         (6. + (i % 4) as f32 * 2.) * M
                     } else {
                         210.
@@ -229,11 +277,36 @@ fn frame(map: &Map, index: &Index, f: &Frame, filter: Option<u32>, fly: u32) -> 
     }
     out
 }
-pub fn run(home: &Path, path: &Path, out: &Path, hero: Option<u32>, fly: u32) -> Result<()> {
+pub fn run(
+    home: &Path,
+    path: &Path,
+    out: &Path,
+    hero: Option<u32>,
+    fly: u32,
+    unit: Option<&str>,
+) -> Result<()> {
     ensure!(fly <= 360, "Use up to one view per degree");
     let s = install::identity()?.1;
     let idx: Index = read(&path.join("index.json"))?;
     ensure!(s.client == idx.client, "Stale index");
+    if unit.is_some()
+        || idx
+            .frames
+            .iter()
+            .flat_map(|f| &f.actors)
+            .any(|a| a.unit.is_some())
+    {
+        let registry = npc::Catalog::current(home)?;
+        registry.verify(&idx, &path.join("npcs.json"))?;
+        if let Some(key) = unit {
+            ensure!(
+                hero.is_none()
+                    && (registry.classes().contains(key)
+                        || registry.visual_classes().contains(key)),
+                "Choose one known unit class and omit --hero"
+            );
+        }
+    }
     ensure!(!out.exists(), "Choose a new queue path");
     let dir = match install::active(home, &s) {
         Ok(dir) => dir,
@@ -258,7 +331,7 @@ pub fn run(home: &Path, path: &Path, out: &Path, hero: Option<u32>, fly: u32) ->
     let rows: Vec<_> = idx
         .frames
         .par_iter()
-        .flat_map_iter(|f| frame(&map, &idx, f, hero, fly))
+        .flat_map_iter(|f| frame(&map, &idx, f, hero, fly, unit))
         .collect();
     let mut rows = rows;
     rows.sort_by_key(|r| (r.tick, r.viewer, r.target, r.angles[1].to_bits()));
@@ -278,4 +351,165 @@ fn basis() {
     assert_eq!(f, Vec3::X);
     assert_eq!(r, -Vec3::Y);
     assert_eq!(d, -Vec3::Z);
+}
+
+#[derive(Serialize)]
+pub(crate) struct Projected {
+    pub id: u32,
+    pub class: String,
+    pub x: f32,
+    pub y: f32,
+    pub depth_m: f32,
+    pub clear: usize,
+    pub on_screen: usize,
+    pub surface_mask: u32,
+    pub watch: bool,
+    pub edge_check: bool,
+    pub primary: bool,
+}
+// A map ray can hit scenery that is missing in the replay. Near a border
+// even a small pose error can hide a second subject from the ray grid.
+// Use twice the projected pivot height as a conservative margin.
+fn edge_check([x, y, z]: [f32; 3], scale: f32, w: u32, h: u32) -> bool {
+    let margin = 2. * (w as f32 * 0.375) * scale / z;
+    x.min(w as f32 - x).min(y).min(h as f32 - y) <= margin
+}
+#[test]
+fn blocked_trooper_at_the_edge_still_requires_review() {
+    for v in [
+        [31., 447., 37.4],
+        [2529., 447., 37.4],
+        [1280., 1418., 37.4],
+        [1280., 26., 37.4],
+    ] {
+        assert!(edge_check(v, 0.78, 2560, 1440));
+        assert!(edge_check([v[0] / 8., v[1] / 8., v[2]], 0.78, 320, 180));
+    }
+    assert!(!edge_check([1280., 720., 37.4], 0.78, 2560, 1440));
+}
+/// Only a shortlist. A conservative envelope catches edge fragments even if
+/// the feet or center are behind cover. No label dimensions derive from it.
+pub(crate) fn inspect_view(
+    map: &Map,
+    frame: &Frame,
+    pose: [f64; 6],
+    target: u32,
+    width: u32,
+    height: u32,
+) -> Vec<Projected> {
+    let (dir, right, down) = axes([pose[3] as f32, pose[4] as f32]);
+    let eye = Vec3::new(pose[0] as f32, pose[1] as f32, pose[2] as f32);
+    let proj = |p: Vec3| -> Option<[f32; 3]> {
+        let q = p - eye;
+        let z = q.dot(dir);
+        if z < 8. {
+            return None;
+        }
+        let lens = width as f32 * 0.375;
+        Some([
+            width as f32 * 0.5 + lens * q.dot(right) / z,
+            height as f32 * 0.5 + lens * q.dot(down) / z,
+            z / M,
+        ])
+    };
+    let mut list = Vec::new();
+    for a in frame.actors.iter().filter(|a| {
+        visible_actor(a)
+            || a.unit
+                .as_ref()
+                .is_some_and(|u| u.in_stream && u.class.is_some() && a.hp.is_some_and(|hp| hp > 0))
+    }) {
+        let scale = pivot_height(a);
+        let base = Vec3::from(a.pos);
+        let mut clear = 0;
+        let mut n = 0;
+        let mut mask = 0;
+        let mut center = proj(base + Vec3::Z * M * scale);
+        for z in [0.08, 0.5, 1.0, 1.5, 1.8, 2.1, 2.45] {
+            for dx in [-0.65, -0.33, 0., 0.33, 0.65] {
+                let p = base + (Vec3::Z * z + right * dx) * M * scale;
+                let Some(xyz) = proj(p) else {
+                    continue;
+                };
+                if !(0.0..width as f32).contains(&xyz[0]) || !(0.0..height as f32).contains(&xyz[1])
+                {
+                    continue;
+                }
+                center.get_or_insert(xyz);
+                n += 1;
+                let hit = map.trace(eye, p);
+                mask |= hit.surface_mask;
+                if hit.wall.is_none() {
+                    clear += 1;
+                }
+            }
+        }
+        let Some([x, y, depth_m]) = center else {
+            continue;
+        };
+        if n > 0 {
+            let edge_check = edge_check([x, y, depth_m], scale, width, height);
+            list.push(Projected {
+                id: a.entity,
+                class: a
+                    .unit
+                    .as_ref()
+                    .and_then(|u| u.class.clone())
+                    .unwrap_or_else(|| format!("hero_{}", a.hero.unwrap())),
+                x,
+                y,
+                depth_m,
+                clear,
+                on_screen: n,
+                surface_mask: mask,
+                watch: clear > 0 || edge_check,
+                edge_check,
+                primary: a.entity == target,
+            });
+        }
+    }
+    list
+}
+
+/// Select distinct, isolated starting views. Nothing here confirms pixels.
+pub(crate) fn isolated(
+    map: &Map,
+    idx: &Index,
+    f: &Frame,
+    hero: u32,
+    views: u32,
+) -> Option<serde_json::Value> {
+    if f.tick < 1920 {
+        return None;
+    }
+    let mut candidates = frame(map, idx, f, Some(hero), views, None);
+    candidates.retain(|c| {
+        c.viewer.is_none() && c.clear == 15 && c.foreground == 0 && c.mask == 0 && c.pre_roll > 1
+    });
+    // Rotate the distance preference so a batch need not consist of identical scales.
+    if !candidates.is_empty() {
+        let n = candidates.len();
+        candidates.rotate_left((idx.match_id as usize + hero as usize + f.tick as usize / 640) % n);
+    }
+    for c in candidates {
+        let [x, y, z] = c.position;
+        let [pitch, yaw] = c.angles;
+        let guard = inspect_view(
+            map,
+            f,
+            [x as f64, y as f64, z as f64, pitch as f64, yaw as f64, 0.],
+            c.target,
+            1600,
+            900,
+        );
+        if guard.iter().any(|a| a.watch && !a.primary)
+            || !guard.iter().any(|a| a.primary && a.clear >= 32)
+        {
+            continue;
+        }
+        let mut row = serde_json::to_value(c).ok()?;
+        row["geometry_only"] = serde_json::to_value(&guard).ok()?;
+        return Some(row);
+    }
+    None
 }
