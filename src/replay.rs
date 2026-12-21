@@ -1,0 +1,337 @@
+use source2_demo::prelude::*;
+use std::{
+    collections::{BTreeMap as Map, BTreeSet as Set},
+    fs::File,
+    io::BufReader,
+};
+#[derive(Default)]
+struct Study {
+    match_id: Option<u32>,
+    frames: Vec<Frame>,
+    ticks: Set<u32>,
+    stride: u32,
+    pauses: Map<u32, (i32, bool)>,
+    orbs: Map<(u32, u32, i32), Launch>,
+    skulls: Set<(u32, u32)>,
+    states: Set<i32>,
+    missing: usize,
+}
+#[derive(Debug)]
+struct Launch {
+    start: f32,
+    open: f32,
+    close: f32,
+    class: u32,
+    first: u32,
+    last: u32,
+    unstable: bool,
+}
+fn integer(x: &Entity, k: &str) -> Option<i32> {
+    if let Ok(FieldValue::Signed32(v)) = x.get_property(k) {
+        Some(*v)
+    } else {
+        None
+    }
+}
+fn time(x: &Entity, k: &str) -> Option<f32> {
+    if let Ok(FieldValue::Float(v)) = x.get_property(k)
+        && v.is_finite()
+    {
+        return Some(*v);
+    }
+    None
+}
+fn flag(x: &Entity, k: &str) -> Option<bool> {
+    if let Ok(FieldValue::Boolean(v)) = x.get_property(k) {
+        Some(*v)
+    } else {
+        None
+    }
+}
+fn window(x: &Entity) -> Option<(i32, f32, f32, f32, u32)> {
+    let Ok(FieldValue::Unsigned32(id)) = x.get_property("m_nSubclassID") else {
+        return None;
+    };
+    Some((
+        integer(x, "m_nLaunchNum")?,
+        time(x, "m_timeLaunch")?,
+        time(x, "m_flAttackableTime")?,
+        time(x, "m_flEndAttackableTime")?,
+        *id,
+    ))
+}
+impl Observer for Study {
+    fn on_tick_end(&mut self, c: &Context) -> ObserverResult {
+        let tick = c.tick();
+        if tick == 0
+            || tick == u32::MAX
+            || !(self.ticks.contains(&tick)
+                || (self.stride > 0 && tick.is_multiple_of(self.stride)))
+        {
+            return Ok(());
+        }
+        let mut actors = Vec::new();
+        for x in c.entities().iter() {
+            let name = x.class().name();
+            if !matches!(
+                name,
+                "CCitadelPlayerPawn" | "CItemXP" | "CNecro_HauntingSkullEntity"
+            ) && !name.starts_with("CNPC_")
+            {
+                continue;
+            }
+            let Some(pos) = origin(x) else { continue };
+            let hero = uint(x, "m_CCitadelHeroComponent.m_spawnedHero.m_nHeroID");
+            let controller = uint(x, "m_hController")
+                .and_then(|h| c.entities().get_by_handle(h as usize).ok())
+                .map(|y| y.index());
+            let angles = if let Ok(FieldValue::Vector3D(v)) = x.get_property("m_angEyeAngles") {
+                Some([v[0], v[1]])
+            } else {
+                None
+            };
+            let team = if let Ok(FieldValue::Unsigned8(v)) = x.get_property("m_iTeamNum") {
+                Some(*v)
+            } else {
+                None
+            };
+            let hp = integer(x, "m_iHealth");
+            let skull = integer(x, "m_eSkullState");
+            let orb = window(x);
+            actors.push(Actor {
+                entity: x.index(),
+                serial: x.serial(),
+                kind: name.into(),
+                pos,
+                hero,
+                controller,
+                angles,
+                team,
+                hp,
+                skull,
+                orb,
+            });
+        }
+        actors.sort_by_key(|a| a.entity);
+        self.frames.push(Frame {
+            tick,
+            net: c.net_tick(),
+            actors,
+        });
+        Ok(())
+    }
+    fn interests(&self) -> Interests {
+        Interests::ENTITY_STATE | Interests::ENTITY_EVENTS | Interests::TICK_END
+    }
+    fn on_entity(&mut self, c: &Context, e: EntityEvents, x: &Entity) -> ObserverResult {
+        if matches!(e, EntityEvents::Deleted) {
+            return Ok(());
+        }
+        let n = c.net_tick();
+        match x.class().name() {
+            "CCitadelGameRulesProxy" => {
+                if let Some(mid) = uint(x, "m_pGameRules.m_unMatchID")
+                    && mid > 0
+                {
+                    self.match_id = Some(mid);
+                }
+                if let (Some(p), Some(b)) = (
+                    integer(x, "m_pGameRules.m_nTotalPausedTicks"),
+                    flag(x, "m_pGameRules.m_bGamePaused"),
+                ) && self.pauses.last_key_value().map(|(_, v)| *v) != Some((p, b))
+                {
+                    self.pauses.insert(n, (p, b));
+                }
+            }
+            "CNecro_HauntingSkullEntity" => {
+                self.skulls.insert((x.index(), x.serial()));
+                if let Some(s) = integer(x, "m_eSkullState") {
+                    self.states.insert(s);
+                }
+            }
+            "CItemXP" => {
+                if let Some((id, start, open, close, class)) = window(x) {
+                    let l = self
+                        .orbs
+                        .entry((x.index(), x.serial(), id))
+                        .or_insert(Launch {
+                            start,
+                            open,
+                            close,
+                            class,
+                            first: n,
+                            last: n,
+                            unstable: false,
+                        });
+                    l.unstable |=
+                        (start, open, close, class) != (l.start, l.open, l.close, l.class);
+                    l.last = n;
+                } else {
+                    self.missing += 1;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+fn clock(t: u32, pauses: &Map<u32, (i32, bool)>) -> Option<i64> {
+    let (_, &(p, b)) = pauses.range(..=t).next_back()?;
+    if b || p < 0 || p as u32 > t {
+        return None;
+    }
+    Some(t as i64 - p as i64)
+}
+use anyhow::{Context as _, ensure};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+fn uint(x: &Entity, k: &str) -> Option<u32> {
+    if let Ok(FieldValue::Unsigned32(v)) = x.get_property(k) {
+        Some(*v)
+    } else {
+        None
+    }
+}
+fn origin(x: &Entity) -> Option<[f32; 3]> {
+    let mut pos = [0.; 3];
+    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+        let key = "CBodyComponent.m_skeletonInstance.m_vecOrigin.m_";
+        let Ok(FieldValue::Unsigned16(cell)) = x.get_property(&format!("{key}cell{axis}")) else {
+            return None;
+        };
+        pos[i] = (*cell as f32 - 64.) * 512. + time(x, &format!("{key}vec{axis}"))?;
+    }
+    Some(pos)
+}
+#[derive(Serialize, Deserialize)]
+pub struct Actor {
+    pub entity: u32,
+    pub serial: u32,
+    pub kind: String,
+    pub pos: [f32; 3],
+    pub hero: Option<u32>,
+    pub controller: Option<u32>,
+    pub angles: Option<[f32; 2]>,
+    pub team: Option<u8>,
+    pub hp: Option<i32>,
+    pub skull: Option<i32>,
+    pub orb: Option<(i32, f32, f32, f32, u32)>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Frame {
+    pub tick: u32,
+    pub net: u32,
+    pub actors: Vec<Actor>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Index {
+    pub demo: String,
+    pub match_id: u32,
+    pub client: u32,
+    pub frames: Vec<Frame>,
+    pub pauses: Map<u32, (i32, bool)>,
+}
+impl Index {
+    pub fn seconds(&self, f: &Frame) -> Option<f64> {
+        clock(f.net, &self.pauses).map(|t| t as f64 / 64.)
+    }
+}
+pub fn run(
+    input: &Path,
+    out: &Path,
+    ticks: Vec<u32>,
+    stride: u32,
+    client: u32,
+) -> anyhow::Result<()> {
+    ensure!(!out.exists(), "Choose a new index directory");
+    let demo = crate::install::sha(input)?;
+    let mut p = Parser::from_reader(BufReader::new(File::open(input)?))?;
+    let r = p.register_observer::<Study>();
+    r.borrow_mut().ticks = ticks.into_iter().collect();
+    r.borrow_mut().stride = stride;
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.run_to_end()));
+    parsed.map_err(|_| {
+        anyhow::anyhow!("Unrecognized replay encoding. Recording held out without writing labels.")
+    })??;
+    let build = p.context().game_build();
+    ensure!(
+        build == client,
+        "Different replay client {build}. Current client {client}. Quarantine this recording"
+    );
+    let info = p.replay_info();
+    let rate = info.playback_ticks.context("Missing ticks")? as f32
+        / info.playback_time.context("Missing duration")?;
+    ensure!((rate - 64.).abs() < 0.1, "Unsupported tick rate {rate}");
+    let mut s = r.borrow_mut();
+    let mid = s.match_id.context("Missing match ID")?;
+    ensure!(
+        s.missing == 0 && !s.orbs.is_empty(),
+        "Unsupported orb schema"
+    );
+    ensure!(
+        s.ticks
+            .iter()
+            .all(|t| s.frames.iter().any(|f| f.tick == *t)),
+        "Requested tick unavailable"
+    );
+    ensure!(
+        s.frames.iter().any(|f| f
+            .actors
+            .iter()
+            .any(|a| a.hero.is_some() && a.angles.is_some())),
+        "Missing player data"
+    );
+    let mut launches = vec![];
+    let mut shortened = 0;
+    for (&(entity, serial, id), l) in &s.orbs {
+        ensure!(
+            !l.unstable && 0. < l.start && l.start <= l.open && l.open < l.close,
+            "Unstable launch"
+        );
+        let a = clock(l.first, &s.pauses).context("Pause at launch")?;
+        let b = clock(l.last, &s.pauses).context("Pause at last update")?;
+        ensure!(
+            (0..=1).contains(&(a - (l.start * 64.).round() as i64)),
+            "Clock disagreement"
+        );
+        if (b as f64) < l.close as f64 * 64. {
+            shortened += 1;
+        }
+        launches.push(serde_json::json!({"entity":entity,"serial":serial,"launch":id,"start":l.start,"open":l.open,"close":l.close,"subclass":l.class,"first_net":l.first,"last_net":l.last}));
+    }
+    let index = Index {
+        demo,
+        match_id: mid,
+        client: build,
+        frames: std::mem::take(&mut s.frames),
+        pauses: s.pauses.clone(),
+    };
+    ensure!(
+        index.demo == crate::install::sha(input)?,
+        "Recording changed"
+    );
+    let parent = out
+        .parent()
+        .filter(|x| !x.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let stage = tempfile::tempdir_in(parent)?;
+    crate::write(&stage.path().join("launches.json"), &launches)?;
+    crate::write(&stage.path().join("index.json"), &index)?;
+    std::fs::rename(stage.path(), out)?;
+    println!(
+        "Match {mid}, {build}, {} snapshots, {} launches, {shortened} end early, {} skulls",
+        index.frames.len(),
+        launches.len(),
+        s.skulls.len()
+    );
+    Ok(())
+}
+#[test]
+fn pause_intervals() {
+    let p = Map::from([(1, (0, false)), (6, (0, true)), (15, (9, false))]);
+    assert_eq!(clock(0, &p), None);
+    assert_eq!(clock(5, &p), Some(5));
+    assert_eq!(clock(8, &p), None);
+    assert_eq!(clock(15, &p), Some(6));
+}
