@@ -15,10 +15,10 @@ Use stable Rust on Windows with Steam, Deadlock and Source2Viewer-CLI installed.
     cargo clippy --locked --release --all-targets -- -D warnings
     .\target\release\replaylab.exe doctor
     .\target\release\replaylab.exe prepare
-    .\target\release\replaylab.exe index match.dem index-dir --ticks 1920
+    .\target\release\replaylab.exe index match.dem index-dir --ticks 1920 --stride 0
     .\target\release\replaylab.exe plan index-dir queue.json --fly 3
 
-Use a fresh index directory and queue filename. The optional ignored local_mesh test writes geometry into REPLAYLAB_FIXTURE. Use an isolated copy with maps/dl_midtown.gltf and its external buffers. Never point the test at the active cache.
+Explicit ticks supplement the periodic samples. Set stride to zero for a single tick. Row numbers are local to a queue. Always check the tick, target and pose before selecting a row. Use a fresh index directory and queue filename. The optional ignored local_mesh test writes geometry into REPLAYLAB_FIXTURE. Use an isolated copy with maps/dl_midtown.gltf and its external buffers. Never point the test at the active cache.
 
 ## Validate a free camera
 
