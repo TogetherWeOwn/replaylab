@@ -437,6 +437,16 @@ fn pivot_height(a: &Actor) -> f32 {
         _ => 1.,
     }
 }
+// Only clear the subject's own skinned material. Other actors and
+// world surfaces still need inspection, even on a clear shot.
+fn shrine_origin(a: &Actor) -> Option<Vec3> {
+    (subject(a) == "destroyable_building"
+        && a.unit
+            .as_ref()
+            .and_then(|u| u.class.as_deref())
+            .is_some_and(|k| matches!(k, "shrine_amber" | "shrine_sapphire")))
+    .then(|| Vec3::from(a.pos))
+}
 fn point_test(map: &Map, f: &Frame, v: &View, a: &Actor, id: &str) -> Option<Candidate> {
     let size = pivot_height(a);
     let base = Vec3::from(a.pos);
@@ -469,7 +479,7 @@ fn point_test(map: &Map, f: &Frame, v: &View, a: &Actor, id: &str) -> Option<Can
             if uv(p).is_none() {
                 continue;
             }
-            let hit = map.trace(v.eye, p);
+            let hit = map.trace_to(v.eye, p, shrine_origin(a));
             mask |= hit.surface_mask;
             front |= hit.front;
             back |= hit.back;
@@ -968,7 +978,7 @@ fn inspect_candidates(
                 }
                 center.get_or_insert(xyz);
                 n += 1;
-                let hit = map.trace(eye, p);
+                let hit = map.trace_to(eye, p, shrine_origin(a));
                 mask |= hit.surface_mask;
                 if hit.wall.is_none() {
                     if isolated && a.entity != target {

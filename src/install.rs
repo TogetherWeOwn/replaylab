@@ -107,12 +107,18 @@ pub fn identity() -> Result<(PathBuf, Source)> {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Manifest {
+    #[serde(default)]
+    pub geometry_version: u32,
     pub source: Source,
     pub artifacts: BTreeMap<String, String>,
     pub layers: [usize; 8],
 }
 pub fn valid(dir: &Path, s: &Source) -> Result<Manifest> {
     let m: Manifest = read(&dir.join("manifest.json"))?;
+    ensure!(
+        m.geometry_version == geo::GEOMETRY_VERSION,
+        "Outdated map geometry. Run prepare to rebuild"
+    );
     ensure!(
         &m.source == s,
         "Cache belongs to another installation version"
@@ -261,7 +267,7 @@ pub fn build(home: &Path, force: bool, extract_only: bool) -> Result<()> {
     write(
         &d.join("recipe.json"),
         &serde_json::json!({
-            "replaylab":env!("CARGO_PKG_VERSION"),"parser":"source2-demo 0.6.2","index_format":1,
+            "replaylab":env!("CARGO_PKG_VERSION"),"parser":"source2-demo 0.6.2","index_format":1,"geometry_version":geo::GEOMETRY_VERSION,
             "extractor_sha256":s.hashes["extractor"],"extractor_options":["gltf","materials","textures_adapt"],
             "capture":{"aspect":[16,9],"tick_hz":64,"preroll_ticks":128,"orb_margin_s":0.05,"pixel_review":true},
             "warnings":warnings, "definitions":roster,"source_geometry":stage_hashes(d)?
@@ -290,6 +296,7 @@ pub fn build(home: &Path, force: bool, extract_only: bool) -> Result<()> {
     write(
         &d.join("manifest.json"),
         &Manifest {
+            geometry_version: geo::GEOMETRY_VERSION,
             source: s.clone(),
             artifacts,
             layers,
@@ -401,6 +408,7 @@ mod tests {
         write(
             &d.join("manifest.json"),
             &Manifest {
+                geometry_version: geo::GEOMETRY_VERSION,
                 source: original.clone(),
                 artifacts,
                 layers: [1; 8],
@@ -408,6 +416,14 @@ mod tests {
         )?;
         fs::write(h.path().join("current"), "build-1")?;
         ensure!(active(h.path(), &original)? == d);
+        let manifest = d.join("manifest.json");
+        let current: serde_json::Value = read(&manifest)?;
+        let mut old = current.clone();
+        old.as_object_mut().unwrap().remove("geometry_version");
+        write(&manifest, &old)?;
+        assert!(active(h.path(), &original).is_err());
+        write(&manifest, &current)?;
+        assert_eq!(active(h.path(), &original)?, d);
         for key in ["map", "material", "season"] {
             let mut next = original.clone();
             next.hashes.insert(key.to_string(), "changed".to_string());

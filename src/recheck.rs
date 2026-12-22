@@ -207,7 +207,7 @@ pub fn run(home: &Path, args: Recheck) -> Result<()> {
         ensure!(install::sha(path)? == *hash, "Manifest changed");
     }
     let report = json!({"checked":results.len(),"held":held,"matches":matches.len(),
-        "client":source.client,"locations_sha256":locations,"sources_sha256":source_hash,"manifest_sha256":files.iter().map(|(_,h)|h).collect::<Vec<_>>(),
+        "geometry_version":geo::GEOMETRY_VERSION,"client":source.client,"locations_sha256":locations,"sources_sha256":source_hash,"manifest_sha256":files.iter().map(|(_,h)|h).collect::<Vec<_>>(),
         "frames":results,"note":"Replay, source and geometry checks only. Inspect the pixels independently."});
     publish(&args.out, &report, held)?;
     println!(

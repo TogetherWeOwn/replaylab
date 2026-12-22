@@ -18,6 +18,13 @@ Use stable Rust on Windows with Steam, Deadlock and Source2Viewer-CLI installed.
     .\target\release\replaylab.exe index match.dem index-dir --ticks 1920 --stride 0
     .\target\release\replaylab.exe plan index-dir queue.json --fly 3
 
+After upgrading the geometry reader, run `prepare` before using the map. It
+keeps the previous build and lets a verified replacement become active.
+Geometry version 2 places skinned objects using their joints and inverse
+bind matrices. Their rest pose cannot prove that a wall hides an actor.
+Recheck old reviews after a rebuild. The recordings and original decisions
+stay unchanged.
+
 Explicit ticks supplement the periodic samples. Set stride to zero for a single tick. Row numbers are local to a queue. Always check the tick, target and pose before selecting a row. Use a fresh index directory and queue filename. The optional ignored local_mesh test writes geometry into REPLAYLAB_FIXTURE. Use an isolated copy with maps/dl_midtown.gltf and its external buffers. Never point the test at the active cache.
 
 ## Class policy
