@@ -356,6 +356,12 @@ The exported PNGs are shuffled with a seed and sampled across source groups. Thi
 
 Replace the example IDs with the sample IDs already in the sheet. The grader rechecks the export, selected frames and saved review settings. It matches boxes one to one with an intersection over union of at least 0.90 by default. Choose a different `--min-iou` when creating a review. The stored setting applies when scoring. With class keys, a pair also has to agree on class. Inspect both annotations if there is any unmatched box on either side. An edge disagreement can produce two unmatched boxes. The two versions can both be wrong. Inspect the original at native resolution, especially thin weapons, crowns, flames, motion trails and objects behind walls. If there is still doubt, hold that whole frame for re-export. The grader never edits labels or authorizes automatic acceptance.
 
+A reviewer who sees an object but cannot identify it can put `?` in the class column alongside four coordinates on a class sheet. Keep any other boxes in that frame. Use `unclear` alone when the shape or count cannot be assessed. Only use `empty` when the entire scene has no eligible objects. A boxes-only sheet still takes `object`.
+
+The main score skips frames with an unknown name. The separate `comparison` counts geometry matches on all measured frames, including objects marked `?`. It also reports count differences and compares class lists with repetitions. Matching lists alone can hide a swap, so check `same_geometry_different_labels` for frames where all boxes match geometrically but no full assignment respects the names. A completely unclear scene contributes no counts, boxes or classes to either comparison.
+
+In each detail, `edge_delta_px` gives the review edge minus the exported edge in pixels, ordered left, top, right, bottom. When exactly one unmatched box remains on each side and they overlap, `inspect_overlap` shows their shifts for inspection. This is a lead for visual review. It adds no match, does not identify a ground truth and never changes the dataset.
+
 ### Check for visually repeated scenes and objects
 
     & $lab similar review640 overlap-check --require-clock-proof --preview

@@ -184,7 +184,7 @@ fn answers(
                     if boxes_only {
                         class == "object"
                     } else {
-                        names.iter().any(|name| name == class)
+                        class == "?" || names.iter().any(|name| name == class)
                     },
                     "Unrecognized class for {id}"
                 );
@@ -283,6 +283,106 @@ struct Summary {
     reviewer_only: usize,
     paired_boxes: usize,
 }
+// This second pass never supplies a match to the primary score. A reviewer
+// can see a shape without knowing its class. Preserve those coordinates.
+#[derive(Default, Serialize)]
+struct Comparison {
+    geometry: Summary,
+    count_disagreements: usize,
+    unknown_class_boxes: usize,
+    class_lists_compared: usize,
+    same_class_lists: usize,
+    same_geometry_different_labels: usize,
+}
+fn class_list(v: &[Object]) -> Vec<&str> {
+    let mut keys: Vec<_> = v.iter().map(|o| o.class.as_str()).collect();
+    keys.sort_unstable();
+    keys
+}
+fn edge_detail(a: &Object, b: &Object, i: usize, j: usize, boxes_only: bool) -> Value {
+    let delta: [i64; 4] = std::array::from_fn(|k| i64::from(b.rect[k]) - i64::from(a.rect[k]));
+    let names = (!boxes_only && b.class != "?").then_some(a.class == b.class);
+    json!({"export_index":i,"review_index":j,"iou":propose::overlap(a.rect,b.rect),
+           "edge_delta_px":delta,"same_class":names})
+}
+impl Summary {
+    fn record(&mut self, exported: usize, reviewed: usize, paired: usize) -> bool {
+        self.frames += 1;
+        self.export_only += exported - paired;
+        self.reviewer_only += reviewed - paired;
+        self.paired_boxes += paired;
+        let agree = exported == paired && reviewed == paired;
+        if agree {
+            self.agreed_frames += 1;
+            self.agreed_empty += usize::from(exported == 0);
+        } else {
+            self.disputed_frames += 1;
+        }
+        agree
+    }
+    fn skip(&mut self) {
+        self.frames += 1;
+        self.unclear_frames += 1;
+    }
+}
+impl Comparison {
+    fn measure(
+        &mut self,
+        expected: &[Object],
+        blind: &[Object],
+        boxes_only: bool,
+        min_iou: f64,
+        strict: &[(usize, usize, f64)],
+    ) -> Value {
+        let missing = blind.iter().filter(|o| o.class == "?").count();
+        self.unknown_class_boxes += missing;
+        let known = !boxes_only && missing == 0;
+        let same_classes = known.then(|| class_list(expected) == class_list(blind));
+        self.class_lists_compared += usize::from(known);
+        self.same_class_lists += usize::from(same_classes == Some(true));
+        self.count_disagreements += usize::from(expected.len() != blind.len());
+        // A complete class-aware assignment is also a complete assignment
+        // without classes. Reuse it to avoid artificial swaps in crowds.
+        let complete = strict.len() == expected.len() && strict.len() == blind.len();
+        let geometry;
+        let links = if boxes_only || complete {
+            strict
+        } else {
+            geometry = pairs(expected, blind, true, min_iou);
+            &geometry
+        };
+        let agree = self
+            .geometry
+            .record(expected.len(), blind.len(), links.len());
+        self.same_geometry_different_labels += usize::from(known && agree && !complete);
+        let mut left = vec![true; expected.len()];
+        let mut right = vec![true; blind.len()];
+        let mut matched = Vec::new();
+        for &(i, j, _) in links {
+            left[i] = false;
+            right[j] = false;
+            matched.push(edge_detail(&expected[i], &blind[j], i, j, boxes_only));
+        }
+        let indices = |v: Vec<bool>| {
+            v.into_iter()
+                .enumerate()
+                .filter_map(|(i, free)| free.then_some(i))
+                .collect::<Vec<_>>()
+        };
+        let (left, right) = (indices(left), indices(right));
+        // With only one unpaired box on each side, show edge shifts
+        // if they overlap. Never force a correspondence in a crowd.
+        let inspect = match (&left[..], &right[..]) {
+            (&[i], &[j]) if propose::overlap(expected[i].rect, blind[j].rect) > 0. => {
+                Some(edge_detail(&expected[i], &blind[j], i, j, boxes_only))
+            }
+            _ => None,
+        };
+        json!({"same_count":expected.len()==blind.len(),"same_class_list":same_classes,
+               "geometry_agrees":agree,"geometry_pairs":matched,
+               "unpaired_export":left,"unpaired_review":right,"inspect_overlap":inspect})
+    }
+}
 fn grade(
     cases: &[Sample],
     responses: &Map<String, Answer>,
@@ -290,37 +390,42 @@ fn grade(
     min_iou: f64,
 ) -> Value {
     let mut totals = Summary::default();
+    let mut comparison = Comparison::default();
     let mut details = vec![];
     for s in cases {
-        totals.frames += 1;
-        let answer = &responses[&s.key];
-        let blind: &[Object] = match answer {
+        let blind: &[Object] = match &responses[&s.key] {
             Answer::Unclear => {
-                totals.unclear_frames += 1;
+                totals.skip();
+                comparison.geometry.skip();
                 details.push(json!({"sample":s.key,"frame":s.frame,"split":s.split,"group":s.group,"outcome":"unclear"}));
                 continue;
             }
             Answer::Empty => &[],
             Answer::Boxes(v) => v,
         };
-        let matched = pairs(&s.expected, blind, boxes_only, min_iou);
-        let agree = matched.len() == s.expected.len() && matched.len() == blind.len();
-        if agree {
-            totals.agreed_frames += 1;
-            totals.agreed_empty += usize::from(blind.is_empty());
+        let unknown = blind.iter().any(|v| v.class == "?");
+        let matched = if unknown {
+            Vec::new()
         } else {
-            totals.disputed_frames += 1;
-        }
-        totals.export_only += s.expected.len() - matched.len();
-        totals.reviewer_only += blind.len() - matched.len();
-        totals.paired_boxes += matched.len();
+            pairs(&s.expected, blind, boxes_only, min_iou)
+        };
+        let outcome = if unknown {
+            totals.skip();
+            "unclear"
+        } else if totals.record(s.expected.len(), blind.len(), matched.len()) {
+            "agree"
+        } else {
+            "inspect"
+        };
+        let diagnostic = comparison.measure(&s.expected, blind, boxes_only, min_iou, &matched);
         details.push(json!({"sample":s.key,"frame":s.frame,"split":s.split,"group":s.group,
-             "outcome":if agree{"agree"}else{"inspect"},"export":s.expected,"review":blind,
+             "outcome":outcome,"export":s.expected,"review":blind,"comparison":diagnostic,
              "pairs":matched.iter().map(|(a,b,iou)|json!({"export_index":a,"review_index":b,"iou":iou})).collect::<Vec<_>>() }));
     }
-    json!({"summary":totals,"boxes_only":boxes_only,"min_iou":min_iou,"details":details,
-        "message":"Agreement between two annotations only. Check both versions on every disagreement. Overlap below the threshold leaves both boxes unmatched. Unclear frames are excluded from box counts."})
+    json!({"summary":totals,"comparison":comparison,"boxes_only":boxes_only,"min_iou":min_iou,"details":details,
+        "message":"Annotation agreement only. An unknown class excludes the frame from the main score but preserves its geometry. A fully unclear frame has no box or count scores. Edge shifts are review minus export in left, top, right, bottom order. inspect_overlap is a diagnostic only. Both boxes remain unmatched."})
 }
+
 pub fn run(args: Remeasure) -> Result<()> {
     let src = args.dataset.canonicalize()?;
     let out = &args.out;
@@ -417,7 +522,7 @@ pub fn run(args: Remeasure) -> Result<()> {
             if cfg.boxes_only {
                 "object"
             } else {
-                "a class key"
+                "a class key or ? for a visible object of unknown identity"
             }
         );
     }
@@ -443,6 +548,95 @@ mod tests {
             size: 320,
             expected: vec![rect(1)],
         }
+    }
+    fn score_mixed(rows: &str, boxes: Vec<Object>) -> Result<Value> {
+        let cases = [Sample {
+            expected: boxes,
+            ..frame()
+        }];
+        let keys = ["hero_1".into(), "hero_2".into()];
+        let response = answers(&cases, &format!("{HEADER}\n{rows}"), &keys, false)?;
+        Ok(grade(&cases, &response, false, 0.9))
+    }
+    #[test]
+    fn unsure_name_preserves_all_geometry_but_never_earns_class_credit() -> Result<()> {
+        let v = score_mixed(
+            "one,?,1,0,101,100\none,hero_1,151,0,251,100",
+            vec![rect(1), rect(151)],
+        )?;
+        assert_eq!(v["summary"]["unclear_frames"], 1);
+        assert_eq!(v["summary"]["paired_boxes"], 0);
+        let c = &v["comparison"];
+        assert_eq!(c["geometry"]["paired_boxes"], 2);
+        assert_eq!(c["geometry"]["agreed_frames"], 1);
+        assert_eq!(c["unknown_class_boxes"], 1);
+        assert_eq!(c["class_lists_compared"], 0);
+        let q = &v["details"][0]["comparison"];
+        assert!(q["geometry_pairs"][0]["same_class"].is_null());
+        assert_eq!(q["geometry_pairs"][1]["same_class"], true);
+        assert!(q["same_class_list"].is_null());
+        assert!(score_mixed("one,?,,,,", vec![rect(1)]).is_err());
+        assert!(
+            answers(
+                &[frame()],
+                &format!("{HEADER}\none,?,1,0,101,100"),
+                &[],
+                true
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    fn no_boxes_reported_is_distinct_from_no_judgement() -> Result<()> {
+        let v = score_mixed("one,unclear,,,,", vec![rect(1)])?;
+        let q = &v["comparison"];
+        assert_eq!(q["geometry"]["unclear_frames"], 1);
+        assert_eq!(q["count_disagreements"], 0);
+        assert_eq!(q["class_lists_compared"], 0);
+        let v = score_mixed("one,empty,,,,", vec![rect(1)])?;
+        assert_eq!(v["comparison"]["count_disagreements"], 1);
+        assert_eq!(v["comparison"]["geometry"]["export_only"], 1);
+        assert_eq!(v["details"][0]["comparison"]["unpaired_export"], json!([0]));
+        let empty = score_mixed("one,empty,,,,", Vec::new())?;
+        assert_eq!(empty["comparison"]["geometry"]["agreed_empty"], 1);
+        Ok(())
+    }
+    #[test]
+    fn preserve_multiplicity_and_detect_swapped_classes() -> Result<()> {
+        let mut second = rect(150);
+        second.class = "hero_2".into();
+        let rows = "one,hero_2,0,0,100,100\none,hero_1,150,0,250,100";
+        let v = score_mixed(rows, vec![rect(0), second])?;
+        assert_eq!(v["summary"]["disputed_frames"], 1);
+        assert_eq!(v["comparison"]["same_class_lists"], 1);
+        assert_eq!(v["comparison"]["same_geometry_different_labels"], 1);
+        assert_eq!(
+            v["details"][0]["comparison"]["geometry_pairs"][0]["same_class"],
+            false
+        );
+        let v = score_mixed(rows, vec![rect(0), rect(150)])?;
+        assert_eq!(v["comparison"]["same_class_lists"], 0);
+        assert_eq!(v["summary"]["paired_boxes"], 1);
+        Ok(())
+    }
+    #[test]
+    fn do_not_promote_or_force_a_below_threshold_overlap() -> Result<()> {
+        let rows = "one,hero_1,2,1,112,96";
+        let v = score_mixed(rows, vec![rect(10)])?;
+        let c = &v["details"][0]["comparison"];
+        assert_eq!(c["geometry_agrees"], false);
+        assert_eq!(c["unpaired_export"], json!([0]));
+        assert_eq!(c["unpaired_review"], json!([0]));
+        let link = &c["inspect_overlap"];
+        assert_eq!(link["edge_delta_px"], json!([-8, 1, 2, -4]));
+        assert!(link["iou"].as_f64().unwrap() < 0.9);
+        assert_eq!(v["comparison"]["geometry"]["paired_boxes"], 0);
+        for cases in [vec![rect(150)], vec![rect(10), rect(50)]] {
+            let v = score_mixed(rows, cases)?;
+            assert!(v["details"][0]["comparison"]["inspect_overlap"].is_null());
+        }
+        Ok(())
     }
     #[test]
     fn one_to_one_even_in_crowds() {
