@@ -125,6 +125,8 @@ enum Action {
     Scout(plan::scout::Scout),
     /// Study orb timing and Deadhead states. This command produces no labels.
     Events(plan::events::Events),
+    /// Re-index witnessed launch pairs that a fixed replay sampling interval can miss.
+    OrbIndex(plan::events::orb_index::OrbIndex),
     /// Check fixed NPC locations using independent same-build replays.
     Locations(locations::Locations),
     Plan {
@@ -195,6 +197,7 @@ fn main() -> Result<()> {
         Action::Locations(a) => locations::run(&dir, a)?,
         Action::Scout(a) => plan::scout::run(&dir, a)?,
         Action::Events(a) => plan::events::run(&dir, a)?,
+        Action::OrbIndex(a) => plan::events::orb_index::run(&dir, a)?,
         Action::Plan {
             index,
             out,

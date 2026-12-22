@@ -134,7 +134,14 @@ Use a fresh index when investigating short-lived actors. Earlier caches may lack
     & $lab events index-a skulls.json --kind deadhead --isolated --limit 4
     & $lab events index-a pickups.json --kind pickup --isolated --limit 4
 
-Each proposed in-window row can supply a suggested_before_tick. Index those earlier ticks together with the original ticks to produce paired views.
+A fixed stride can hit the same wave phase every time. For a paired study, sample directly from the launch ledger. Use an existing NPC index, its original recording and a fresh destination.
+
+    & $lab orb-index index-a match.dem launch-study --limit 48
+    & $lab events launch-study orb-pairs.json --kind orb --isolated --paired --limit 6
+
+The indexer schedules up to 128 pairs across launch subclasses. Use `--subclass N` on both commands for one subclass. It checks demo and engine clocks, pauses, pre-roll, active play, launch timing and early endings. It aims 12 ticks before and after the opening and can move the second sample closer to the opening for a short window. It reparses the recording to verify both stream observations. Check `orb-study.json` for witnessed pairs and holds. The camera planner evaluates all launches present at the chosen ticks, including nearby launches it can pair independently. Match rows by the entity, serial, launch number and reciprocal paired ticks. A witnessed pair is timing evidence only. Always inspect the image for a distinct, visible orb and seek-dependent effects.
+
+To revisit particular in-window rows instead, each can supply a suggested_before_tick. Index those earlier ticks together with the original ticks to produce paired views in a new destination.
 
     $ticks = (Get-Content orb-open.json -Raw | ConvertFrom-Json).rows | ForEach-Object { $_.tick; $_.event.suggested_before_tick }
     $list = ($ticks | Where-Object { $_ -gt 0 } | Sort-Object -Unique) -join ','

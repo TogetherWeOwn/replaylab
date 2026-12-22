@@ -1,6 +1,8 @@
 //! Offline candidate study for moving soul orbs and Graves's skulls.
 //! Neither attackability metadata nor a state number certifies visible pixels.
 use super::*;
+#[path = "orb_index.rs"]
+pub mod orb_index;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
