@@ -173,12 +173,86 @@ fn varied_pose_moves_subject_on_both_axes_without_changing_the_eye() {
     }
 }
 
+// Measured fly-camera framing for tall equipment and low floor creatures.
+// Keep it separate from occlusion probes. A probe at the chest does not
+// cover a banner tip, and neither of these estimates is a label.
+#[derive(Clone, Copy)]
+struct Framing {
+    aim: f32,
+    distance: f32,
+    bottom: f32,
+    top: f32,
+}
+fn framing(definition: &str) -> Option<Framing> {
+    let (aim, distance, bottom, top) = match definition {
+        "npc_boss_tier1" | "alt_npc_boss_tier1" => (3.4, 11.0, -0.4, 7.6),
+        "trooper_medic" => (1.5, 5.6, -0.35, 3.55),
+        "npc_base_defense_sentry" => (1.7, 7.8, -0.75, 4.2),
+        "npc_nurse_leech" => (0.25, 2.25, -0.15, 0.68),
+        _ => return None,
+    };
+    Some(Framing {
+        aim,
+        distance,
+        bottom,
+        top,
+    })
+}
+impl Framing {
+    fn fits(self, base: Vec3, v: &View) -> bool {
+        [self.bottom, self.top].into_iter().all(|h| {
+            let p = base + Vec3::Z * (h * M) - v.eye;
+            let z = p.dot(v.dir);
+            z > 8. && (0.045..0.955).contains(&(0.5 + (2. / 3.) * p.dot(v.down) / z))
+        })
+    }
+}
+#[test]
+fn keep_flag_and_staff_tips_in_frame() {
+    for k in [
+        "npc_boss_tier1",
+        "alt_npc_boss_tier1",
+        "trooper_medic",
+        "npc_base_defense_sentry",
+        "npc_nurse_leech",
+    ] {
+        let f = framing(k).unwrap();
+        for i in 0..3 {
+            let angles = [incline(k, i), 0.];
+            let (dir, right, down) = axes(angles);
+            let v = View {
+                eye: (Vec3::Z * f.aim - dir * f.distance) * M,
+                dir,
+                right,
+                down,
+                angles,
+                slot: None,
+                clip: false,
+            };
+            assert!(f.fits(Vec3::ZERO, &v), "{k} {i}");
+        }
+    }
+    let angles = [26., 18.];
+    let (dir, right, down) = axes(angles);
+    let v = View {
+        eye: (Vec3::Z * 1.8 - axes([8., 0.]).0 * 9.) * M,
+        dir,
+        right,
+        down,
+        angles,
+        slot: None,
+        clip: false,
+    };
+    assert!(!framing("npc_boss_tier1").unwrap().fits(Vec3::ZERO, &v));
+    assert!(framing("unknown").is_none());
+}
 fn incline(definition: &str, i: u32) -> f32 {
     let n = (i % 3) as usize;
     match definition {
         "npc_boss_tier3" => [-14., -19., -8.][n],
         "alt_npc_boss_tier3" => [0., -9., 5.][n],
         "npc_neutral_bug" => [49., 61., 34.][n],
+        "npc_nurse_leech" => [32., 46., 58.][n],
         "npc_neutral_bug_rat" | "npc_neutral_bug_rat_swarm" => [22., 33., 42.][n],
         k if k.starts_with("neutral_lantern_") => [-12., 0., 9.][n],
         _ => [8., 13., 18.][n],
@@ -397,7 +471,11 @@ fn frame(
             }
         }
 
-        let aim = custom_view(subject(a))
+        let framing = framing(subject(a));
+        let profile = framing
+            .map(|s| (s.aim, s.distance))
+            .or_else(|| custom_view(subject(a)));
+        let aim = profile
             .map(|(height, _)| height)
             .unwrap_or_else(|| pivot_height(a));
         let pivot = Vec3::from(a.pos) + Vec3::Z * aim * M;
@@ -405,7 +483,7 @@ fn frame(
             let angles = [incline(subject(a), i), fly_yaw(f.tick ^ a.entity, i, fly)];
             let eye = pivot
                 - axes(angles).0
-                    * if let Some((_, distance)) = custom_view(subject(a)) {
+                    * if let Some((_, distance)) = profile {
                         (1. + (i % 4) as f32 * 0.18) * distance * M
                     } else if a.unit.is_some() {
                         (5. + (i % 4) as f32 * 2.) * M * pivot_height(a).max(0.9)
@@ -432,7 +510,9 @@ fn frame(
                 slot: None,
                 clip: false,
             };
-            if let Some(row) = point_test(map, f, &v, a, &id) {
+            if framing.is_none_or(|s| s.fits(Vec3::from(a.pos), &v))
+                && let Some(row) = point_test(map, f, &v, a, &id)
+            {
                 out.push(row)
             }
         }

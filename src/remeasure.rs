@@ -1,0 +1,516 @@
+//! Blind, full-frame remeasurement of an existing export. No label changes.
+use super::{Label, Row};
+use crate::*;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::io::{BufRead, BufReader};
+
+#[derive(clap::Args)]
+pub struct Remeasure {
+    /// Audited YOLO dataset. The independent test split is never used.
+    dataset: PathBuf,
+    /// External review directory for unchanged copies and a blank CSV.
+    out: PathBuf,
+    #[arg(long,default_value="train",value_parser=["train","val","both"])]
+    split: String,
+    #[arg(long, default_value_t = 24)]
+    limit: usize,
+    /// Change the repeatable sample without looking at names or boxes.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    #[arg(long)]
+    require_clock_proof: bool,
+    /// Redraw all objects without guessing an identity. Report geometry agreement only.
+    #[arg(long)]
+    boxes_only: bool,
+    /// Minimum overlap, computed on the actual exported image in whole pixels.
+    #[arg(long, default_value_t = 0.90)]
+    min_iou: f64,
+    /// Rescan and compare a filled review sheet against the same export.
+    #[arg(long)]
+    responses: Option<PathBuf>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    split: String,
+    limit: usize,
+    seed: u64,
+    clock_only: bool,
+    boxes_only: bool,
+    min_iou: f64,
+    audit: String,
+    classes: String,
+}
+impl Config {
+    fn accepts(&self, split: &str) -> bool {
+        matches!(split, "train" | "val") && (self.split == "both" || self.split == split)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Object {
+    class: String,
+    rect: [u32; 4],
+}
+struct Sample {
+    key: String,
+    frame: String,
+    group: String,
+    split: String,
+    sha: String,
+    size: u32,
+    expected: Vec<Object>,
+}
+impl Sample {
+    fn original(&self, root: &Path) -> Result<PathBuf> {
+        let p = root
+            .join("images")
+            .join(&self.split)
+            .join(format!("{}.png", self.frame));
+        ensure!(install::sha(&p)? == self.sha, "Image changed");
+        Ok(p)
+    }
+}
+fn select(src: &Path, c: &Config, names: &[String]) -> Result<Vec<Sample>> {
+    // Round-robin across source groups. The sample order has no label dependency.
+    let mut groups = Map::<String, Vec<(String, Row)>>::new();
+    for (i, line) in BufReader::new(fs::File::open(src.join("audit.jsonl"))?)
+        .lines()
+        .enumerate()
+    {
+        let row: Row = serde_json::from_str(&line?)?;
+        ensure!(
+            row.id == format!("f{i:06}") && !row.pooled,
+            "Use an identity export"
+        );
+        if !c.accepts(&row.split) {
+            continue;
+        }
+        let hash = format!("{:x}", Sha256::digest(format!("{}-{}", c.seed, row.output)));
+        groups
+            .entry(row.group.clone())
+            .or_default()
+            .push((hash, row));
+    }
+    let mut order = Vec::new();
+    for mut rows in groups.into_values() {
+        rows.sort_by(|x, y| x.0.cmp(&y.0));
+        order.extend(rows.into_iter().take(c.limit).enumerate());
+    }
+    order.sort_by(|(i, (x, _)), (j, (y, _))| i.cmp(j).then_with(|| x.cmp(y)));
+    order.truncate(c.limit);
+    let mut seen = Set::new();
+    let mut cases = Vec::new();
+    for (_, (hash, r)) in order {
+        let labels = fs::read_to_string(
+            src.join("labels")
+                .join(&r.split)
+                .join(format!("{}.txt", r.id)),
+        )?;
+        ensure!(
+            format!("{:x}", Sha256::digest(labels.as_bytes())) == r.label_sha256
+                && labels.lines().count() == r.objects.len(),
+            "Labels changed"
+        );
+        let key = format!("v{}", &hash[..16]);
+        ensure!(seen.insert(key.clone()), "Repeated sample");
+        let mut expected = Vec::new();
+        for (actor, s) in r.objects.into_iter().zip(labels.lines()) {
+            let label = Label::parse(s, names.len())?;
+            ensure!(names[label.cls] == actor.class, "Label identity changed");
+            expected.push(Object {
+                class: actor.class,
+                rect: label.rect(r.size, r.size),
+            });
+        }
+        cases.push(Sample {
+            key,
+            frame: r.id,
+            group: r.group,
+            split: r.split,
+            sha: r.output,
+            size: r.size,
+            expected,
+        });
+    }
+    ensure!(!cases.is_empty(), "No frames in this split");
+    Ok(cases)
+}
+
+const HEADER: &str = "sample,class,left,top,right,bottom";
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Unclear,
+    Empty,
+    Boxes(Vec<Object>),
+}
+fn answers(
+    cases: &[Sample],
+    sheet: &str,
+    names: &[String],
+    boxes_only: bool,
+) -> Result<Map<String, Answer>> {
+    let samples = cases
+        .iter()
+        .map(|x| (x.key.as_str(), x.size))
+        .collect::<Map<_, _>>();
+    let mut answers = Map::new();
+    let mut lines = sheet.trim_start_matches('\u{feff}').lines();
+    ensure!(
+        lines.next() == Some(HEADER),
+        "Use the provided review header"
+    );
+    for s in lines {
+        let f = s.split(',').map(str::trim).collect::<Vec<_>>();
+        ensure!(f.len() == 6, "Expected six CSV fields");
+        let id = f[0];
+        let size = *samples.get(id).context("Unknown sample")?;
+        match f[1] {
+            "empty" | "unclear" => {
+                let a = if f[1] == "empty" {
+                    Answer::Empty
+                } else {
+                    Answer::Unclear
+                };
+                ensure!(
+                    f[2..].iter().all(|v| v.is_empty())
+                        && answers.insert(id.to_owned(), a).is_none(),
+                    "Conflicting response for {id}"
+                );
+            }
+            class => {
+                ensure!(
+                    if boxes_only {
+                        class == "object"
+                    } else {
+                        names.iter().any(|name| name == class)
+                    },
+                    "Unrecognized class for {id}"
+                );
+                let r = [
+                    f[2].parse::<u32>()?,
+                    f[3].parse()?,
+                    f[4].parse()?,
+                    f[5].parse()?,
+                ];
+                ensure!(
+                    r[0] < r[2] && r[1] < r[3] && r[2] <= size && r[3] <= size,
+                    "Invalid box for {id}"
+                );
+                let Answer::Boxes(v) = answers
+                    .entry(id.to_owned())
+                    .or_insert_with(|| Answer::Boxes(Vec::new()))
+                else {
+                    bail!("Conflicting response for {id}")
+                };
+                let item = Object {
+                    class: class.to_owned(),
+                    rect: r,
+                };
+                ensure!(
+                    v.len() < 4096 && !v.contains(&item),
+                    "Too many or repeated boxes for {id}"
+                );
+                v.push(item);
+            }
+        }
+    }
+    ensure!(answers.len() == cases.len(), "Missing responses");
+    Ok(answers)
+}
+
+// Maximum-cardinality matching. A greedy assignment can count a close
+// pair twice or leave the only valid partner of a second object unmatched.
+fn link(
+    i: usize,
+    edges: &[Vec<(usize, f64)>],
+    used: &mut [bool],
+    to: &mut [Option<usize>],
+) -> bool {
+    for &(j, _) in &edges[i] {
+        if used[j] {
+            continue;
+        }
+        used[j] = true;
+        if to[j].is_none_or(|k| link(k, edges, used, to)) {
+            to[j] = Some(i);
+            return true;
+        }
+    }
+    false
+}
+fn pairs(
+    expected: &[Object],
+    observed: &[Object],
+    boxes_only: bool,
+    min_iou: f64,
+) -> Vec<(usize, usize, f64)> {
+    let edges: Vec<_> = expected
+        .iter()
+        .map(|x| {
+            let mut good = observed
+                .iter()
+                .enumerate()
+                .filter(|(_, y)| boxes_only || x.class == y.class)
+                .map(|(i, y)| (i, propose::overlap(x.rect, y.rect)))
+                .filter(|(_, v)| *v >= min_iou)
+                .collect::<Vec<_>>();
+            good.sort_by(|x, y| y.1.total_cmp(&x.1));
+            good
+        })
+        .collect();
+    let mut to = vec![None; observed.len()];
+    for i in 0..edges.len() {
+        link(i, &edges, &mut vec![false; to.len()], &mut to);
+    }
+    to.into_iter()
+        .enumerate()
+        .filter_map(|(j, i)| {
+            let k = i?;
+            Some((k, j, propose::overlap(expected[k].rect, observed[j].rect)))
+        })
+        .collect()
+}
+#[derive(Default, Serialize)]
+struct Summary {
+    frames: usize,
+    agreed_frames: usize,
+    unclear_frames: usize,
+    disputed_frames: usize,
+    agreed_empty: usize,
+    export_only: usize,
+    reviewer_only: usize,
+    paired_boxes: usize,
+}
+fn grade(
+    cases: &[Sample],
+    responses: &Map<String, Answer>,
+    boxes_only: bool,
+    min_iou: f64,
+) -> Value {
+    let mut totals = Summary::default();
+    let mut details = vec![];
+    for s in cases {
+        totals.frames += 1;
+        let answer = &responses[&s.key];
+        let blind: &[Object] = match answer {
+            Answer::Unclear => {
+                totals.unclear_frames += 1;
+                details.push(json!({"sample":s.key,"frame":s.frame,"split":s.split,"group":s.group,"outcome":"unclear"}));
+                continue;
+            }
+            Answer::Empty => &[],
+            Answer::Boxes(v) => v,
+        };
+        let matched = pairs(&s.expected, blind, boxes_only, min_iou);
+        let agree = matched.len() == s.expected.len() && matched.len() == blind.len();
+        if agree {
+            totals.agreed_frames += 1;
+            totals.agreed_empty += usize::from(blind.is_empty());
+        } else {
+            totals.disputed_frames += 1;
+        }
+        totals.export_only += s.expected.len() - matched.len();
+        totals.reviewer_only += blind.len() - matched.len();
+        totals.paired_boxes += matched.len();
+        details.push(json!({"sample":s.key,"frame":s.frame,"split":s.split,"group":s.group,
+             "outcome":if agree{"agree"}else{"inspect"},"export":s.expected,"review":blind,
+             "pairs":matched.iter().map(|(a,b,iou)|json!({"export_index":a,"review_index":b,"iou":iou})).collect::<Vec<_>>() }));
+    }
+    json!({"summary":totals,"boxes_only":boxes_only,"min_iou":min_iou,"details":details,
+        "message":"Agreement between two annotations only. Check both versions on every disagreement. Overlap below the threshold leaves both boxes unmatched. Unclear frames are excluded from box counts."})
+}
+pub fn run(args: Remeasure) -> Result<()> {
+    let src = args.dataset.canonicalize()?;
+    let out = &args.out;
+    let parent = out
+        .parent()
+        .filter(|v| !v.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    ensure!(
+        !parent.starts_with(&src),
+        "Use an external folder for remeasurement"
+    );
+    let file = out.join("config.json");
+    let audit = install::sha(&src.join("audit.jsonl"))?;
+    let classes = install::sha(&src.join("classes.json"))?;
+    let cfg = if args.responses.is_some() {
+        ensure!(
+            !out.canonicalize()?.starts_with(&src),
+            "Keep reviews outside the dataset"
+        );
+        let p: Config = read(&file)?;
+        ensure!(p.audit == audit && p.classes == classes, "Source changed");
+        ensure!(
+            !args.require_clock_proof || p.clock_only,
+            "This review did not require clocks"
+        );
+        ensure!(
+            !args.boxes_only || p.boxes_only,
+            "This review requires class names"
+        );
+        p
+    } else {
+        ensure!(!out.exists(), "Choose a new directory");
+        Config {
+            split: args.split,
+            limit: args.limit,
+            seed: args.seed,
+            clock_only: args.require_clock_proof,
+            boxes_only: args.boxes_only,
+            min_iou: args.min_iou,
+            audit,
+            classes,
+        }
+    };
+    ensure!(
+        (1..=512).contains(&cfg.limit) && (0.5..=1.0).contains(&cfg.min_iou),
+        "Use 1 to 512 frames and overlap from 0.5 to 1"
+    );
+    super::coverage_report(&src, cfg.clock_only)?;
+    let names: Vec<String> = read(&src.join("classes.json"))?;
+    let samples = select(&src, &cfg, &names)?;
+    ensure!(
+        cfg.audit == install::sha(&src.join("audit.jsonl"))?
+            && cfg.classes == install::sha(&src.join("classes.json"))?,
+        "Source changed"
+    );
+    if let Some(csv) = args.responses {
+        let dir = out.join("frames");
+        ensure!(
+            fs::read_dir(&dir)?.count() == samples.len(),
+            "Missing or additional frames"
+        );
+        for s in &samples {
+            s.original(&src)?;
+            ensure!(
+                install::sha(&dir.join(format!("{}.png", s.key)))? == s.sha,
+                "Review image changed"
+            );
+        }
+        let sheet = fs::read_to_string(csv)?;
+        let responses = answers(&samples, &sheet, &names, cfg.boxes_only)?;
+        let mut report = grade(&samples, &responses, cfg.boxes_only, cfg.min_iou);
+        report["config"] = json!(cfg);
+        report["responses_sha256"] = json!(format!("{:x}", Sha256::digest(sheet.as_bytes())));
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let stage = tempfile::tempdir_in(parent)?;
+        let pics = stage.path().join("frames");
+        fs::create_dir(&pics)?;
+        write(&stage.path().join("config.json"), &cfg)?;
+        let mut csv = format!("{HEADER}\n");
+        for s in &samples {
+            let p = pics.join(format!("{}.png", s.key));
+            fs::copy(s.original(&src)?, &p)?;
+            ensure!(install::sha(&p)? == s.sha, "Copy mismatch");
+            csv.push_str(&format!("{},,,,,\n", s.key));
+        }
+        fs::write(stage.path().join("responses.csv"), csv)?;
+        ensure!(!out.exists(), "Destination already in use");
+        fs::rename(stage.path(), out)?;
+        println!(
+            "{} original images. Enter {} and integer coordinates per object or one empty or unclear row.",
+            samples.len(),
+            if cfg.boxes_only {
+                "object"
+            } else {
+                "a class key"
+            }
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn rect(x: u32) -> Object {
+        Object {
+            class: "hero_1".into(),
+            rect: [x, 0, x + 100, 100],
+        }
+    }
+    fn frame() -> Sample {
+        Sample {
+            key: "one".into(),
+            frame: "f000000".into(),
+            group: "match-1".into(),
+            split: "train".into(),
+            sha: "x".into(),
+            size: 320,
+            expected: vec![rect(1)],
+        }
+    }
+    #[test]
+    fn one_to_one_even_in_crowds() {
+        let a = [rect(5), rect(11)];
+        let b = [rect(6), rect(1)];
+        assert_eq!(pairs(&a, &b, false, 0.9).len(), 2);
+        assert_eq!(pairs(&a, &b[..1], false, 0.9).len(), 1);
+        let mut x = rect(5);
+        x.class = "hero_2".into();
+        assert!(pairs(&a, std::slice::from_ref(&x), false, 0.9).is_empty());
+        assert_eq!(pairs(&a, &[x], true, 0.9).len(), 1);
+        assert!(pairs(&a, &[rect(100)], false, 0.9).is_empty());
+    }
+    #[test]
+    fn only_explicit_empty_is_a_negative() -> Result<()> {
+        let mut s = frame();
+        s.expected.clear();
+        let cases = [s];
+        let input = |r: &str| answers(&cases, &format!("{HEADER}\n{r}"), &[], true);
+        for bad in [
+            "",
+            "one,,,,,",
+            "one,empty,1,,,",
+            "two,empty,,,,",
+            "one,object,5,0,350,2",
+            "one,object,5,0,2,9",
+            "one,object,0,1,6,9\none,object,0,1,6,9",
+            "one,empty,,,,\none,object,0,1,6,9",
+            "one,unclear,,,,\none,empty,,,,",
+            "one,hero_2,0,1,6,9",
+        ] {
+            assert!(input(bad).is_err(), "{bad}");
+        }
+        let check = |v: &str| -> Result<Value> {
+            Ok(grade(&cases, &input(v)?, true, 0.9)["summary"].clone())
+        };
+        assert_eq!(check("one,empty,,,,")?["agreed_empty"], 1);
+        assert_eq!(check("one,unclear,,,,")?["unclear_frames"], 1);
+        assert_eq!(check("one,object,0,0,320,20")?["reviewer_only"], 1);
+        Ok(())
+    }
+    #[test]
+    fn class_mismatch_and_omission_are_disputes() -> Result<()> {
+        let cases = [frame()];
+        let response = |s: &str| -> Result<Value> {
+            let v = answers(
+                &cases,
+                &format!("{HEADER}\none,{s}"),
+                &["hero_1".into(), "hero_2".into()],
+                false,
+            )?;
+            Ok(grade(&cases, &v, false, 0.9)["summary"].clone())
+        };
+        assert_eq!(response("hero_1,1,0,101,100")?["agreed_frames"], 1);
+        assert_eq!(response("hero_2,1,0,101,100")?["disputed_frames"], 1);
+        assert_eq!(response("empty,,,,")?["export_only"], 1);
+        assert_eq!(response("hero_1,100,0,200,100")?["paired_boxes"], 0);
+        let cfg = Config {
+            split: "both".into(),
+            limit: 2,
+            seed: 0,
+            clock_only: false,
+            boxes_only: false,
+            min_iou: 0.9,
+            audit: String::new(),
+            classes: String::new(),
+        };
+        assert!(!cfg.accepts("test") && cfg.accepts("train") && cfg.accepts("val"));
+        Ok(())
+    }
+}

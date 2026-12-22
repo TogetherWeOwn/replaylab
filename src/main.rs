@@ -79,6 +79,8 @@ enum Action {
     Controls(plan::controls::Controls),
     /// Check recognition from actual box pixels without labels or map context.
     Lineup(quality::lineup::Lineup),
+    /// Redraw whole frames without seeing the approved boxes and compare annotations.
+    Remeasure(quality::remeasure::Remeasure),
     /// Require explicit whole-frame review of verified fly captures.
     Review(review::Review),
     Pairs {
@@ -234,6 +236,7 @@ fn main() -> Result<()> {
         Action::Propose(a) => propose::run(&dir, a)?,
         Action::Controls(a) => plan::controls::run(&dir, a)?,
         Action::Lineup(a) => quality::lineup::run(a)?,
+        Action::Remeasure(a) => quality::remeasure::run(a)?,
         Action::Capture(c) => capture::capture(c)?,
         Action::Readout(a) => readout::run(a)?,
         Action::VerifyFrames(a) => proof::run(a)?,

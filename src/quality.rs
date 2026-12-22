@@ -1,5 +1,7 @@
 #[path = "lineup.rs"]
 pub mod lineup;
+#[path = "remeasure.rs"]
+pub mod remeasure;
 use crate::{
     dataset::Item,
     preview::{self, Label},

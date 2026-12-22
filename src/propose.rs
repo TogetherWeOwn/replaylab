@@ -36,7 +36,7 @@ struct Pending {
     from: u32,
 }
 type Rect = [u32; 4];
-fn overlap(a: Rect, b: Rect) -> f64 {
+pub(crate) fn overlap(a: Rect, b: Rect) -> f64 {
     let area =
         |r: Rect| f64::from(r[2].saturating_sub(r[0])) * f64::from(r[3].saturating_sub(r[1]));
     let i = area([
@@ -201,6 +201,33 @@ fn remove_transient_changes_but_keep_majority() {
         &[215, 2, 23, 16, 131, 100],
     );
     assert_eq!(a, [30, 6, 24, 200, 110, 100]);
+}
+// A connected component can describe an entire lit street, a projectile trail
+// or a small part of a moving actor. Keep the numbers for diagnostics but
+// withhold the visual hint if multiple warning signs agree or a hard check fails.
+fn show_hint(flags: &[&str]) -> bool {
+    matches!(flags, [] | ["check_extent"] | ["lighting_sensitive"])
+}
+#[test]
+fn suppress_unreliable_visual_hints() {
+    assert!(show_hint(&[]));
+    assert!(show_hint(&["check_extent"]));
+    assert!(show_hint(&["lighting_sensitive"]));
+    for f in [
+        "scene_changed",
+        "unstable_edges",
+        "thin_component",
+        "at_boundary",
+        "target_behind_cover",
+        "possible_other_hero",
+        "check_close_actors",
+        "check_respawn",
+        "no_stable_target",
+        "impossible_extent",
+    ] {
+        assert!(!show_hint(&[f]));
+    }
+    assert!(!show_hint(&["lighting_sensitive", "check_extent"]));
 }
 fn match_reference(primary: &serde_json::Value, reference: &serde_json::Value) -> Result<()> {
     let a = &primary["requested"];
@@ -432,6 +459,9 @@ pub fn run(home: &Path, a: Propose) -> Result<()> {
         if !(0.35..=2.9).contains(&width) || !(0.9..=3.0).contains(&height) {
             flags.push("check_extent")
         }
+        if !(0.25..=4.0).contains(&width) || !(0.7..=4.).contains(&height) {
+            flags.push("impossible_extent")
+        }
         if pixel.pixels as f64 / f64::from((r - l) * (b - t)) < 0.15 {
             flags.push("thin_component")
         }
@@ -450,6 +480,10 @@ pub fn run(home: &Path, a: Propose) -> Result<()> {
     } else {
         flags.push("no_stable_target");
     }
+    let proposal = clusters[1].filter(|_| show_hint(&flags));
+    if proposal.is_none() {
+        labels.clear();
+    }
     let parent = a
         .out
         .parent()
@@ -465,13 +499,13 @@ pub fn run(home: &Path, a: Propose) -> Result<()> {
         &tmp.path().join("proposed.json"),
         &json!({"state":"review_required","match_id":index.match_id,"tick":frame.tick,"hero":key,"target":target,
        "input_sha256":pending.png_hash,"background_sha256":hashes[0],"comparison_hashes":hashes,"flags":flags,
-       "matched_clocks":a.require_clock_proof,"comparison_ticks":control_ticks,"geometry_candidates":all,"changed_fraction":fraction,"thresholds":thresholds,"raw_comparison":old,"components":clusters,"proposal":clusters[1],
+       "matched_clocks":a.require_clock_proof,"comparison_ticks":control_ticks,"geometry_candidates":all,"changed_fraction":fraction,"thresholds":thresholds,"raw_comparison":old,"components":clusters,"proposal":proposal,"hint_withheld":proposal.is_none(),
        "threshold_min_iou":consistency,"warning":"Review the whole frame. Stationary objects and dynamic background changes may be missed or merged."}),
     )?;
     fs::rename(tmp.path(), &a.out)?;
     println!(
         "{title} {:?} consistency {consistency:.3} changed {fraction:.3} flags {flags:?}. Review required.",
-        clusters[1].map(|v| v.bbox)
+        proposal.map(|v| v.bbox)
     );
     Ok(())
 }

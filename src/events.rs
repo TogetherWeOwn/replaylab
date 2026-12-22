@@ -245,29 +245,24 @@ fn comparison(
 
 // The camera can see a pickup and a CItemXP at the same time. Record even
 // partially occluded origins for review. These are never YOLO coordinates.
-fn hints(map: &Map, shot: &Candidate, f: &Frame) -> Vec<Value> {
-    let (dir, right, down) = axes(shot.angles);
-    let eye = Vec3::from(shot.position);
+pub(crate) fn pickup_hints(
+    map: &Map,
+    position: [f32; 3],
+    angles: [f32; 2],
+    target: u32,
+    f: &Frame,
+) -> Vec<Value> {
+    let eye = Vec3::from(position);
     f.actors
         .iter()
         .filter_map(|x| {
             let p = x.pickup.as_ref()?;
-            if x.in_stream != Some(true) || x.entity == shot.target {
+            if x.in_stream != Some(true) || x.entity == target {
                 return None;
             }
             let pos = Vec3::from(x.pos);
-            let q = pos - eye;
-            let z = q.dot(dir);
-            if !(8.0..=M * 28.).contains(&z) {
-                return None;
-            }
-            let center = [
-                0.5 + 0.375 * q.dot(right) / z,
-                0.5 + 0.375 * (16. / 9.) * q.dot(down) / z,
-            ];
-            if center.iter().any(|v| !(-0.2..=1.2).contains(v)) {
-                return None;
-            }
+            let (center, z) = nearby_effect(pos - eye, angles)?;
+
             let visible = map.trace(eye, pos).wall.is_none();
             Some(
                 json!({"actor":x.entity,"serial":x.serial,"kind":x.kind,"metadata":p,
@@ -275,6 +270,33 @@ fn hints(map: &Map, shot: &Candidate, f: &Frame) -> Vec<Value> {
             )
         })
         .collect()
+}
+
+// Effects can extend around a corner even when a ray to the origin is blocked.
+pub(super) fn nearby_effect(q: Vec3, angles: [f32; 2]) -> Option<([f32; 2], f32)> {
+    let (dir, right, down) = axes(angles);
+    let z = q.dot(dir);
+    if !(8.0..=M * 28.).contains(&z) {
+        return None;
+    }
+    let center = [
+        0.5 + 0.375 * q.dot(right) / z,
+        0.5 + 0.375 * (16. / 9.) * q.dot(down) / z,
+    ];
+    center
+        .iter()
+        .all(|v| (-0.2..=1.2).contains(v))
+        .then_some((center, z))
+}
+
+#[test]
+fn pickup_at_partially_occluded_corner_needs_review() {
+    let (c, z) = nearby_effect(Vec3::new(-355., -243., -91.), [31., 199.]).unwrap();
+    assert!((c[0] - 0.394).abs() < 0.003 && (c[1] - 0.276).abs() < 0.003);
+    assert!((z / M - 10.2).abs() < 0.1);
+    assert!(nearby_effect(Vec3::NEG_X * M, [0.; 2]).is_none());
+    assert!(nearby_effect(Vec3::X * 30. * M, [0.; 2]).is_none());
+    assert!(nearby_effect(Vec3::new(M, 4. * M, 0.), [0.; 2]).is_none());
 }
 
 pub fn run(home: &Path, a: Events) -> Result<()> {
@@ -426,7 +448,13 @@ pub fn run(home: &Path, a: Events) -> Result<()> {
                 .iter()
                 .find(|f| f.tick == r.shot.tick && f.net == r.shot.engine)
                 .context("Study frame missing")?;
-            r.event["pickup_candidates"] = json!(hints(&map, &r.shot, f));
+            r.event["pickup_candidates"] = json!(pickup_hints(
+                &map,
+                r.shot.position,
+                r.shot.angles,
+                r.shot.target,
+                f
+            ));
         }
     }
     ensure!(

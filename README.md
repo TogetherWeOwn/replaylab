@@ -52,7 +52,7 @@ Use `--varied` on scout or collect for a reproducible spread of screen positions
 
     & $lab scout index-dir varied.json --class hero_6,trooper_melee_amber --varied --fly 14 --limit 4
 
-Scout ranks a bounded set of clear fly poses. Use `--probes` to change the number of views per requested class inspected in detail. A clear ray can miss moving occluders and effects. The planner requires a lane trooper to be in the stream and alive with matching identity, team and interpolation counter at the target and 8, 32 and 64 ticks earlier. This deliberately drops uncertain opportunities. It never removes actors from a full-frame review. An actor near the image margin also needs a second look even if every sampled ray hit scenery. The isolated switch filters proposed views. It cannot certify visibility. Check close_actors in the review evidence. A nearby off-screen arm or a transparent Walker leg can enter the view even with all central rays clear. Large objectives receive extra camera clearance. Watch check_respawn for zero-health heroes. The game can show an entire model during a respawn. An isolated proposal rejects a clear view of one of these heroes. The cross-check also rejects the frame if it sees such a transition. Pass the previous scout queue with `--after` to avoid adjacent moments in this match. The optional locations check requires three or more independently indexed matches on the same build. It checks each match against the others, rejects conflicting or incomplete positions, and records the model-independent objective side. Position never assigns an image class.
+Scout ranks a bounded set of clear fly poses. Guardian staffs, medic banners and sentries get extra vertical room. Small leeches are approached from a shorter distance. The camera estimates have no role in the final box edges. Use `--probes` to change the number of views per requested class inspected in detail. A clear ray can miss moving occluders and effects. The planner requires a lane trooper to be in the stream and alive with matching identity, team and interpolation counter at the target and 8, 32 and 64 ticks earlier. This deliberately drops uncertain opportunities. It never removes actors from a full-frame review. An actor near the image margin also needs a second look even if every sampled ray hit scenery. The isolated switch filters proposed views. It cannot certify visibility. Check close_actors in the review evidence. A nearby off-screen arm or a transparent Walker leg can enter the view even with all central rays clear. Large objectives receive extra camera clearance. Watch check_respawn for zero-health heroes. The game can show an entire model during a respawn. An isolated proposal rejects a clear view of one of these heroes. The cross-check also rejects the frame if it sees such a transition. Pass the previous scout queue with `--after` to avoid adjacent moments in this match. The optional locations check requires three or more independently indexed matches on the same build. It checks each match against the others, rejects conflicting or incomplete positions, and records the model-independent objective side. Position never assigns an image class.
 
 ## Local window capture and verification
 
@@ -143,7 +143,7 @@ Follow the guided capture steps and verify both batches. Use the source_hash for
 
     & $lab propose index-a primary-pending/SOURCE_HASH references-pending/REFERENCE_HASH/frame.png suggestion-a --require-clock-proof
 
-ReplayLab checks the two clocks, recorded camera, subject, queue and source identities. Use three distinct captures with the same pose and `--compare path2 path3` to take the median of three differences. Check the reported original difference, shadow-filtered proposals and sensitivity to alternate thresholds. Sharp light, effects, disconnected clothing and changing scenery can mislead every threshold in the same way. Inspect the entire image. A proposal stays outside review decisions. The references cannot supply labels, even if they look empty.
+ReplayLab checks the two clocks, recorded camera, subject, queue and source identities. Use three distinct captures with the same pose and `--compare path2 path3` to take the median of three differences. Check the reported original difference, shadow-filtered proposals and sensitivity to alternate thresholds. Sharp light, effects, disconnected clothing and changing scenery can mislead every threshold in the same way. Inspect the entire image. A proposal stays outside review decisions. The default preview omits the hint on a severe or combined warning. Read `hint_withheld`, `flags` and the raw components even when `proposal` is null. A withheld hint never means the scene is empty. The references cannot supply labels, even if they look empty.
 
 To check genuinely empty scenes, plan a separate batch. Check the proposed rows before capture. The game can still show an effect, prop, hero or NPC that the index missed.
 
@@ -155,6 +155,8 @@ To check genuinely empty scenes, plan a separate batch. Check the proposed rows 
     Copy-Item negative-draft/template.json negative-draft/decisions.json
     # Complete a separate visual check at each size before marking a scene empty.
     & $lab review index-a negatives-pending negative-checked --npcs --empty-from hero-views.json --split train --decisions negative-draft/decisions.json --cross-check
+
+The planner declines nearby pickups, active orbs and skulls even when a ray to the origin crosses a wall. A marker or particle can protrude around the corner. A fresh index records `pickup_candidates` in the review evidence. Null indicates the older index did not collect that evidence. A blank list still requires visual inspection.
 
 Confirm that every relevant actor is absent. Leave uncertain scenes on hold. Set `verified_empty_frame`, fill `reviewed_sizes` and mark every actor `not_visible` with a null box only when the image is clear. Empty views require their own clock evidence with the full queue row, a match to the original hero view, and another geometric check. The export writes an empty text file. A missing label file always fails the audit. Keep empty scenes in the same split as the rest of the match. A previous capture or reference cannot be relabeled as an empty view.
 
@@ -210,6 +212,25 @@ Use a separate folder for a visual check. The default tests the training split a
 The first command verifies the export and saves unaltered crops, with no class names, under crops/. They use the actual letterboxed image and the same rounding as the YOLO preview. The selection favors multiple recordings per class. It excludes the test split and shuffles the order reproducibly at each size. Fill guess in responses.csv with a class key from classes.json or unclear. The second command rechecks the export and crop pixels before reporting disagreements and uncertain cases by class, frame and actor. Use the response from an independent reviewer when measuring agreement. A reviewer who knows the source can remember an earlier shot.
 
 A clear result deserves a full-frame check for missing actors and incorrect box boundaries. An uncertain result is a reason to hold the frame for another look. Scoring never changes an export. Labels can still depend on background inside the crop. These checks do not measure detector accuracy.
+
+### Redraw full frames without seeing the export boxes
+
+Use `remeasure` to look for missing labels, extra boxes and wrong edges on a repeatable sample. For a meaningful independent check, give a second reviewer only frames/, the blank responses.csv and, for identity review, the list of class keys. Never show them the previews before they answer. A repeated check by the original reviewer can reveal problems but cannot establish independent agreement.
+
+    & $lab remeasure review640 second-look --limit 24 --split both --seed 19 --boxes-only --require-clock-proof
+    Copy-Item second-look/responses.csv second-look/answer.csv
+    # Fill in the answers. Leave the frames unchanged.
+    & $lab remeasure review640 second-look --responses second-look/answer.csv --require-clock-proof
+
+The exported PNGs are shuffled with a seed and sampled across source groups. This includes negative frames when selected. The test split stays excluded. Use a fresh folder at each scale. The full square image includes the padding. Measure from the top left with integer pixel edges, excluding the right and bottom edge. For each visible object repeat the sample ID on a separate row. Use `object` with `--boxes-only`. Omit that flag on creation for identity review and supply the actual class key. Enter one `empty` or `unclear` row with four blank coordinates for a negative or an uncertain frame. Never convert an uncertainty to a negative. Example rows for a geometry review follow.
+
+    sample,class,left,top,right,bottom
+    sample1,object,16,134,85,224
+    sample1,object,86,158,177,241
+    sample2,empty,,,,
+    sample3,unclear,,,,
+
+Replace the example IDs with the sample IDs already in the sheet. The grader rechecks the export, selected frames and saved review settings. It matches boxes one to one with an intersection over union of at least 0.90 by default. Choose a different `--min-iou` when creating a review. The stored setting applies when scoring. With class keys, a pair also has to agree on class. Inspect both annotations if there is any unmatched box on either side. An edge disagreement can produce two unmatched boxes. The two versions can both be wrong. Inspect the original at native resolution, especially thin weapons, crowns, flames, motion trails and objects behind walls. If there is still doubt, hold that whole frame for re-export. The grader never edits labels or authorizes automatic acceptance.
 
 ## Continue in bounded rounds
 

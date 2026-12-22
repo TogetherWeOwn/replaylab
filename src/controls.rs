@@ -65,6 +65,13 @@ fn blank(map: &Map, idx: &Index, f: &Frame, subject: &Actor, shot: &Candidate) -
             continue;
         }
         let q = Vec3::from(x.pos) - eye;
+        // A pickup marker, trail or skull can extend well outside its origin.
+        // Never treat a nearby blocked center as proof of absence.
+        if (x.pickup.is_some() || x.orb.is_some() || x.skull.is_some())
+            && (q.length() < M || events::nearby_effect(q, shot.angles).is_some())
+        {
+            return false;
+        }
         let z = q.dot(d);
         if z < 8. {
             continue;

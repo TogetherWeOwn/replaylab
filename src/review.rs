@@ -408,7 +408,16 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
             .filter(|o| o.transitioning && o.watch)
             .map(|o| o.id)
             .collect();
-        traces.push(json!({"check_respawn":transitioning,"close_actors":lens_risks,"no_health_signal":no_health_signal,"out_of_stream":inactive,"frame_sha256":digest,"path":path,"tick":tick,"queue_row":data["queue_row"],"geometry_only":candidates,"dimensions":[w,h],"target":target,"pose":pose,"from":from,"engine":engine}));
+        let pickups = idx.pickup_scan.then(|| {
+            plan::events::pickup_hints(
+                &map,
+                [pose[0] as f32, pose[1] as f32, pose[2] as f32],
+                [pose[3] as f32, pose[4] as f32],
+                target,
+                frame,
+            )
+        });
+        traces.push(json!({"pickup_candidates":pickups,"check_respawn":transitioning,"close_actors":lens_risks,"no_health_signal":no_health_signal,"out_of_stream":inactive,"frame_sha256":digest,"path":path,"tick":tick,"queue_row":data["queue_row"],"geometry_only":candidates,"dimensions":[w,h],"target":target,"pose":pose,"from":from,"engine":engine}));
         projections.push((w, candidates));
     }
     ensure!(!expected.is_empty(), "No fly captures");
