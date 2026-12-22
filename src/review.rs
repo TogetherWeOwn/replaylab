@@ -417,8 +417,9 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
                 frame,
             )
         });
-        traces.push(json!({"pickup_candidates":pickups,"check_respawn":transitioning,"close_actors":lens_risks,"no_health_signal":no_health_signal,"out_of_stream":inactive,"frame_sha256":digest,"path":path,"tick":tick,"queue_row":data["queue_row"],"geometry_only":candidates,"dimensions":[w,h],"target":target,"pose":pose,"from":from,"engine":engine}));
-        projections.push((w, candidates));
+        let enclosure = map.enclosure([pose[0] as f32, pose[1] as f32, pose[2] as f32]);
+        traces.push(json!({"camera_surfaces":enclosure,"pickup_candidates":pickups,"check_respawn":transitioning,"close_actors":lens_risks,"no_health_signal":no_health_signal,"out_of_stream":inactive,"frame_sha256":digest,"path":path,"tick":tick,"queue_row":data["queue_row"],"geometry_only":candidates,"dimensions":[w,h],"target":target,"pose":pose,"from":from,"engine":engine}));
+        projections.push((w, candidates, enclosure.suspect));
     }
     ensure!(!expected.is_empty(), "No fly captures");
     let parent = a
@@ -448,12 +449,19 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
         }
         current.extend(&mut classes)?;
         let mut samples = vec![];
-        for ((review, entry), (w, points)) in d.decisions.iter().zip(&expected).zip(&projections) {
+        for ((review, entry), (w, points, suspect)) in
+            d.decisions.iter().zip(&expected).zip(&projections)
+        {
             let (f, path) = &sources[&entry.frame_sha256];
             if let Some(s) = conclude(review, entry, f, path, &group, &a.split)? {
                 ensure!(
                     a.empty_from.is_some() == s.objects.is_empty(),
                     "An empty review cannot accept boxes or omit the primary"
+                );
+                ensure!(
+                    !suspect,
+                    "Camera may be inside a solid at tick {}. Hold this frame",
+                    review.tick
                 );
                 if a.cross_check {
                     cross_check(review, &s.objects, points, *w)?;
@@ -516,6 +524,7 @@ mod tests {
             in_stream: Some(true),
             unit: None,
             trooper_history: None,
+            helper_history: None,
             patron_phase: None,
             serial: 3,
             kind: "CCitadelPlayerPawn".into(),

@@ -149,7 +149,9 @@ pub(crate) fn check_empty(
         })
         .context("Missing original hero")?;
     ensure!(
-        check_time(primary, frame) && blank(map, idx, frame, actor, &s),
+        check_time(primary, frame)
+            && !map.enclosure(s.position).suspect
+            && blank(map, idx, frame, actor, &s),
         "The replay has a possible foreground actor. Hold this frame"
     );
     Ok(())
@@ -219,6 +221,10 @@ pub fn run(home: &Path, a: Controls) -> Result<()> {
                 && idx.seconds(f).is_some(),
             "Wrong subject"
         );
+        if map.enclosure(s.position).suspect {
+            missing.push(json!({"row":row,"found":0,"reason":"camera_inside_solid"}));
+            continue;
+        }
         let ray = inspect_view(&map, f, pose(&s), s.target, 2560, 1440)
             .into_iter()
             .find(|p| p.primary)

@@ -87,6 +87,7 @@ fn custom_view(definition: &str) -> Option<(f32, f32)> {
         "neutral_lantern_weak" => (1., 3.8),
         "neutral_sinners_sacrifice" => (1.84, 5.9),
         "npc_neutral_bug" => (0.06, 1.55),
+        "npc_familiar_helper" => (0.25, 2.),
         "npc_neutral_bug_rat" | "npc_neutral_bug_rat_swarm" => (0.32, 2.4),
         "neutral_mushroom_strong" => (2.05, 6.3),
         "neutral_underground_strong" | "neutral_library_strong" => (1.8, 6.2),
@@ -462,7 +463,11 @@ fn frame(
         }
         // Never aim an automated view at a returning trooper. Keep it in
         // the list of possible secondary subjects for full-frame review.
-        if !a.known_form() || (a.kind == "CNPC_Trooper" && a.trooper_history != Some(true)) {
+        if !a.known_form()
+            || (a.kind == "CNPC_Trooper" && a.trooper_history != Some(true))
+            || (a.kind == "CNPC_FamiliarHelper"
+                && !a.helper_history.as_ref().is_some_and(|h| h.steady()))
+        {
             continue;
         }
         let id = if visible_actor(a) {
@@ -607,6 +612,7 @@ pub fn run(
         .frames
         .par_iter()
         .flat_map_iter(|f| frame(&map, &idx, f, hero, fly, unit, Pattern::default()))
+        .filter(|r| r.viewer.is_some() || !map.enclosure(r.position).suspect)
         .collect();
     let mut rows = rows;
     rows.sort_by_key(|r| (r.tick, r.viewer, r.target, r.angles[1].to_bits()));
@@ -872,6 +878,7 @@ pub(crate) fn isolated(
         );
         if guard.iter().any(|a| a.watch && !a.primary)
             || !guard.iter().any(|a| a.primary && a.clear >= 32)
+            || scout::near_wall(map, &c)
         {
             continue;
         }

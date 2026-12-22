@@ -72,7 +72,7 @@ pub(super) fn near_wall(map: &Map, c: &Candidate) -> bool {
             }
         }
     }
-    false
+    map.enclosure(c.position).suspect
 }
 #[derive(Serialize)]
 struct Ranked {

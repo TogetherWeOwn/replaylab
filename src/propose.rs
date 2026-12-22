@@ -220,6 +220,7 @@ fn suppress_unreliable_visual_hints() {
         "at_boundary",
         "target_behind_cover",
         "possible_other_hero",
+        "camera_inside_solid",
         "check_close_actors",
         "check_respawn",
         "no_stable_target",
@@ -409,6 +410,12 @@ pub fn run(home: &Path, a: Propose) -> Result<()> {
         .find(|r| r.primary)
         .context("Target off screen")?;
     let mut flags = Vec::new();
+    if map
+        .enclosure([pose[0] as f32, pose[1] as f32, pose[2] as f32])
+        .suspect
+    {
+        flags.push("camera_inside_solid");
+    }
     if !plan::lens_risks(
         frame,
         [pose[0] as f32, pose[1] as f32, pose[2] as f32],

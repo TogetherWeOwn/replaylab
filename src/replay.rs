@@ -8,6 +8,7 @@ use std::{
 struct Study {
     units: Option<crate::npc::Catalog>,
     prior_troopers: Map<u32, Set<Presence>>,
+    helpers: HelperMap,
     match_id: Option<u32>,
     frames: Vec<Frame>,
     ticks: Set<u32>,
@@ -88,6 +89,106 @@ fn present(x: &Entity) -> Option<Presence> {
         *generation,
     ))
 }
+// A helper can jump across the map while still alive and in the stream.
+// Use samples on both sides of the frame to plan a close view. A cooldown
+// or an availability flag by itself is never evidence of visible pixels.
+const HELPER_OFFSETS: [i32; 5] = [-8, -4, 0, 4, 8];
+#[derive(Clone, Copy)]
+struct HelperSample {
+    serial: u32,
+    side: u8,
+    available: bool,
+    position: [f32; 3],
+    cooldown_end: Option<f32>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct HelperHistory {
+    pub available: bool,
+    pub cooldown_end: Option<f32>,
+    // Missing for a stream gap, a change in state, or an incomplete window.
+    pub max_motion_m: Option<f32>,
+}
+impl HelperHistory {
+    pub fn steady(&self) -> bool {
+        // Roughly a body length in either direction at 64 Hz.
+        self.max_motion_m.is_some_and(|d| (0.0..=0.45).contains(&d))
+    }
+}
+type HelperMap = Map<(u32, u32), HelperSample>;
+fn helper_history(history: &HelperMap, tick: u32, id: u32, serial: u32) -> Option<HelperHistory> {
+    let now = history.get(&(tick, id)).filter(|n| n.serial == serial)?;
+    let max_motion_m = HELPER_OFFSETS.into_iter().try_fold(0f32, |max, dt| {
+        let then = history.get(&(tick.checked_add_signed(dt)?, id))?;
+        if now.serial != then.serial || now.side != then.side || now.available != then.available {
+            return None;
+        }
+        let d = now
+            .position
+            .iter()
+            .zip(then.position)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>()
+            .sqrt()
+            * 0.0254;
+        d.is_finite().then(|| max.max(d))
+    });
+    Some(HelperHistory {
+        available: now.available,
+        cooldown_end: now.cooldown_end,
+        max_motion_m,
+    })
+}
+#[test]
+fn helper_view_requires_continuity_in_both_directions() {
+    let base = HelperSample {
+        serial: 200,
+        side: 3,
+        available: false,
+        position: [0.; 3],
+        cooldown_end: Some(55.),
+    };
+    let mut m = HelperMap::new();
+    for dt in HELPER_OFFSETS {
+        m.insert((100u32.checked_add_signed(dt).unwrap(), 1), base);
+    }
+    let steady = |m: &HelperMap| helper_history(m, 100, 1, 200).unwrap().steady();
+    assert!(steady(&m));
+    assert!(helper_history(&m, 100, 1, 100).is_none());
+    for dt in [92, 96, 104, 108] {
+        m.remove(&(dt, 1));
+        assert!(!steady(&m));
+        for other in [
+            HelperSample {
+                serial: 201,
+                ..base
+            },
+            HelperSample { side: 2, ..base },
+            HelperSample {
+                available: true,
+                ..base
+            },
+            HelperSample {
+                position: [1400., 0., 0.],
+                ..base
+            },
+        ] {
+            m.insert((dt, 1), other);
+            assert!(!steady(&m));
+        }
+        m.insert(
+            (dt, 1),
+            HelperSample {
+                position: [0., 0., 2.],
+                ..base
+            },
+        );
+        assert!(steady(&m));
+    }
+    for x in m.values_mut() {
+        x.available = true;
+    }
+    assert!(steady(&m));
+}
 impl Study {
     fn selected(&self, tick: u32) -> bool {
         tick > 0
@@ -131,6 +232,38 @@ impl Observer for Study {
                 .retain(|t, _| t.saturating_add(64) >= tick);
             self.prior_troopers
                 .insert(tick, c.entities().iter().filter_map(present).collect());
+        }
+        if self.units.is_some()
+            && HELPER_OFFSETS
+                .into_iter()
+                .any(|d| tick.checked_add_signed(d).is_some_and(|t| self.selected(t)))
+        {
+            for x in c
+                .entities()
+                .iter()
+                .filter(|x| x.class().name() == "CNPC_FamiliarHelper" && !x.left_stream())
+            {
+                let (Some(position), Some(available), Ok(FieldValue::Unsigned8(side)), Some(hp)) = (
+                    origin(x),
+                    flag(x, "m_bIsHelperAvailableNet"),
+                    x.get_property("m_iTeamNum"),
+                    integer(x, "m_iHealth"),
+                ) else {
+                    continue;
+                };
+                if hp > 0 && matches!(side, 2 | 3) {
+                    self.helpers.insert(
+                        (tick, x.index()),
+                        HelperSample {
+                            serial: x.serial(),
+                            side: *side,
+                            available,
+                            position,
+                            cooldown_end: time(x, "m_tCooldownEndTime"),
+                        },
+                    );
+                }
+            }
         }
         if !self.selected(tick) {
             return Ok(());
@@ -198,6 +331,7 @@ impl Observer for Study {
                         .map(|h| c.entities().get_by_handle(h as usize).is_ok()),
                 }),
                 patron_phase,
+                helper_history: None,
                 trooper_history: (self.units.is_some() && name == "CNPC_Trooper")
                     .then(|| present(x).is_some_and(|k| self.stable(tick, k))),
                 unit,
@@ -323,6 +457,8 @@ pub struct Actor {
     pub unit: Option<crate::npc::Unit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trooper_history: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_history: Option<HelperHistory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patron_phase: Option<u32>,
     pub entity: u32,
@@ -490,6 +626,18 @@ pub fn run_with_units(
             shortened += 1;
         }
         launches.push(serde_json::json!({"entity":entity,"serial":serial,"launch":id,"start":l.start,"open":l.open,"close":l.close,"subclass":l.class,"first_net":l.first,"last_net":l.last}));
+    }
+    if !s.helpers.is_empty() {
+        let helpers = std::mem::take(&mut s.helpers);
+        for f in &mut s.frames {
+            for a in f
+                .actors
+                .iter_mut()
+                .filter(|a| a.kind == "CNPC_FamiliarHelper")
+            {
+                a.helper_history = helper_history(&helpers, f.tick, a.entity, a.serial);
+            }
+        }
     }
     let index = Index {
         demo,

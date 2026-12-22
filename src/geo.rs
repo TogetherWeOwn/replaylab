@@ -221,6 +221,8 @@ pub fn build(d: &Path) -> Result<[usize; 8]> {
 #[derive(Default, Debug, Serialize)]
 pub struct Hits {
     pub wall: Option<f32>,
+    #[serde(skip)]
+    wall_front: bool,
     pub surface_mask: u32,
     pub front: bool,
     pub back: bool,
@@ -306,7 +308,10 @@ impl Map {
                     && dist < len - 0.001
                 {
                     if t.layer == 0 {
-                        hits.wall = Some(hits.wall.unwrap_or(len).min(dist));
+                        if dist < hits.wall.unwrap_or(len) {
+                            hits.wall = Some(dist);
+                            hits.wall_front = front;
+                        }
                     } else {
                         hits.surface_mask |= 1 << t.layer;
                         if t.layer == 1 {
@@ -319,6 +324,70 @@ impl Map {
         }
         hits
     }
+}
+// The camera may be deep inside a solid, with no face close to the lens.
+// Count first solid faces in all directions. Ignore transparent materials
+// and sky openings. A vote is a review safeguard, never proof of visibility.
+#[derive(Clone, Copy, Default, Debug, Serialize)]
+pub struct Enclosure {
+    pub front: u32,
+    pub back: u32,
+    pub suspect: bool,
+}
+impl Map {
+    pub fn enclosure(&self, eye: [f32; 3]) -> Enclosure {
+        let at = Vec3::from(eye);
+        let mut view = Enclosure::default();
+        for i in 0..64 {
+            let z = (i as f32 + 0.5) / 32. - 1.;
+            let r = (1. - z * z).sqrt();
+            let (s, c) = (i as f32 * 2.399963).sin_cos();
+            let hit = self.trace(at, at + Vec3::new(r * s, r * c, z) * 1800.);
+            if hit.wall.is_some() {
+                if hit.wall_front {
+                    view.front += 1
+                } else {
+                    view.back += 1
+                }
+            }
+        }
+        view.suspect = view.back >= 16 && view.back > view.front;
+        view
+    }
+}
+#[test]
+fn detect_inside_solid_and_ignore_farther_reversed_faces() {
+    let mut tri = vec![];
+    for (a, b, c) in [
+        (Vec3::X, Vec3::Y, Vec3::Z),
+        (Vec3::Y, Vec3::Z, Vec3::X),
+        (Vec3::Z, Vec3::X, Vec3::Y),
+    ] {
+        for sign in [1., -1.] {
+            let at = a * sign * 100.;
+            let y = b * 100.;
+            let z = c * 100. * sign;
+            let v = [at - y - z, at + y - z, at + y + z, at - y + z];
+            for (p, q) in [(1, 2), (2, 3)] {
+                tri.push(Tri {
+                    p: [v[0], v[p], v[q]].map(|v| v.to_array()),
+                    layer: 0,
+                });
+            }
+        }
+    }
+    let mut nodes = vec![];
+    split(&mut tri, 0, &mut nodes);
+    let mut m = Map { tri, nodes };
+    let e = m.enclosure([0.; 3]);
+    assert!(e.suspect && e.back == 64 && e.front == 0);
+    let e = m.enclosure([145., 0., 0.]);
+    assert!(!e.suspect && e.back == 0 && e.front > 0);
+    for t in &mut m.tri {
+        t.layer = 1;
+    }
+    let e = m.enclosure([0.; 3]);
+    assert!(!e.suspect && e.front + e.back == 0);
 }
 #[test]
 fn reverse_and_clip() {
