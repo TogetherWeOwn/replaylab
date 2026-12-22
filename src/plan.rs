@@ -637,6 +637,8 @@ fn basis() {
 
 #[derive(Serialize)]
 pub(crate) struct Projected {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zipline_lane: Option<u32>,
     pub id: u32,
     pub class: String,
     pub x: f32,
@@ -811,6 +813,7 @@ fn inspect_candidates(
                 return Vec::new();
             }
             list.push(Projected {
+                zipline_lane: a.zipline_lane,
                 id: a.entity,
                 class: a
                     .unit

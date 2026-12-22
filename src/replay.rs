@@ -326,6 +326,11 @@ impl Observer for Study {
                 None
             };
             actors.push(Actor {
+                zipline_lane: if name == "CCitadelPlayerPawn" {
+                    uint(x, "m_eZipLineLaneColor")
+                } else {
+                    None
+                },
                 in_stream: Some(!x.left_stream()),
                 pickup: name.starts_with("CCitadel_Pickup_").then(|| Pickup {
                     subclass: uint(x, "m_nSubclassID"),
@@ -450,6 +455,10 @@ pub struct Pickup {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Actor {
+    // Measured hero travel hint only. Old recordings indexed without this
+    // field cannot distinguish a zero lane from missing data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zipline_lane: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup: Option<Pickup>,
     // Legacy indices did not retain stream membership for heroes or timed objects.

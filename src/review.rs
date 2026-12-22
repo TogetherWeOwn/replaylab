@@ -522,6 +522,7 @@ mod tests {
     use replay::Actor;
     fn actor(id: u32, hero: u32) -> Actor {
         Actor {
+            zipline_lane: None,
             entity: id,
             in_stream: Some(true),
             unit: None,
@@ -540,6 +541,24 @@ mod tests {
             skull: None,
             orb: None,
         }
+    }
+    #[test]
+    fn travel_metadata_does_not_decide_visibility() -> Result<()> {
+        let old = serde_json::to_value(actor(80, 20))?;
+        assert!(old.get("zipline_lane").is_none());
+        let mut a: Actor = serde_json::from_value(old)?;
+        assert!(a.zipline_lane.is_none());
+        for v in [None, Some(0), Some(1), Some(6)] {
+            a.zipline_lane = v;
+            assert!(a.review_candidate());
+            assert_eq!(actor_key(&a).as_deref(), Some("hero_20"));
+            assert!(!a.transitioning_hero());
+            a.hp = Some(0);
+            assert!(!a.review_candidate());
+            assert!(a.transitioning_hero());
+            a.hp = Some(20);
+        }
+        Ok(())
     }
     #[test]
     fn zero_health_hero_can_cover_another_actor() {
@@ -748,6 +767,7 @@ fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result
         relation: None,
     };
     let mut points = [plan::Projected {
+        zipline_lane: None,
         id: 1,
         class: "hero_20".into(),
         x: 595.,

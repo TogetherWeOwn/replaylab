@@ -4,6 +4,29 @@ use super::*;
 use serde_json::json;
 use std::collections::{BTreeMap as Tree, BTreeSet as Set};
 
+/// Filter camera targets by the raw travel marker, never by an inferred
+/// condition such as invulnerability. Unknown readings match neither group.
+#[derive(Clone, Copy, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Lane {
+    Zero,
+    Nonzero,
+}
+impl Lane {
+    fn accepts(self, value: Option<u32>) -> bool {
+        value.is_some_and(|lane| (lane == 0) == matches!(self, Self::Zero))
+    }
+}
+#[test]
+fn travel_selection_needs_a_measurement() {
+    for mode in [Lane::Zero, Lane::Nonzero] {
+        assert!(!mode.accepts(None));
+    }
+    for value in [0, 1, 4, 6, 8] {
+        assert_eq!(Lane::Zero.accepts(Some(value)), value == 0);
+        assert_eq!(Lane::Nonzero.accepts(Some(value)), value != 0);
+    }
+}
 #[derive(clap::Args)]
 pub struct Scout {
     /// Index directory created with --npcs.
@@ -13,6 +36,9 @@ pub struct Scout {
     /// Exact class keys, such as trooper_medic_sapphire or hero_86.
     #[arg(long = "class", value_delimiter = ',')]
     pub classes: Vec<String>,
+    /// Filter hero targets by recorded zipline lane. Requires an index with lane values.
+    #[arg(long, value_enum)]
+    zipline_lane: Option<Lane>,
     /// Audit this export again and sample its underrepresented classes.
     #[arg(long)]
     pub gaps: Option<PathBuf>,
@@ -78,6 +104,8 @@ pub(super) fn near_wall(map: &Map, c: &Candidate) -> bool {
 struct Ranked {
     #[serde(flatten)]
     row: Candidate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zipline_lane: Option<u32>,
     other_candidates: usize,
     primary_clear: usize,
     primary_samples: usize,
@@ -115,6 +143,7 @@ fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool) -> Option<Ranked
     let other_candidates = projected.iter().filter(|p| !p.primary && p.watch).count();
     Some(Ranked {
         row: c,
+        zipline_lane: target.zipline_lane,
         other_candidates,
         primary_clear: target.clear,
         primary_samples: target.on_screen,
@@ -308,6 +337,19 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         selected.len() == keys.len() && keys.iter().chain(&a.classes).all(|s| allowed.contains(s)),
         "Unknown or repeated class"
     );
+    if a.zipline_lane.is_some() {
+        ensure!(
+            !a.classes.is_empty() && a.classes.iter().all(|k| k.starts_with("hero_")),
+            "Use --zipline-lane with explicit hero classes only"
+        );
+        ensure!(
+            idx.frames
+                .iter()
+                .flat_map(|f| &f.actors)
+                .any(|o| o.kind == "CCitadelPlayerPawn" && o.zipline_lane.is_some()),
+            "No zipline lane measurements. Re-index the original replay before filtering"
+        );
+    }
     let mut used = vec![];
     for path in &a.after {
         let q: serde_json::Value = read(path)?;
@@ -347,6 +389,8 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
                     }
                     if let Some(id) = hero {
                         o.hero == Some(id)
+                            && a.zipline_lane
+                                .is_none_or(|lane| lane.accepts(o.zipline_lane))
                     } else {
                         o.unit.as_ref().is_some_and(|v| {
                             v.in_stream
@@ -364,6 +408,14 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
                     .filter(|r| {
                         (r.identity == *key || npc::visual(&r.identity) == key)
                             && a.actor.is_none_or(|n| n == r.target)
+                            && a.zipline_lane.is_none_or(|lane| {
+                                f.actors.iter().any(|o| {
+                                    o.entity == r.target
+                                        && o.serial == r.serial
+                                        && o.hero == hero
+                                        && lane.accepts(o.zipline_lane)
+                                })
+                            })
                             && r.mode == "fly"
                             && r.mask == 0
                             && r.foreground == 0
@@ -457,7 +509,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         &a.out,
         &json!({"source":source,"match_id":idx.match_id,"demo":idx.demo,
        "index_sha256":install::sha(&a.index.join("index.json"))?,"status":"pending","rows":rows,
-       "no_view":empty,"requested":keys,"planned_center_grid":placement.proposed,"reviewed_train_grid":placement.measured,"elevation":a.elevation,"min_depth_m":a.min_depth_m,"max_depth_m":a.max_depth_m,"varied":a.varied,"isolated":a.isolated,"require_clock_proof":a.require_clock_proof,"exclude_ticks":used}),
+       "zipline_lane":a.zipline_lane,"no_view":empty,"requested":keys,"planned_center_grid":placement.proposed,"reviewed_train_grid":placement.measured,"elevation":a.elevation,"min_depth_m":a.min_depth_m,"max_depth_m":a.max_depth_m,"varied":a.varied,"isolated":a.isolated,"require_clock_proof":a.require_clock_proof,"exclude_ticks":used}),
     )
 }
 /// Choose an isolated NPC for a mixed collection round. The caller has
