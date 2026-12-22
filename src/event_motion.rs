@@ -1,6 +1,8 @@
 //! Diagnostic projections for verified replay images. The sampled entity
 //! position and the visible body can disagree, especially in fast motion.
 use super::*;
+#[path = "orb_pixels.rs"]
+mod pixels;
 
 #[derive(clap::Args)]
 pub struct Motion {
@@ -16,6 +18,9 @@ pub struct Motion {
     /// Include messages observed for the same launch or skull, even outside the image tick.
     #[arg(long)]
     pub event_evidence: bool,
+    /// Sample RGB values and nearby patches at every comparable projection (orb studies only).
+    #[arg(long)]
+    pub orb_pixels: bool,
 }
 
 fn same(a: &Actor, b: &Actor) -> bool {
@@ -108,6 +113,7 @@ fn describe(
     data: &Value,
     launches: &BTreeMap<Key, Launch>,
     evidence: Option<&replay::evidence::Report>,
+    pixel_dir: Option<&Path>,
 ) -> Result<Value> {
     let pose: [f64; 6] = serde_json::from_value(data["reported_pose"].clone())?;
     let row = &data["requested"];
@@ -148,6 +154,14 @@ fn describe(
         "projected":xy,"other_projections":others});
     if let Some(report) = evidence {
         result["lifetime"] = json!(report.for_actor(a));
+    }
+    if let Some(dir) = pixel_dir {
+        ensure!(
+            matches!(row["identity"].as_str(), Some("orb_closed" | "orb_window")),
+            "Pixel study requires an orb capture"
+        );
+        let hash = data["png_hash"].as_str().context("Missing capture hash")?;
+        result["orb_pixels"] = json!(pixels::measure(&dir.join("frame.png"), hash, &xy)?);
     }
     Ok(result)
 }
@@ -234,7 +248,13 @@ pub fn run(home: &Path, a: Motion) -> Result<()> {
     let mut rows = vec![];
     for (path, d) in samples.values() {
         ensure!(chain::pending(path)? == *d, "Capture changed");
-        rows.push(describe(&idx, d, &launches, evidence.as_ref())?);
+        rows.push(describe(
+            &idx,
+            d,
+            &launches,
+            evidence.as_ref(),
+            a.orb_pixels.then_some(path.as_path()),
+        )?);
     }
     ensure!(install::sha(&receipt)? == digest, "Receipt changed");
     let mut out = json!({"receipt_sha256":digest,"match_id":idx.match_id,"demo_sha256":demo,
@@ -242,6 +262,9 @@ pub fn run(home: &Path, a: Motion) -> Result<()> {
         "research_only":true,"labels_produced":0,"dimensions":[2560,1440],
         "note":"Projected positions only. Occluded objects can appear. Null indicates no comparable point. No fixed latency is assumed.",
         "tick_offsets":[0,-1,-2,-3,-4],"frames":rows});
+    if a.orb_pixels {
+        out["orb_pixel_method"] = pixels::method();
+    }
     if evidence.is_some() {
         out["event_evidence"] = json!({"note":replay::evidence::NOTE,
           "sha256":install::sha(&dir.join("event-evidence.json"))?});

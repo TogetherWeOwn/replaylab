@@ -175,6 +175,12 @@ The two rows in a pair refer to one launch at one camera pose. The index supplie
 
 The first command writes event-evidence.json next to the index. The second reads the original recording again and adds lifetime records for each matching subject in the verified views. The message may come before or after the picture. Compare its clocks with the frame. A missing lifetime means no linked messages for this subject.
 
+For a verified orb study, add `--orb-pixels` to measure the original image at all five projected positions. This option also works without the message report. It rejects Deadhead captures. The result keeps the original ticks and adds no training labels.
+
+    & $lab event-motion orb-pending match.dem pixels.json --event-evidence --orb-pixels
+
+Each reading contains RGB sums and counts of dim and teal pixels. See `orb_pixel_method` for the exact channel cutoffs. The core and disk have 24 and 40 source-pixel radii. Four more disks sample the surroundings 120 pixels to the right, left, below and above. An unavailable projection or a patch crossing the image edge is null. Compare nearby light and repeated views. These fixed patches can extend outside an orb or cover only part of it. Neither the highest count nor a particular lag proves visibility or attackability.
+
 Match an orb by recording, entity slot, serial and launch number. The same slot and serial can launch repeatedly. Damage messages name a slot. The reader resolves the current actor during delivery, records the network clock at delivery and at tick end, and compares the explicit server tick with the pause-adjusted window. The opening is inclusive and the end exclusive. The raw comparison includes the boundary region that camera planning avoids. For skulls the report preserves the observed state and health without assigning a vulnerability interval.
 
 Currency changes can include several recipients. Each linked row needs the full victim handle and the exact last network update of the launch. The report keeps the numeric source and amount without assigning an outcome or identifying recipients. Check held rows and unresolved counts before interpreting the sample. Unresolved slots can belong to unrelated classes.
