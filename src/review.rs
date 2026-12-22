@@ -755,8 +755,10 @@ fn cross_check(
             p.id,
             review.tick
         );
-        let likely = p.primary || (p.clear >= 15 && p.clear * 2 >= p.on_screen);
-        if !likely {
+        // A Guardian partly behind a pillar showed its staff and body at
+        // 15/35. Requiring a majority also missed 16/35 and 17/35.
+        // Require a decision here, never infer an outline from these rays.
+        if !p.primary && p.clear < 15 {
             continue;
         }
         let stone = review
@@ -813,7 +815,12 @@ fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result
     assert!(cross_check(&review, &[item], &points, 1280).is_err());
     assert!(cross_check(&review, &[], &points, 1280).is_err());
     points[0].primary = false;
-    assert!(cross_check(&review, &[], &points, 1280).is_err());
+    for clear in 15..=35 {
+        points[0].clear = clear;
+        assert!(cross_check(&review, &[], &points, 1280).is_err());
+    }
+    points[0].clear = 14;
+    cross_check(&review, &[], &points, 1280)?;
     points[0].clear = 1;
     cross_check(&review, &[], &points, 1280)?;
     points[0].transitioning = true;
