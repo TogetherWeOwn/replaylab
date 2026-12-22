@@ -49,7 +49,7 @@ pub struct Scout {
     pub after: Vec<PathBuf>,
 }
 
-fn near_wall(map: &Map, c: &Candidate) -> bool {
+pub(super) fn near_wall(map: &Map, c: &Candidate) -> bool {
     let (d, r, down) = axes(c.angles);
     let at = Vec3::from(c.position);
     // Catch a free camera embedded in a wall beside an otherwise clear ray.

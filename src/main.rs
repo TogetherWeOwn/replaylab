@@ -75,6 +75,10 @@ enum Action {
     Ingest(ingest::Ingest),
     /// Suggest a hero box for review from a matching later background.
     Propose(propose::Propose),
+    /// Choose other ticks for clean comparison at the same camera pose.
+    Controls(plan::controls::Controls),
+    /// Check recognition from actual box pixels without labels or map context.
+    Lineup(quality::lineup::Lineup),
     /// Require explicit whole-frame review of verified fly captures.
     Review(review::Review),
     Pairs {
@@ -106,6 +110,8 @@ enum Action {
     },
     /// Rank clean free-camera review opportunities for specific classes or coverage gaps.
     Scout(plan::scout::Scout),
+    /// Study orb timing and Deadhead states. This command produces no labels.
+    Events(plan::events::Events),
     /// Check fixed NPC locations using independent same-build replays.
     Locations(locations::Locations),
     Plan {
@@ -175,6 +181,7 @@ fn main() -> Result<()> {
         }
         Action::Locations(a) => locations::run(&dir, a)?,
         Action::Scout(a) => plan::scout::run(&dir, a)?,
+        Action::Events(a) => plan::events::run(&dir, a)?,
         Action::Plan {
             index,
             out,
@@ -225,6 +232,8 @@ fn main() -> Result<()> {
         )?,
         Action::Review(a) => review::run(&dir, a)?,
         Action::Propose(a) => propose::run(&dir, a)?,
+        Action::Controls(a) => plan::controls::run(&dir, a)?,
+        Action::Lineup(a) => quality::lineup::run(a)?,
         Action::Capture(c) => capture::capture(c)?,
         Action::Readout(a) => readout::run(a)?,
         Action::VerifyFrames(a) => proof::run(a)?,

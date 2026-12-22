@@ -1,3 +1,5 @@
+#[path = "lineup.rs"]
+pub mod lineup;
 use crate::{
     dataset::Item,
     preview::{self, Label},

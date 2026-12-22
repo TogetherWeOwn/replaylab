@@ -31,7 +31,7 @@ impl Label {
         }
         Ok(Self { cls, box_yolo: v })
     }
-    fn rect(&self, w: u32, h: u32) -> Rect {
+    pub(crate) fn rect(&self, w: u32, h: u32) -> Rect {
         let [x, y, b, d] = self.box_yolo;
         let axis = |c: f64, l: f64, m: u32| {
             let a = ((c - l / 2.) * m as f64).round().max(0.) as u32;

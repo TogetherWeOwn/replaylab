@@ -52,7 +52,7 @@ Use `--varied` on scout or collect for a reproducible spread of screen positions
 
     & $lab scout index-dir varied.json --class hero_6,trooper_melee_amber --varied --fly 14 --limit 4
 
-Scout ranks a bounded set of clear fly poses. Use `--probes` to change the number of views per requested class inspected in detail. A clear ray can miss moving occluders and effects. The planner requires a lane trooper to be in the stream and alive with matching identity, team and interpolation counter at the target and 8, 32 and 64 ticks earlier. This deliberately drops uncertain opportunities. It never removes actors from a full-frame review. An actor near the image margin also needs a second look even if every sampled ray hit scenery. The isolated switch filters proposed views. It cannot certify visibility. Pass the previous scout queue with `--after` to avoid adjacent moments in this match. The optional locations check requires three or more independently indexed matches on the same build. It checks each match against the others, rejects conflicting or incomplete positions, and records the model-independent objective side. Position never assigns an image class.
+Scout ranks a bounded set of clear fly poses. Use `--probes` to change the number of views per requested class inspected in detail. A clear ray can miss moving occluders and effects. The planner requires a lane trooper to be in the stream and alive with matching identity, team and interpolation counter at the target and 8, 32 and 64 ticks earlier. This deliberately drops uncertain opportunities. It never removes actors from a full-frame review. An actor near the image margin also needs a second look even if every sampled ray hit scenery. The isolated switch filters proposed views. It cannot certify visibility. Check close_actors in the review evidence. A nearby off-screen arm or a transparent Walker leg can enter the view even with all central rays clear. Large objectives receive extra camera clearance. Watch check_respawn for zero-health heroes. The game can show an entire model during a respawn. An isolated proposal rejects a clear view of one of these heroes. The cross-check also rejects the frame if it sees such a transition. Pass the previous scout queue with `--after` to avoid adjacent moments in this match. The optional locations check requires three or more independently indexed matches on the same build. It checks each match against the others, rejects conflicting or incomplete positions, and records the model-independent objective side. Position never assigns an image class.
 
 ## Local window capture and verification
 
@@ -88,6 +88,28 @@ Paths resolve from the sheet. Use actual captures and correctly matched queue ro
 
 The game operator still has to load the replay and deliver the commands. The binaries do not synthesize user input. For older manual imports, see `capture --help` and `ingest --help`. These imports trust operator-supplied readbacks and lack the screenshot-pair check. Player viewpoints still lack independent pose validation.
 
+### Match activity and event studies
+
+Use a fresh index when investigating short-lived actors. Earlier caches may lack an explicit stream-membership flag for heroes, soul orbs and Graves's Deadheads. An actor can remain in the replay reader after it leaves the stream. Check the index against the actual frame. A unit that disappears must not turn a frame into an unreviewed negative.
+
+    & $lab index match.dem index-a --npcs --stride 640
+    & $lab events index-a orb-open.json --kind orb --isolated --limit 6
+    & $lab events index-a skulls.json --kind deadhead --isolated --limit 4
+    & $lab events index-a pickups.json --kind pickup --isolated --limit 4
+
+Each proposed in-window row can supply a suggested_before_tick. Index those earlier ticks together with the original ticks to produce paired views.
+
+    $ticks = (Get-Content orb-open.json -Raw | ConvertFrom-Json).rows | ForEach-Object { $_.tick; $_.event.suggested_before_tick }
+    $list = ($ticks | Where-Object { $_ -gt 0 } | Sort-Object -Unique) -join ','
+    if ($list) {
+        & $lab index match.dem index-b --npcs --stride 0 --ticks $list
+        & $lab events index-b orb-pairs.json --kind orb --isolated --paired --limit 6
+    }
+
+A separate pickup can move through an orb study. Inspect pickup_candidates and the full scene. Pickup and orb positions can be offset by animation or motion. No pickup or event study writes a training label.
+
+The two rows in a pair refer to one launch at one camera pose. The index supplies the actual game clock corrected for pauses. The study avoids the first and last five ticks of a state transition and requires a later observed update at least three ticks after the selected snapshot. A proposed pair can still fail the image check. Stage labels in the study queue describe replay timing only. Use sequence, next and verify-frames for inspection. Keep these images separate from YOLO exports. Recheck the rendered state even when the clock, identity and camera match. A sky glow, a shadow or a numeric health value cannot prove a visible object.
+
 ### Guided camera sequence
 
 The commands below illustrate one shot. Verify the match number against the replay overlay first. Supply a comma-separated row list for a batch. All row numbers are zero-based. Keep the queue, calibration, original images and replay unchanged. The capture folder and paths stay on the local PC.
@@ -108,6 +130,33 @@ For a repeatedly unusable shot, hold just that queue row. First read the current
 The new folder preserves completed triples and the remaining order. Its batch records each held row, previous batch digest, step and reason. A stale row number fails. Keep earlier folders for the attempted images. If every row was held, the stage is `all_held` and there is no sheet or training image. When the last row is held after other completed shots, verify the new sheet as usual. This command never turns a partial shot into a negative image.
 
 The final sheet retains original file paths. `verify-frames` rereads the clocks, pose, margins and content digests from the original inputs and creates pending captures. An accepted sheet still needs review. No model or image-generation service participates in these commands.
+
+### Same-camera backgrounds and empty examples
+
+Use a fresh NPC index. A frame taken at another moment from the same camera can help separate a moving hero from the background. The original hero queue and the recording must match. Row 2 below is an example of a hero in Fly Cam.
+
+    & $lab scout index-a hero-views.json --class hero_6,hero_10,hero_16 --isolated --per-class 3 --limit 9
+    & $lab controls index-a hero-views.json reference-views.json --rows 2 --per-view 1
+    & $lab sequence background-a reference-views.json match.dem reference.png --match-id 123456 --rows 0
+
+Follow the guided capture steps and verify both batches. Use the source_hash for each shot in its pending receipt as the folder name. The comparison image belongs to the second batch.
+
+    & $lab propose index-a primary-pending/SOURCE_HASH references-pending/REFERENCE_HASH/frame.png suggestion-a --require-clock-proof
+
+ReplayLab checks the two clocks, recorded camera, subject, queue and source identities. Use three distinct captures with the same pose and `--compare path2 path3` to take the median of three differences. Check the reported original difference, shadow-filtered proposals and sensitivity to alternate thresholds. Sharp light, effects, disconnected clothing and changing scenery can mislead every threshold in the same way. Inspect the entire image. A proposal stays outside review decisions. The references cannot supply labels, even if they look empty.
+
+To check genuinely empty scenes, plan a separate batch. Check the proposed rows before capture. The game can still show an effect, prop, hero or NPC that the index missed.
+
+    & $lab controls index-a hero-views.json empty-views.json --rows 2,5 --empty-views
+    & $lab sequence negatives-a empty-views.json match.dem reference.png --match-id 123456 --rows 0
+    # Follow the same guided capture procedure.
+    & $lab verify-frames negatives-a/sheet.json negatives-pending
+    & $lab review index-a negatives-pending negative-draft --npcs --empty-from hero-views.json --split train
+    Copy-Item negative-draft/template.json negative-draft/decisions.json
+    # Complete a separate visual check at each size before marking a scene empty.
+    & $lab review index-a negatives-pending negative-checked --npcs --empty-from hero-views.json --split train --decisions negative-draft/decisions.json --cross-check
+
+Confirm that every relevant actor is absent. Leave uncertain scenes on hold. Set `verified_empty_frame`, fill `reviewed_sizes` and mark every actor `not_visible` with a null box only when the image is clear. Empty views require their own clock evidence with the full queue row, a match to the original hero view, and another geometric check. The export writes an empty text file. A missing label file always fails the audit. Keep empty scenes in the same split as the rest of the match. A previous capture or reference cannot be relabeled as an empty view.
 
 ## Review and export
 
@@ -151,6 +200,17 @@ For the existing local mask pilot only, prepare paired manifests from each frame
 
 A joint export requires the original instance masks and the source role information. It can hold additional frames for missing team evidence. Inspect npc-review.json. Mask support proves bounds against that render only. A preview of the same label is a useful diagnostic but cannot independently establish whether it was the right object.
 
+### Review class cues without the preview labels
+
+Use a separate folder for a visual check. The default tests the training split and only classes with absolute team labels. Optional scopes are teams, heroes, units and all. Use the same class map as the export. An example with a small limit follows.
+
+    & $lab lineup review640 blind640 --scope teams --split train --per-class 6 --require-clock-proof
+    & $lab lineup review640 blind640 --responses blind640/responses.csv
+
+The first command verifies the export and saves unaltered crops, with no class names, under crops/. They use the actual letterboxed image and the same rounding as the YOLO preview. The selection favors multiple recordings per class. It excludes the test split and shuffles the order reproducibly at each size. Fill guess in responses.csv with a class key from classes.json or unclear. The second command rechecks the export and crop pixels before reporting disagreements and uncertain cases by class, frame and actor. Use the response from an independent reviewer when measuring agreement. A reviewer who knows the source can remember an earlier shot.
+
+A clear result deserves a full-frame check for missing actors and incorrect box boundaries. An uncertain result is a reason to hold the frame for another look. Scoring never changes an export. Labels can still depend on background inside the crop. These checks do not measure detector accuracy.
+
 ## Continue in bounded rounds
 
     & $lab collect review640 round1 --image-goal 10 --group-goal 3 --reviewed-only --limit 8
@@ -169,4 +229,8 @@ Group by source match for real recordings and scene for renders. Keep independen
 
 Each NPC selection uses one of the total slots. The remaining slots can go to heroes. NPC deficits count reviewed training images and distinct matches only. The optional supplemental index must match a verified recording in the local library. New downloads from joint collection include the NPC index. A requested download can look for another joint recording if no locally indexed units remain available. Match metadata cannot guarantee a particular NPC. Repeated rounds exclude earlier recording and visual class pairs, nearby ticks and reserved matches. Unavailable classes remain listed. No proposed row counts as an annotation.
 
+Use `--reserve-match 123456,234567` to hold out whole recordings before they have any reviewed frames. These match numbers join the exclusions saved by `--after`. The current round never inspects reserved games to select images. A supplemental index must come from an eligible match.
+
 The planner writes pending_by_npc and open_npc_classes alongside the hero totals in collection.json. A round with no new proposals can still have open NPC classes. Use scout on a different indexed recording to investigate unfilled targets or to inspect crowded views outside the isolated sample. Count goals are sampling aids. Check visual legibility, source sides and the independent validation set separately.
+
+For a joint round with `--unit-views`, look at `available_npcs_before` and `available_npcs_after`. Each open class shows eligible recordings containing a possible example and how many have no previous proposal for that class. `no_indexed_npc_source` lists classes with no suitable actor in the inspected recordings. `unfilled_npcs_this_round` also includes deferred classes and views rejected during camera checks. A zero count can reflect the selected matches or sampling interval. A definition in the installation does not establish that the object appears in this version of the map.

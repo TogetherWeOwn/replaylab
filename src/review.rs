@@ -29,6 +29,9 @@ pub struct Review {
     /// Optional side check for fixed objectives. Never supplies visual evidence.
     #[arg(long, requires = "npcs")]
     pub locations: Option<PathBuf>,
+    /// Review only deliberate empty views planned from this original hero queue.
+    #[arg(long, requires = "npcs")]
+    pub empty_from: Option<PathBuf>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +85,13 @@ fn visible_as(class: &str) -> &'static str {
         "visible_team_confirmed"
     }
 }
+pub(crate) fn confirmed_status(empty: bool) -> &'static str {
+    if empty {
+        "verified_empty_frame"
+    } else {
+        "verified_full_frame"
+    }
+}
 fn conclude(
     decision: &Decision,
     expected: &Decision,
@@ -98,7 +108,8 @@ fn conclude(
         return Ok(None);
     }
     ensure!(
-        decision.disposition == "verified_full_frame"
+        (decision.disposition == "verified_full_frame"
+            || decision.disposition == "verified_empty_frame")
             && !decision.reviewed_sizes.is_empty()
             && decision
                 .reviewed_sizes
@@ -160,6 +171,10 @@ fn conclude(
         expected.actors.iter().all(|a| ids.contains(&a.id)),
         "Incomplete frame review"
     );
+    ensure!(
+        decision.disposition == confirmed_status(objects.is_empty()),
+        "An empty frame requires an explicit empty review. A positive frame needs a visible actor"
+    );
     let s = Sample {
         group: group.into(),
         split: split.into(),
@@ -203,7 +218,7 @@ pub(crate) fn check_decision(path: &Path, s: &Sample) -> Result<()> {
     let d = it.next().context("Image has no source decision")?;
     ensure!(
         it.next().is_none()
-            && d.disposition == "verified_full_frame"
+            && d.disposition == confirmed_status(s.objects.is_empty())
             && d.reviewed_sizes == s.reviewed_sizes,
         "Changed size review or decision"
     );
@@ -254,6 +269,10 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
         .map(|p| locations::check(p, registry.as_ref().context("Require --npcs")?, &idx))
         .transpose()?;
     let unit_definition_sha256 = registry.as_ref().map(|cat| cat.digest.clone());
+    ensure!(
+        a.empty_from.is_none() || (a.npcs && (a.decisions.is_none() || a.cross_check)),
+        "An empty review needs --npcs and --cross-check when applying decisions"
+    );
     let mut expected = Vec::new();
     let mut sources = Map::new();
     let mut traces = Vec::new();
@@ -267,9 +286,16 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
         let d = e.path();
         let data: serde_json::Value = read(&d.join("pending.json"))?;
         let row = &data["requested"];
+        let empty = row["identity"] == "empty_scene";
+        ensure!(
+            empty == a.empty_from.is_some(),
+            "Review a dedicated empty-scene batch with --empty-from"
+        );
         if row["mode"] != "fly"
             || !row["identity"].as_str().is_some_and(|x| {
-                x.starts_with("hero_") || (a.npcs && roster.names.contains_key(npc::visual(x)))
+                empty
+                    || x.starts_with("hero_")
+                    || (a.npcs && roster.names.contains_key(npc::visual(x)))
             })
         {
             continue;
@@ -308,18 +334,35 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
         let (w, h) = image::image_dimensions(&path)?;
         let target: u32 = serde_json::from_value(row["target"].clone())?;
         let candidates = plan::inspect_view(&map, frame, pose, target, w, h);
-        let hero = candidates
-            .iter()
-            .find(|o| o.primary)
-            .context("No primary actor")?;
-        ensure!(
-            row["identity"] == hero.class
-                && frame
-                    .actors
-                    .iter()
-                    .any(|o| o.entity == target && row["serial"] == o.serial),
-            "Primary actor mismatch"
-        );
+        if let Some(original) = &a.empty_from {
+            ensure!(
+                data == chain::pending(&d)? && data["clock_proof"]["requested"] == *row,
+                "Empty scenes require a verified replay clock"
+            );
+            plan::controls::check_empty(&map, &idx, frame, row, original)?;
+            ensure!(
+                !candidates.iter().any(|o| o.watch),
+                "A possible actor is in the recorded view"
+            );
+        } else {
+            ensure!(
+                row["research_only"] != true,
+                "Research frames cannot become training data"
+            );
+            let hero = candidates
+                .iter()
+                .find(|o| o.primary)
+                .context("No primary actor")?;
+            ensure!(
+                !hero.transitioning
+                    && row["identity"] == hero.class
+                    && frame
+                        .actors
+                        .iter()
+                        .any(|o| o.entity == target && row["serial"] == o.serial),
+                "Primary actor mismatch"
+            );
+        }
         // Include every actor in the selected scope. In particular do not assume geometry finds all
         // limbs, characters outside the approximate frustum or moving effects.
         let actors = frame
@@ -352,10 +395,20 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
         let inactive: Vec<_> = frame
             .actors
             .iter()
-            .filter(|o| o.unit.as_ref().is_some_and(|u| !u.in_stream))
+            .filter(|o| o.in_stream == Some(false) || o.unit.as_ref().is_some_and(|u| !u.in_stream))
             .map(|o| o.entity)
             .collect();
-        traces.push(json!({"no_health_signal":no_health_signal,"out_of_stream":inactive,"frame_sha256":digest,"path":path,"tick":tick,"queue_row":data["queue_row"],"geometry_only":candidates,"dimensions":[w,h],"target":target,"pose":pose,"from":from,"engine":engine}));
+        let lens_risks = plan::lens_risks(
+            frame,
+            [pose[0] as f32, pose[1] as f32, pose[2] as f32],
+            target,
+        );
+        let transitioning: Vec<_> = candidates
+            .iter()
+            .filter(|o| o.transitioning && o.watch)
+            .map(|o| o.id)
+            .collect();
+        traces.push(json!({"check_respawn":transitioning,"close_actors":lens_risks,"no_health_signal":no_health_signal,"out_of_stream":inactive,"frame_sha256":digest,"path":path,"tick":tick,"queue_row":data["queue_row"],"geometry_only":candidates,"dimensions":[w,h],"target":target,"pose":pose,"from":from,"engine":engine}));
         projections.push((w, candidates));
     }
     ensure!(!expected.is_empty(), "No fly captures");
@@ -389,6 +442,10 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
         for ((review, entry), (w, points)) in d.decisions.iter().zip(&expected).zip(&projections) {
             let (f, path) = &sources[&entry.frame_sha256];
             if let Some(s) = conclude(review, entry, f, path, &group, &a.split)? {
+                ensure!(
+                    a.empty_from.is_some() == s.objects.is_empty(),
+                    "An empty review cannot accept boxes or omit the primary"
+                );
                 if a.cross_check {
                     cross_check(review, &s.objects, points, *w)?;
                 }
@@ -447,6 +504,7 @@ mod tests {
     fn actor(id: u32, hero: u32) -> Actor {
         Actor {
             entity: id,
+            in_stream: Some(true),
             unit: None,
             trooper_history: None,
             patron_phase: None,
@@ -458,9 +516,32 @@ mod tests {
             angles: None,
             team: Some(2),
             hp: Some(10),
+            pickup: None,
             skull: None,
             orb: None,
         }
+    }
+    #[test]
+    fn zero_health_hero_can_cover_another_actor() {
+        let mut a = actor(80, 50);
+        assert!(!a.transitioning_hero());
+        for v in [None, Some(0), Some(-1)] {
+            a.hp = v;
+            assert!(a.transitioning_hero());
+            assert!(!a.review_candidate());
+        }
+        a.in_stream = Some(false);
+        assert!(!a.transitioning_hero());
+        a.in_stream = Some(true);
+        a.hero = Some(0);
+        assert!(!a.transitioning_hero());
+    }
+    #[test]
+    fn stale_actor_cannot_be_a_positive_even_with_health() {
+        let mut a = actor(42, 1);
+        assert!(a.review_candidate());
+        a.in_stream = Some(false);
+        assert!(!a.review_candidate());
     }
     #[test]
     fn reject_unsupported_patron_forms_but_keep_them_for_visibility_review() {
@@ -559,6 +640,14 @@ mod tests {
         r.actors[0].bbox = None;
         r.actors[0].disposition = "stone_form".into();
         assert!(apply(&r).is_err());
+        r.actors[0].disposition = "not_visible".into();
+        assert!(apply(&r).is_err());
+        r.actors[1].disposition = "not_visible".into();
+        r.disposition = "verified_empty_frame".into();
+        assert!(apply(&r)?.unwrap().objects.is_empty());
+        r.actors[0].disposition = "visible".into();
+        r.actors[0].bbox = Some([0, 5, 50, 100]);
+        assert!(apply(&r).is_err());
         Ok(())
     }
 }
@@ -597,6 +686,12 @@ fn cross_check(
         );
     }
     for p in points {
+        ensure!(
+            !p.transitioning || p.clear == 0,
+            "Check possible respawn at tick {} for actor {}. Hold this frame",
+            review.tick,
+            p.id
+        );
         let likely = p.primary || (p.clear >= 15 && p.clear * 2 >= p.on_screen);
         if !likely {
             continue;
@@ -644,6 +739,7 @@ fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result
         watch: true,
         edge_check: false,
         primary: true,
+        transitioning: false,
     }];
     cross_check(&review, std::slice::from_ref(&item), &points, 1280)?;
     item.bbox = [20, 300, 100, 500];
@@ -653,6 +749,12 @@ fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result
     assert!(cross_check(&review, &[], &points, 1280).is_err());
     points[0].clear = 1;
     cross_check(&review, &[], &points, 1280)?;
+    points[0].transitioning = true;
+    assert!(cross_check(&review, &[], &points, 1280).is_err());
+    points[0].clear = 0;
+    cross_check(&review, &[], &points, 1280)?;
+    points[0].transitioning = false;
+    points[0].clear = 1;
     points[0].primary = true;
     review.actors.push(DecisionActor {
         patron_phase: None,

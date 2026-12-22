@@ -5,10 +5,14 @@ use crate::{
 };
 use glam::Vec3;
 use rayon::prelude::*;
+#[path = "controls.rs"]
+pub mod controls;
+#[path = "events.rs"]
+pub mod events;
 #[path = "scout.rs"]
 pub mod scout;
 const M: f32 = 1. / 0.0254;
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Candidate {
     tick: u32,
     engine: u32,
@@ -64,7 +68,7 @@ fn shoulder(map: &Map, a: &Actor) -> Option<View> {
     })
 }
 fn visible_actor(a: &Actor) -> bool {
-    a.hero.is_some_and(|id| id > 0) && a.hp.is_some_and(|hp| hp > 0)
+    a.hero.is_some_and(|id| id > 0) && a.in_stream != Some(false) && a.hp.is_some_and(|hp| hp > 0)
 }
 // Camera heuristics for unusual pivots. These are never label dimensions.
 // The lantern rig hangs above the spawn point. Its strong variant is scaled
@@ -212,7 +216,7 @@ fn subjects_at_different_scales_fit_the_planned_view() {
 
 // Aiming and ray sampling only. This height never defines the edges of a label.
 fn pivot_height(a: &Actor) -> f32 {
-    if a.orb.is_some() || a.skull.is_some() {
+    if a.orb.is_some() || a.skull.is_some() || a.pickup.is_some() {
         return 0.;
     }
     if subject(a) == "npc_boss_tier3" {
@@ -360,7 +364,7 @@ fn frame(
         let id = if visible_actor(a) {
             format!("hero_{}", a.hero.unwrap())
         } else if let Some((_, start, open, close, _)) = a.orb {
-            if now < start as f64 || now >= close as f64 {
+            if a.in_stream != Some(true) || now < start as f64 || now >= close as f64 {
                 continue;
             }
             if (now - open as f64).abs() < 0.05 || close as f64 - now < 0.05 {
@@ -371,7 +375,7 @@ fn frame(
                 "orb_window"
             }
             .into()
-        } else if a.skull.is_some() && a.hp.unwrap_or(0) > 0 {
+        } else if a.skull.is_some() && a.in_stream == Some(true) && a.hp.unwrap_or(0) > 0 {
             "deadhead".into()
         } else if let Some(key) = a
             .unit
@@ -524,6 +528,7 @@ pub(crate) struct Projected {
     pub watch: bool,
     pub edge_check: bool,
     pub primary: bool,
+    pub transitioning: bool,
 }
 // A map ray can hit scenery that is missing in the replay. Near a border
 // even a small pose error can hide a second subject from the ray grid.
@@ -545,6 +550,60 @@ fn blocked_trooper_at_the_edge_still_requires_review() {
     }
     assert!(!edge_check([1280., 720., 37.4], 0.78, 2560, 1440));
 }
+// A near arm or weapon may cross the lens when every one of the
+// smaller body rays is off-screen. This only filters camera proposals.
+// A geometry test is never permission to omit an object from a review.
+fn at_lens(relative: Vec3, hero: bool, scale: f32) -> bool {
+    let v = relative / M;
+    // Large objectives can sweep across the side of the view with
+    // the entire central ray grid behind the camera. This is a conservative
+    // exclusion radius for scouting, never a projected annotation.
+    let (radius, height) = if hero {
+        (2.75, 3.35)
+    } else {
+        (1.9 * scale.clamp(1., 2.5), 2.7 * scale.max(1.))
+    };
+    v.truncate().length_squared() <= radius * radius && (-0.8..=height).contains(&v.z)
+}
+pub(crate) fn lens_risks(f: &Frame, eye: [f32; 3], subject: u32) -> Vec<u32> {
+    let eye = Vec3::from(eye);
+    f.actors
+        .iter()
+        .filter(|a| {
+            let relevant = visible_actor(a)
+                || a.transitioning_hero()
+                || a.unit
+                    .as_ref()
+                    .is_some_and(|u| u.class.is_some() && u.in_stream && a.review_candidate());
+            a.entity != subject
+                && relevant
+                && at_lens(eye - Vec3::from(a.pos), a.hero.is_some(), pivot_height(a))
+        })
+        .map(|a| a.entity)
+        .collect()
+}
+#[test]
+fn walker_foot_at_right_edge_even_with_center_behind_camera() {
+    // Measured on the alternate angle to a turret while a Walker stood nearby.
+    let (forward, right, down) = axes([26., 178.]);
+    let offset = (-forward * 0.07 + right * 3.33 + down * 1.51) * M;
+    assert!(forward.dot(offset) < 0.);
+    assert!(!at_lens(-offset, false, 0.78));
+    assert!(at_lens(-offset, false, 3.5));
+    assert!(!at_lens(Vec3::new(9., 0., 1.) * M, false, 3.5));
+}
+#[test]
+fn arm_at_edge_when_player_anchor_is_outside_the_view() {
+    // Measured example in camera axes, with a pitch of -10 degrees.
+    let (dir, right, down) = axes([-10., 350.]);
+    let offset = (dir * 0.42 - right * 2.15 + down * 2.22) * M;
+    assert!((right.dot(offset) / dir.dot(offset)).abs() > 1. / 0.75);
+    assert!(at_lens(-offset, true, 1.));
+    assert!(!at_lens(-offset, false, 1.));
+    assert!(!at_lens(Vec3::new(0., 0., 4.) * M, true, 1.));
+    assert!(!at_lens(Vec3::new(3.2, 0., 0.) * M, true, 1.));
+}
+
 /// Only a shortlist. A conservative envelope catches edge fragments even if
 /// the feet or center are behind cover. No label dimensions derive from it.
 pub(crate) fn inspect_view(
@@ -584,9 +643,13 @@ fn inspect_candidates(
             z / M,
         ])
     };
+    if isolated && !lens_risks(frame, eye.to_array(), target).is_empty() {
+        return Vec::new();
+    }
     let mut list = Vec::new();
     for a in frame.actors.iter().filter(|a| {
         visible_actor(a)
+            || a.transitioning_hero()
             || a.unit
                 .as_ref()
                 .is_some_and(|u| u.in_stream && u.class.is_some() && a.review_candidate())
@@ -643,6 +706,7 @@ fn inspect_candidates(
                 watch: clear > 0 || edge_check,
                 edge_check,
                 primary: a.entity == target,
+                transitioning: a.transitioning_hero(),
             });
         }
     }

@@ -18,6 +18,9 @@ pub struct Collect {
     /// Additional exports with reserved matches, even from another class scope.
     #[arg(long = "reserve")]
     pub reserve: Vec<PathBuf>,
+    /// Recordings to hold out even before any frame from them has been exported.
+    #[arg(long = "reserve-match", value_delimiter=',', value_parser=clap::value_parser!(u32).range(1..))]
+    pub reserve_match: Vec<u32>,
     #[arg(long)]
     pub image_goal: u64,
     /// Count only images and groups backed by real reviewed captures.
@@ -149,7 +152,7 @@ fn load(
         .iter()
         .filter(|f| f.tick >= 1920)
         .flat_map(|f| &f.actors)
-        .filter(|a| a.hp.is_some_and(|v| v > 0))
+        .filter(|a| a.review_candidate())
         .filter_map(|a| a.hero)
         .filter(|&v| v > 0)
         .collect();
@@ -161,6 +164,56 @@ fn load(
         available,
     }))
 }
+#[derive(Serialize, Default, PartialEq, Debug)]
+struct Opportunities {
+    indexed_matches: usize,
+    unused_matches: usize,
+}
+fn unit_supply<'a>(
+    deficits: &[String],
+    used: &Set<(u32, String)>,
+    groups: impl IntoIterator<Item = (u32, &'a Set<String>)>,
+) -> Map<String, Opportunities> {
+    let mut counts: Map<_, _> = deficits
+        .iter()
+        .cloned()
+        .map(|k| (k, Opportunities::default()))
+        .collect();
+    for (mid, classes) in groups {
+        for k in classes {
+            if let Some(row) = counts.get_mut(k) {
+                row.indexed_matches += 1;
+                row.unused_matches += usize::from(!used.contains(&(mid, k.clone())));
+            }
+        }
+    }
+    counts
+}
+#[test]
+fn availability_distinguishes_unseen_roles_and_previously_queued_matches() {
+    let needs = vec!["walker".to_string(), "neutral_plant".into(), "rat".into()];
+    let first = Set::from(["rat".into(), "walker".into()]);
+    let second = Set::from(["walker".into(), "base_sentry".into()]);
+    let prev = Set::from([(1, "rat".to_owned()), (1, "walker".into())]);
+    let counts = unit_supply(&needs, &prev, [(1, &first), (2, &second)]);
+    assert_eq!(counts.len(), 3);
+    assert_eq!(counts["neutral_plant"], Opportunities::default());
+    assert_eq!(
+        counts["walker"],
+        Opportunities {
+            indexed_matches: 2,
+            unused_matches: 1
+        }
+    );
+    assert_eq!(
+        counts["rat"],
+        Opportunities {
+            indexed_matches: 1,
+            unused_matches: 0
+        }
+    );
+}
+
 fn can_use(used: &Set<(u32, u32)>, included: &Set<u32>, hero: u32, mid: u32) -> bool {
     !included.contains(&mid) && !used.contains(&(mid, hero))
 }
@@ -173,14 +226,14 @@ fn sampling_risk(idx: &replay::Index, f: &replay::Frame, hero: u32) -> (bool, bo
     let Some(a) = f
         .actors
         .iter()
-        .find(|a| a.hero == Some(hero) && a.hp.is_some_and(|p| p > 0))
+        .find(|a| a.hero == Some(hero) && a.review_candidate())
     else {
         return (true, true);
     };
     let p = glam::Vec3::from(a.pos);
     let structure = f.actors.iter().any(|b| {
         b.kind.starts_with("CNPC_Boss")
-            && b.hp.is_some_and(|hp| hp > 0)
+            && b.review_candidate()
             && p.distance_squared(b.pos.into()) < (5.0_f32 / 0.0254).powi(2)
     });
     let j = idx.frames.partition_point(|g| g.tick < f.tick);
@@ -194,6 +247,7 @@ fn sampling_risk(idx: &replay::Index, f: &replay::Frame, hero: u32) -> (bool, bo
                     v.entity == a.entity
                         && v.serial == a.serial
                         && v.hero == a.hero
+                        && v.review_candidate()
                         && p.distance_squared(v.pos.into()) < 16.0
                 })
         });
@@ -296,6 +350,7 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
         .keys()
         .map(|n| n.parse::<u32>())
         .collect::<std::result::Result<Set<_>, _>>()?;
+    included.extend(a.reserve_match.iter().copied());
     for path in &a.reserve {
         let r = quality::read_report(path)?;
         for mid in r["match_splits"]
@@ -412,6 +467,14 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
             .collect()
     };
     let before = recording_counts(&recordings);
+    let npc_counts = |recs: &[Library]| {
+        unit_supply(
+            &units,
+            &unit_history,
+            recs.iter().map(|r| (r.index.match_id, &r.units)),
+        )
+    };
+    let available_units_before = npc_counts(&recordings);
     let mut gaps: Map<u32, usize> = before
         .iter()
         .map(|(&id, &n)| (id, a.per_hero.saturating_sub(n)))
@@ -465,6 +528,7 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
         update(&mut recordings)?;
     }
     let after = recording_counts(&recordings);
+    let available_units_after = npc_counts(&recordings);
     let map = if recordings.is_empty() {
         None
     } else {
@@ -533,7 +597,7 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
                         f.tick >= 1920
                             && f.actors
                                 .iter()
-                                .any(|a| a.hero == Some(hero) && a.hp.is_some_and(|hp| hp > 0))
+                                .any(|a| a.hero == Some(hero) && a.review_candidate())
                     })
                     .collect::<Vec<_>>();
                 // Prefer sparse situations, vary the sample deterministically across
@@ -545,7 +609,7 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
                         sampling_risk(idx, f, hero),
                         f.actors
                             .iter()
-                            .filter(|v| v.hero.is_some() && v.hp.is_some_and(|n| n > 0))
+                            .filter(|v| v.hero.is_some() && v.review_candidate())
                             .count()
                             / 5,
                         key,
@@ -609,11 +673,22 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
         .iter()
         .filter(|id| !by_class.contains_key(*id))
         .collect::<Vec<_>>();
+    let missed: Vec<_> = units
+        .iter()
+        .filter(|key| !pending_units.contains_key(*key))
+        .collect();
+    let absent: Vec<_> = available_units_after
+        .iter()
+        .filter_map(|(k, n)| (n.indexed_matches == 0).then_some(k))
+        .collect();
     write(
         &tmp.path().join("collection.json"),
         &json!({"status":status,"client":source.client,"class_map_sha256":hash,
         "varied":a.varied,"open_npc_classes":units, "pending_by_npc":pending_units, "proposed_units":unit_history,
         "proposed":used,"proposed_ticks":times,"reviewed_only":a.reviewed_only || a.require_clock_proof,"require_clock_proof":a.require_clock_proof,"open_training_ids":ids,"unfilled_this_round":uncovered,
+        "available_npcs_before":available_units_before,"available_npcs_after":available_units_after,
+        "unfilled_npcs_this_round":missed,"no_indexed_npc_source":absent,
+        "eligible_recordings":recordings.len(),
         "available_before":before,"available_after":after,"frames":total,"queues":queues,"pending_by_hero_id":by_class,
         "image_goal":a.image_goal,"group_goal":a.group_goal,"excluded_matches":included,
         "note":"Counts are a sampling target. Never train directly from this queue."}),

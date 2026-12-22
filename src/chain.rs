@@ -64,11 +64,11 @@ fn field(v: &Value, k: &str) -> Result<String> {
         .into())
 }
 
-fn compare(
+fn alignment(
     data: &Value,
     receipt: &Value,
-    s: &dataset::Sample,
-    record: &Value,
+    hash: &str,
+    group: &str,
     receipt_hash: String,
 ) -> Result<Clock> {
     let c = &data["clock_proof"];
@@ -77,8 +77,6 @@ fn compare(
     ensure!(
         receipt["state"] == "pending_pixel_review"
             && receipt["match_id"] == mid
-            && record["match_id"] == mid
-            && record["demo_sha256"] == receipt["demo_sha256"]
             && receipt["demo_sha256"] == data["demo_sha256"]
             && shots
                 .iter()
@@ -92,16 +90,22 @@ fn compare(
     field(c, "queue_sha256")?;
     field(c, "calibration_sha256")?;
     let row = &data["requested"];
+    // Older positive captures predate the embedded queue snapshot.
+    // Negative examples always require this additional evidence.
+    ensure!(
+        c.get("requested")
+            .map_or_else(|| row["identity"] != "empty_scene", |v| v == row),
+        "The camera row differs from the verified receipt"
+    );
     let start: readout::Reading = serde_json::from_value(c["before"].clone())?;
     let end: readout::Reading = serde_json::from_value(c["arrived"].clone())?;
     let pose = capture::verify_pose(row, end.pose.as_deref())?.context("Missing verified pose")?;
     ensure!(
         c["numeric_step"] == start.step(row)?
             && data["source_hash"] == c["source_hash"]
-            && data["png_hash"] == s.hash
+            && data["png_hash"] == hash
             && data["view"] == "clean"
             && row["mode"] == "fly"
-            && s.view == "fly"
             && data["dimensions"] == serde_json::json!([2560, 1440])
             && c["row"].is_u64()
             && c["row"] == data["queue_row"]
@@ -112,13 +116,6 @@ fn compare(
         "Clock evidence does not describe this frame"
     );
     end.verify(row, start.tick)?;
-    let decisions = record["decisions"].as_array().context("Missing review")?;
-    ensure!(
-        decisions.iter().any(|d| d["frame_sha256"] == s.hash
-            && d["tick"] == end.tick
-            && d["disposition"] == "verified_full_frame"),
-        "Capture and decision ticks differ"
-    );
     let margins = c["margin_change"]
         .as_array()
         .context("Missing screen margins")?;
@@ -136,7 +133,7 @@ fn compare(
     let clock = Clock {
         match_id: mid,
         demo_sha256: field(receipt, "demo_sha256")?,
-        frame_sha256: s.hash.clone(),
+        frame_sha256: hash.into(),
         receipt_sha256: receipt_hash,
         source_sha256: field(c, "source_hash")?,
         before_sha256: field(c, "before_sha256")?,
@@ -146,7 +143,57 @@ fn compare(
         tick: end.tick,
         engine: end.engine,
     };
-    clock.check(&s.group, &s.hash)?;
+    clock.check(group, hash)?;
+    Ok(clock)
+}
+
+/// Validate a receipt before annotation. This gives proposals evidence of
+/// alignment only. Export calls compare() as well and still requires a review.
+pub(crate) fn pending(dir: &Path) -> Result<Value> {
+    let source = dir.join("pending.json");
+    let r = dir
+        .parent()
+        .context("Missing batch root")?
+        .join("receipt.json");
+    let d = install::sha(&source)?;
+    let rh = install::sha(&r)?;
+    let data: Value = read(&source)?;
+    let hash = install::sha(&dir.join("frame.png"))?;
+    let group = format!("match-{}", data["match_id"]);
+    alignment(&data, &read(&r)?, &hash, &group, rh.clone())?;
+    ensure!(
+        d == install::sha(&source)? && rh == install::sha(&r)?,
+        "Capture changed"
+    );
+    Ok(data)
+}
+fn compare(
+    data: &Value,
+    receipt: &Value,
+    s: &dataset::Sample,
+    record: &Value,
+    receipt_hash: String,
+) -> Result<Clock> {
+    let clock = alignment(data, receipt, &s.hash, &s.group, receipt_hash)?;
+    ensure!(
+        s.view == "fly"
+            && record["match_id"] == clock.match_id
+            && record["demo_sha256"] == clock.demo_sha256,
+        "Review source mismatch"
+    );
+    let decisions = record["decisions"].as_array().context("Missing review")?;
+    let empty = data["requested"]["identity"] == "empty_scene";
+    ensure!(
+        empty == s.objects.is_empty() && data["requested"]["research_only"] != true,
+        "An empty example needs an explicit camera and review"
+    );
+    let status = review::confirmed_status(empty);
+    ensure!(
+        decisions.iter().any(|d| d["frame_sha256"] == s.hash
+            && d["tick"] == clock.tick
+            && d["disposition"] == status),
+        "Capture and decision ticks differ"
+    );
     Ok(clock)
 }
 

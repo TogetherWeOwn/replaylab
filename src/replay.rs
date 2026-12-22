@@ -142,7 +142,9 @@ impl Observer for Study {
                 name,
                 "CCitadelPlayerPawn" | "CItemXP" | "CNecro_HauntingSkullEntity"
             ) && !name.starts_with("CNPC_")
-                && !(self.units.is_some() && name == "CCitadel_Destroyable_Building")
+                && !(self.units.is_some()
+                    && (name == "CCitadel_Destroyable_Building"
+                        || name.starts_with("CCitadel_Pickup_")))
             {
                 continue;
             }
@@ -189,6 +191,12 @@ impl Observer for Study {
                 None
             };
             actors.push(Actor {
+                in_stream: Some(!x.left_stream()),
+                pickup: name.starts_with("CCitadel_Pickup_").then(|| Pickup {
+                    subclass: uint(x, "m_nSubclassID"),
+                    moving_to_recipient: uint(x, "m_hVacuumTarget")
+                        .map(|h| c.entities().get_by_handle(h as usize).is_ok()),
+                }),
                 patron_phase,
                 trooper_history: (self.units.is_some() && name == "CNPC_Trooper")
                     .then(|| present(x).is_some_and(|k| self.stable(tick, k))),
@@ -297,8 +305,20 @@ fn origin(x: &Entity) -> Option<[f32; 3]> {
     }
     Some(pos)
 }
+/// Distinguish client pickup candidates from the flying, timed CItemXP actor.
+/// Do not assume the rendered effect is attached to this network origin.
+#[derive(Serialize, Deserialize)]
+pub struct Pickup {
+    pub subclass: Option<u32>,
+    pub moving_to_recipient: Option<bool>,
+}
 #[derive(Serialize, Deserialize)]
 pub struct Actor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pickup: Option<Pickup>,
+    // Legacy indices did not retain stream membership for heroes or timed objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_stream: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<crate::npc::Unit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +338,14 @@ pub struct Actor {
     pub orb: Option<(i32, f32, f32, f32, u32)>,
 }
 impl Actor {
+    // A respawn effect can include an entire hero even at zero health.
+    // It may obscure the target, but cannot supply a normal hero label.
+    pub fn transitioning_hero(&self) -> bool {
+        self.kind == "CCitadelPlayerPawn"
+            && self.hero.is_some_and(|id| id > 0)
+            && self.in_stream != Some(false)
+            && self.hp.is_none_or(|v| v <= 0)
+    }
     // The full-size boss and core can reuse the effigy's identity and origin.
     // Keep unverified phases in the scene inventory, never as positive examples.
     pub fn known_form(&self) -> bool {
@@ -327,6 +355,9 @@ impl Actor {
     // definitions and is always zero on these spell pieces on client 6916.
     // Unknown, dead or stale actors must not get a general exemption.
     pub fn review_candidate(&self) -> bool {
+        if self.in_stream == Some(false) || self.unit.as_ref().is_some_and(|u| !u.in_stream) {
+            return false;
+        }
         if self.hp.is_some_and(|h| h > 0) {
             return true;
         }
@@ -376,6 +407,8 @@ pub struct Index {
     pub demo: String,
     pub match_id: u32,
     pub client: u32,
+    #[serde(default)]
+    pub pickup_scan: bool,
     pub frames: Vec<Frame>,
     pub pauses: Map<u32, (i32, bool)>,
 }
@@ -462,6 +495,7 @@ pub fn run_with_units(
         demo,
         match_id: mid,
         client: build,
+        pickup_scan: s.units.is_some(),
         frames: std::mem::take(&mut s.frames),
         pauses: s.pauses.clone(),
     };
