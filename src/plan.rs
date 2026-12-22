@@ -71,6 +71,13 @@ fn visible_actor(a: &Actor) -> bool {
 // to 1.65 on client 6916. A floor-height fly cam clipped everything but a tassel.
 fn custom_view(definition: &str) -> Option<(f32, f32)> {
     Some(match definition {
+        // Frame the altar and some of its effects for context. Only the
+        // solid effigy is eligible. Keep visibility rays on the wood.
+        "npc_boss_tier3" => (16.6, 30.2),
+        "alt_npc_boss_tier3" => (6.4, 16.8),
+        // Static heights are about 3.18 m and 4.61 m on client 6916.
+        "citadel_chesspiece_bishop" => (1.65, 5.4),
+        "citadel_chesspiece_queen" => (2.43, 6.9),
         "neutral_lantern_strong" => (3.4, 6.4),
         "neutral_lantern_normal" => (1.7, 4.7),
         "neutral_lantern_weak" => (1., 3.8),
@@ -92,9 +99,73 @@ fn subject(a: &Actor) -> &str {
         .and_then(|u| u.definition.as_deref())
         .unwrap_or_default()
 }
+// The retail spectator camera returned 306.875 for 306.857 degrees.
+// Select whole-degree yaw before tracing so the checked position and rays
+// correspond to a reproducible camera. Keep the receipt tolerance strict.
+fn fly_yaw(seed: u32, i: u32, count: u32) -> f32 {
+    debug_assert!((1..=360).contains(&count) && i < count);
+    let offset = (360 * i + count / 2) / count;
+    ((seed % 360 + offset) % 360) as f32
+}
+#[test]
+fn reproducible_headings_even_when_count_does_not_divide_360() {
+    assert_eq!(fly_yaw(7680 ^ 84, 4, 14), 307.);
+    for n in 1..=360 {
+        let mut seen = [false; 360];
+        for i in 0..n {
+            let v = fly_yaw(u32::MAX, i, n);
+            assert!((0.0..360.).contains(&v) && v.fract() == 0.);
+            let k = v as usize;
+            assert!(!seen[k]);
+            seen[k] = true;
+            let ideal = (u32::MAX % 360) as f64 + (360 * i) as f64 / n as f64;
+            let delta = (v as f64 - ideal + 180.).rem_euclid(360.) - 180.;
+            assert!(delta.abs() <= 0.500001);
+        }
+    }
+}
+
+// Shift the optical axis, never the pixels. Reproject the entire scene with
+// this pose before ranking it. No image crop or label translation is involved.
+fn varied_look([pitch, yaw]: [f32; 2], mid: u32, tick: u32, entity: u32, i: u32) -> [f32; 2] {
+    let n = mid
+        .wrapping_mul(17)
+        .wrapping_add(tick / 64)
+        .wrapping_add(entity.wrapping_mul(7))
+        .wrapping_add(i.wrapping_mul(5));
+    let side = [-32., 9., 26., -18., 32., -9., -26., 18.][(n % 8) as usize];
+    let up = [-7., 0., 7.][(n % 3) as usize];
+    [pitch + up, (yaw + side).rem_euclid(360.)]
+}
+
+#[test]
+fn varied_pose_moves_subject_on_both_axes_without_changing_the_eye() {
+    for pitch in [-19., 0., 13., 18., 61.] {
+        let aim = [pitch, 357.];
+        let forward = axes(aim).0;
+        let mut sides = [false; 2];
+        let mut levels = [false; 2];
+        for i in 0..24 {
+            let angles = varied_look(aim, 158459390, 8320, 86, i);
+            assert!((0.0..360.).contains(&angles[1]));
+            assert!(angles.iter().all(|v| v.fract() == 0.));
+            let (d, r, down) = axes(angles);
+            let z = forward.dot(d);
+            let x = 0.5 + 0.375 * forward.dot(r) / z;
+            let y = 0.5 + (2. / 3.) * forward.dot(down) / z;
+            assert!(z > 0. && (0.18..0.82).contains(&x) && (0.21..0.79).contains(&y));
+            sides[usize::from(x > 0.5)] = true;
+            levels[usize::from(y > 0.5)] = true;
+        }
+        assert!(sides.into_iter().chain(levels).all(|ok| ok));
+    }
+}
+
 fn incline(definition: &str, i: u32) -> f32 {
     let n = (i % 3) as usize;
     match definition {
+        "npc_boss_tier3" => [-14., -19., -8.][n],
+        "alt_npc_boss_tier3" => [0., -9., 5.][n],
         "npc_neutral_bug" => [49., 61., 34.][n],
         "npc_neutral_bug_rat" | "npc_neutral_bug_rat_swarm" => [22., 33., 42.][n],
         k if k.starts_with("neutral_lantern_") => [-12., 0., 9.][n],
@@ -106,6 +177,10 @@ fn subjects_at_different_scales_fit_the_planned_view() {
     // Same 16:9 vertical FOV as inspect_view. Exercise both ends of a
     // conservative height range before sending a view for actual pixel review.
     for (definition, top) in [
+        ("npc_boss_tier3", 35.),
+        ("alt_npc_boss_tier3", 13.),
+        ("citadel_chesspiece_bishop", 3.55),
+        ("citadel_chesspiece_queen", 5.1),
         ("neutral_lantern_strong", 6.75),
         ("neutral_lantern_normal", 3.21),
         ("neutral_sinners_sacrifice", 3.68),
@@ -131,6 +206,9 @@ fn subjects_at_different_scales_fit_the_planned_view() {
 fn pivot_height(a: &Actor) -> f32 {
     if a.orb.is_some() || a.skull.is_some() {
         return 0.;
+    }
+    if subject(a) == "npc_boss_tier3" {
+        return 10.4;
     }
     if let Some((height, _)) = custom_view(subject(a)) {
         return height;
@@ -241,6 +319,7 @@ fn frame(
     filter: Option<u32>,
     fly: u32,
     unit_filter: Option<&str>,
+    varied: bool,
 ) -> Vec<Candidate> {
     let Some(now) = index.seconds(f) else {
         return vec![];
@@ -267,7 +346,7 @@ fn frame(
         }
         // Never aim an automated view at a returning trooper. Keep it in
         // the list of possible secondary subjects for full-frame review.
-        if a.kind == "CNPC_Trooper" && a.trooper_history != Some(true) {
+        if !a.known_form() || (a.kind == "CNPC_Trooper" && a.trooper_history != Some(true)) {
             continue;
         }
         let id = if visible_actor(a) {
@@ -306,15 +385,14 @@ fn frame(
             }
         }
 
-        let pivot = Vec3::from(a.pos) + Vec3::Z * pivot_height(a) * M;
+        let aim = custom_view(subject(a))
+            .map(|(height, _)| height)
+            .unwrap_or_else(|| pivot_height(a));
+        let pivot = Vec3::from(a.pos) + Vec3::Z * aim * M;
         for i in 0..fly {
-            let angles = [
-                incline(subject(a), i),
-                (360. * i as f32 / fly as f32 + ((f.tick ^ a.entity) % 360) as f32) % 360.,
-            ];
-            let (dir, right, down) = axes(angles);
+            let angles = [incline(subject(a), i), fly_yaw(f.tick ^ a.entity, i, fly)];
             let eye = pivot
-                - dir
+                - axes(angles).0
                     * if let Some((_, distance)) = custom_view(subject(a)) {
                         (1. + (i % 4) as f32 * 0.18) * distance * M
                     } else if a.unit.is_some() {
@@ -327,6 +405,12 @@ fn frame(
             if map.trace(pivot, eye).wall.is_some() {
                 continue;
             }
+            let angles = if varied {
+                varied_look(angles, index.match_id, f.tick, a.entity, i)
+            } else {
+                angles
+            };
+            let (dir, right, down) = axes(angles);
             let v = View {
                 eye,
                 dir,
@@ -397,7 +481,7 @@ pub fn run(
     let rows: Vec<_> = idx
         .frames
         .par_iter()
-        .flat_map_iter(|f| frame(&map, &idx, f, hero, fly, unit))
+        .flat_map_iter(|f| frame(&map, &idx, f, hero, fly, unit, false))
         .collect();
     let mut rows = rows;
     rows.sort_by_key(|r| (r.tick, r.viewer, r.target, r.angles[1].to_bits()));
@@ -463,6 +547,20 @@ pub(crate) fn inspect_view(
     width: u32,
     height: u32,
 ) -> Vec<Projected> {
+    inspect_candidates(map, frame, pose, target, width, height, false)
+}
+
+// Isolation checks may reject a view the instant a secondary ray clears.
+// Keep the full set in every actual review, including edge candidates.
+fn inspect_candidates(
+    map: &Map,
+    frame: &Frame,
+    pose: [f64; 6],
+    target: u32,
+    width: u32,
+    height: u32,
+    isolated: bool,
+) -> Vec<Projected> {
     let (dir, right, down) = axes([pose[3] as f32, pose[4] as f32]);
     let eye = Vec3::new(pose[0] as f32, pose[1] as f32, pose[2] as f32);
     let proj = |p: Vec3| -> Option<[f32; 3]> {
@@ -506,6 +604,9 @@ pub(crate) fn inspect_view(
                 let hit = map.trace(eye, p);
                 mask |= hit.surface_mask;
                 if hit.wall.is_none() {
+                    if isolated && a.entity != target {
+                        return Vec::new();
+                    }
                     clear += 1;
                 }
             }
@@ -515,6 +616,9 @@ pub(crate) fn inspect_view(
         };
         if n > 0 {
             let edge_check = edge_check([x, y, depth_m], scale, width, height);
+            if isolated && edge_check && a.entity != target {
+                return Vec::new();
+            }
             list.push(Projected {
                 id: a.entity,
                 class: a
@@ -544,11 +648,12 @@ pub(crate) fn isolated(
     f: &Frame,
     hero: u32,
     views: u32,
+    varied: bool,
 ) -> Option<serde_json::Value> {
     if f.tick < 1920 {
         return None;
     }
-    let mut candidates = frame(map, idx, f, Some(hero), views, None);
+    let mut candidates = frame(map, idx, f, Some(hero), views, None, varied);
     candidates.retain(|c| {
         c.viewer.is_none() && c.clear == 15 && c.foreground == 0 && c.mask == 0 && c.pre_roll > 1
     });
@@ -560,13 +665,14 @@ pub(crate) fn isolated(
     for c in candidates {
         let [x, y, z] = c.position;
         let [pitch, yaw] = c.angles;
-        let guard = inspect_view(
+        let guard = inspect_candidates(
             map,
             f,
             [x as f64, y as f64, z as f64, pitch as f64, yaw as f64, 0.],
             c.target,
             1600,
             900,
+            true,
         );
         if guard.iter().any(|a| a.watch && !a.primary)
             || !guard.iter().any(|a| a.primary && a.clear >= 32)

@@ -50,6 +50,8 @@ pub struct Counts {
     proved_matches: Set<String>,
     #[serde(skip)]
     verified_groups: Set<String>,
+    center_grid: [usize; 9],
+    touches_edge: usize,
     small: usize,
     medium: usize,
     large: usize,
@@ -58,6 +60,15 @@ pub struct Counts {
     by_source: Map<String, usize>,
 }
 impl Counts {
+    // Count centers in thirds of the original viewport. Including padding
+    // would hide underrepresented top and bottom positions.
+    fn placement(&mut self, [l, t, r, b]: [u32; 4], [w, h]: [u32; 2]) {
+        let third = |a: u32, b: u32, n: u32| {
+            ((u64::from(a) + u64::from(b)) * 3 / (2 * u64::from(n))) as usize
+        };
+        self.center_grid[third(t, b, h) * 3 + third(l, r, w)] += 1;
+        self.touches_edge += usize::from(l == 0 || t == 0 || r == w || b == h);
+    }
     fn add(&mut self, row: &Row, first: bool, area: f64) {
         self.instances += 1;
         if row.clock.is_some() {
@@ -109,6 +120,20 @@ struct Row {
     excluded_mask_ids: Map<u16, String>,
 }
 const SPLITS: [&str; 3] = ["train", "val", "test"];
+#[test]
+fn placement_uses_unpadded_edges_and_handles_thirds() {
+    let mut c = Counts::default();
+    for y in [0, 99, 199] {
+        for x in [0, 159, 319] {
+            c.placement([x, y, x + 2, y + 2], [480, 300]);
+        }
+    }
+    assert_eq!(c.center_grid, [1; 9]);
+    assert_eq!(c.touches_edge, 5);
+    c.placement([u32::MAX - 1, 299, u32::MAX, 300], [u32::MAX, 300]);
+    assert_eq!(c.center_grid[8], 2);
+    assert_eq!(c.touches_edge, 6);
+}
 fn rect_check(obj: &Item, raw: &Label, [w, h]: [u32; 2], side: u32) -> Result<()> {
     ensure!(
         w > 0 && h > 0 && matches!(side, 320 | 640),
@@ -182,7 +207,17 @@ pub fn inspect(root: &Path, opt: &Options, create: bool) -> Result<()> {
     Ok(())
 }
 pub fn read_report(root: &Path) -> Result<serde_json::Value> {
-    scan(root, &Options::default(), false)
+    coverage_report(root, false)
+}
+pub fn coverage_report(root: &Path, require_clock_proof: bool) -> Result<serde_json::Value> {
+    scan(
+        root,
+        &Options {
+            require_clock_proof,
+            ..Options::default()
+        },
+        false,
+    )
 }
 fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
     let classes: Vec<String> = read(&root.join("classes.json"))?;
@@ -412,6 +447,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
                 _ => "unknown",
             };
             *count.by_source_team.entry(team.into()).or_default() += 1;
+            count.placement(obj.bbox, row.source_dimensions);
             count.add(
                 &row,
                 found.insert(l.cls),
@@ -447,7 +483,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
     let mut rows = Vec::new();
     let mut deficits = 0;
     let mut csv = String::from(
-        "id,class,display_name,split,instances,images,distinct_groups,small,medium,large,train_image_gap,train_group_gap,reviewed_images,reviewed_groups,reviewed_instances,synthetic_instances,source_amber,source_sapphire,source_neutral,source_unknown,reviewed_train_image_gap,reviewed_train_group_gap,clock_images,clock_groups,clock_instances\n",
+        "id,class,display_name,split,instances,images,distinct_groups,small,medium,large,train_image_gap,train_group_gap,reviewed_images,reviewed_groups,reviewed_instances,synthetic_instances,source_amber,source_sapphire,source_neutral,source_unknown,reviewed_train_image_gap,reviewed_train_group_gap,clock_images,clock_groups,clock_instances,clock_train_image_gap,clock_train_group_gap,top_left,top_middle,top_right,middle_left,middle_center,middle_right,bottom_left,bottom_middle,bottom_right,touches_edge\n",
     );
     for (i, (name, c)) in classes.iter().zip(&counts).enumerate() {
         ensure!(
@@ -459,7 +495,12 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
         let groups = opt.min_train_groups.saturating_sub(train.distinct_groups);
         let need_real = opt.min_train_images.saturating_sub(train.reviewed_images);
         let groups_real = opt.min_train_groups.saturating_sub(train.reviewed_groups);
+        let need_clock = opt.min_train_images.saturating_sub(train.clock_images);
+        let groups_clock = opt.min_train_groups.saturating_sub(train.clock_groups);
         let mut flags = Vec::new();
+        if train.instances > 0 && train.center_grid[4] == train.instances {
+            flags.push("only_center_third");
+        }
         if need_real > 0 || groups_real > 0 {
             flags.push("below_reviewed_target");
         }
@@ -500,7 +541,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             let a = &c[split];
             writeln!(
                 csv,
-                "{i},{name},\"{}\",{split},{},{},{},{},{},{},{need},{groups},{},{},{},{},{},{},{},{},{need_real},{groups_real},{},{},{}",
+                "{i},{name},\"{}\",{split},{},{},{},{},{},{},{need},{groups},{},{},{},{},{},{},{},{},{need_real},{groups_real},{},{},{},{need_clock},{groups_clock},{},{},{},{},{},{},{},{},{},{}",
                 titles[i].replace('"', "\"\""),
                 a.instances,
                 a.images,
@@ -524,10 +565,20 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
                 a.by_source_team.get("unknown").copied().unwrap_or_default(),
                 a.clock_images,
                 a.clock_groups,
-                a.clock_instances
+                a.clock_instances,
+                a.center_grid[0],
+                a.center_grid[1],
+                a.center_grid[2],
+                a.center_grid[3],
+                a.center_grid[4],
+                a.center_grid[5],
+                a.center_grid[6],
+                a.center_grid[7],
+                a.center_grid[8],
+                a.touches_edge
             )?;
         }
-        rows.push(json!({"id":i,"class":name,"display_name":titles[i],"color_rgb":preview::color(name),"split":c,"instances":c.values().map(|x|x.instances).sum::<usize>(),"images":c.values().map(|x|x.images).sum::<usize>(),"flags":flags,"train_image_gap":need,"train_group_gap":groups,"reviewed_train_image_gap":need_real,"reviewed_train_group_gap":groups_real}));
+        rows.push(json!({"id":i,"class":name,"display_name":titles[i],"color_rgb":preview::color(name),"split":c,"instances":c.values().map(|x|x.instances).sum::<usize>(),"images":c.values().map(|x|x.images).sum::<usize>(),"flags":flags,"train_image_gap":need,"train_group_gap":groups,"reviewed_train_image_gap":need_real,"reviewed_train_group_gap":groups_real,"clock_train_image_gap":need_clock,"clock_train_group_gap":groups_clock}));
     }
     let mut exclusions = families.report();
     let (scope, unsupported) = if let Some(receipt) = &unit_review {
@@ -555,7 +606,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             vec!["trooper", "neutral", "orb_open", "orb_closed", "deadhead"],
         )
     };
-    let report = json!({"classes":rows,"frames":seen.len(),"instances":total,"empty":empty,"split_frames":frames,"class_count":classes.len(),"size":resolution,"groups":groups.len(),"classes_with_gaps":deficits,"train_image_target":opt.min_train_images,"train_group_target":opt.min_train_groups,"scale_note":"Area in exported pixels. Small below 32 squared, medium below 96 squared.","coverage_only":true,"source_frames":source_frames,"capture_frames":capture_frames,"match_splits":match_splits,"class_map_sha256":install::sha(&root.join("classes.json"))?,"excluded_families":exclusions,"scope":scope,"held_for_npcs":unit_review.as_ref().map(|r|&r["held_count"]),"unsupported":unsupported,"scale_authorized":false,"roster":roster});
+    let report = json!({"classes":rows,"frames":seen.len(),"instances":total,"empty":empty,"split_frames":frames,"class_count":classes.len(),"size":resolution,"groups":groups.len(),"classes_with_gaps":deficits,"train_image_target":opt.min_train_images,"train_group_target":opt.min_train_groups,"scale_note":"Area in exported pixels. Small below 32 squared, medium below 96 squared.","placement_note":"Box centers in thirds of the unpadded source image, row major from upper left. Edge contact counts boxes, not edges.","coverage_only":true,"source_frames":source_frames,"capture_frames":capture_frames,"match_splits":match_splits,"class_map_sha256":install::sha(&root.join("classes.json"))?,"excluded_families":exclusions,"scope":scope,"held_for_npcs":unit_review.as_ref().map(|r|&r["held_count"]),"unsupported":unsupported,"scale_authorized":false,"roster":roster});
     if create && (opt.stats || opt.min_train_images > 0 || opt.min_train_groups > 0) {
         write(&root.join("stats.json"), &report)?;
         fs::write(root.join("stats.csv"), csv)?;

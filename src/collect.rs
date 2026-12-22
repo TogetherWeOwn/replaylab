@@ -2,6 +2,7 @@
 //! never an export and never increments accepted coverage by itself.
 use crate::*;
 use anyhow::Context;
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
@@ -22,14 +23,26 @@ pub struct Collect {
     /// Count only images and groups backed by real reviewed captures.
     #[arg(long)]
     pub reviewed_only: bool,
+    /// Reject mixed coverage input. Reserved sets are used only to exclude matches.
+    #[arg(long)]
+    pub require_clock_proof: bool,
     #[arg(long)]
     pub group_goal: u64,
     /// Maximum scenes proposed per round, across all heroes.
     #[arg(long, default_value_t = 24)]
     pub limit: usize,
+    /// Vary the actual camera angle so subjects appear away from screen center.
+    #[arg(long)]
+    pub varied: bool,
     /// Views per identity, from different recordings.
     #[arg(long, default_value_t = 2)]
     pub per_hero: usize,
+    /// Use up to this many slots from --limit for isolated NPCs on joint exports.
+    #[arg(long, default_value_t = 0)]
+    pub unit_views: usize,
+    /// Optional additional NPC index for a local library match indexed before --npcs.
+    #[arg(long = "unit-index", requires = "unit_views")]
+    pub unit_indexes: Vec<PathBuf>,
     /// Download at most this many new replays to fill remaining slots. Zero stays offline.
     #[arg(long, default_value_t = 0)]
     pub download: u32,
@@ -45,6 +58,8 @@ struct Earlier {
     proposed: Set<(u32, u32)>,
     proposed_ticks: Map<u32, Vec<u32>>,
     #[serde(default)]
+    proposed_units: Set<(u32, String)>,
+    #[serde(default)]
     excluded_matches: Set<u32>,
 }
 #[derive(Deserialize)]
@@ -54,16 +69,29 @@ struct Receipt {
     bytes: u64,
     sha256: String,
     index_sha256: Option<String>,
+    npc_sha256: Option<String>,
     state: String,
 }
 struct Library {
     path: PathBuf,
     index: replay::Index,
     available: Set<u32>,
+    units: Set<String>,
+    index_dir: PathBuf,
 }
-fn load(path: &Path, source: &install::Source) -> Result<Option<Library>> {
+fn load(
+    path: &Path,
+    source: &install::Source,
+    registry: Option<&npc::Catalog>,
+    alternate: Option<&PathBuf>,
+) -> Result<Option<Library>> {
     let meta: Receipt = read(&path.join("verified.json"))?;
     if meta.client != source.client {
+        return Ok(None);
+    }
+    // An older hero-only index cannot identify secondary NPCs. Never call
+    // such a camera proposal isolated on a joint review.
+    if registry.is_some() && alternate.is_none() && meta.npc_sha256.is_none() {
         return Ok(None);
     }
     let rec = path.join(format!("{}.dem", meta.match_id));
@@ -78,7 +106,38 @@ fn load(path: &Path, source: &install::Source) -> Result<Option<Library>> {
     if let Some(h) = meta.index_sha256 {
         ensure!(install::sha(&idx)? == h, "Changed replay index")
     }
-    let index: replay::Index = read(&idx)?;
+    if let Some(ref h) = meta.npc_sha256 {
+        ensure!(
+            install::sha(&path.join("index/npcs.json"))? == *h,
+            "Changed NPC index"
+        );
+    }
+    let mut index_dir = path.join("index");
+    if let Some(other) = alternate {
+        index_dir = other.clone();
+    }
+    let index: replay::Index = read(&index_dir.join("index.json"))?;
+    let mut units = Set::new();
+    if let Some(cat) = registry
+        && (alternate.is_some() || meta.npc_sha256.is_some())
+    {
+        cat.verify(&index, &index_dir.join("npcs.json"))?;
+        for actor in index
+            .frames
+            .iter()
+            .filter(|f| f.tick >= 1920)
+            .flat_map(|f| &f.actors)
+        {
+            if actor.review_candidate()
+                && actor.known_form()
+                && let Some(u) = actor.unit.as_ref()
+                && u.in_stream
+                && let Some(k) = u.class.as_deref()
+            {
+                units.insert(npc::visual(k).to_string());
+            }
+        }
+    }
     ensure!(
         index.client == source.client
             && meta.match_id == index.match_id
@@ -96,6 +155,8 @@ fn load(path: &Path, source: &install::Source) -> Result<Option<Library>> {
         .collect();
     Ok(Some(Library {
         path: path.to_owned(),
+        units,
+        index_dir,
         index,
         available,
     }))
@@ -138,14 +199,86 @@ fn sampling_risk(idx: &replay::Index, f: &replay::Frame, hero: u32) -> (bool, bo
         });
     (structure, quiet)
 }
+/// NPC counts always require actual reviewed training images. The original
+/// replay role remains in the queue, while the workload uses visual classes.
+fn unit_deficits(report: &Value, images: u64, groups: u64) -> Result<Vec<String>> {
+    let mut keys = vec![];
+    for c in report["classes"].as_array().context("Missing classes")? {
+        let name = c["class"].as_str().context("Missing class")?;
+        if name.starts_with("hero_") {
+            continue;
+        }
+        let t = &c["split"]["train"];
+        let n = t["reviewed_images"]
+            .as_u64()
+            .context("Missing reviewed image count")?;
+        let g = t["reviewed_groups"]
+            .as_u64()
+            .context("Missing reviewed recording count")?;
+        if n < images || g < groups {
+            keys.push((g.min(groups), n.min(images), name.to_owned()));
+        }
+    }
+    keys.sort();
+    Ok(keys.into_iter().map(|(_, _, key)| key).collect())
+}
+fn coverage_status(heroes: usize, units: usize, queued: usize) -> &'static str {
+    if heroes == 0 && units == 0 {
+        "count_goals_met"
+    } else if queued == 0 && heroes == 0 {
+        "npc_coverage_pending"
+    } else if queued == 0 {
+        "no_new_candidates"
+    } else {
+        "pending_pixel_review"
+    }
+}
+#[test]
+fn hero_coverage_cannot_mask_npc_gaps() -> Result<()> {
+    let report = json!({"classes":[
+        {"class":"hero_5"},
+        {"class":"walker","split":{"train":{"reviewed_images":9,"reviewed_groups":1},"val":{"reviewed_groups":5}}},
+        {"class":"neutral_plant","split":{"train":{"reviewed_images":0,"reviewed_groups":0,"images":200}}},
+        {"class":"rat","split":{"train":{"reviewed_images":11,"reviewed_groups":2}}}
+    ]});
+    let units = unit_deficits(&report, 5, 2)?;
+    assert_eq!(units, vec!["neutral_plant", "walker"]);
+    assert_eq!(coverage_status(0, units.len(), 0), "npc_coverage_pending");
+    assert_eq!(coverage_status(0, units.len(), 1), "pending_pixel_review");
+    assert_eq!(coverage_status(0, 0, 0), "count_goals_met");
+    assert_eq!(coverage_status(1, 0, 0), "no_new_candidates");
+    Ok(())
+}
+
 pub fn run(home: &Path, a: Collect) -> Result<()> {
     ensure!(
         a.limit > 0 && a.limit <= 1000 && a.per_hero > 0 && a.per_hero <= 100,
         "Invalid collection limits"
     );
     ensure!(!a.out.exists(), "Use a fresh round directory");
-    let report = quality::read_report(&a.dataset)?;
+    let report = quality::coverage_report(&a.dataset, a.require_clock_proof)?;
+    ensure!(
+        a.unit_views <= a.limit && (a.unit_views > 0 || a.unit_indexes.is_empty()),
+        "Reserve at most --limit NPC slots and supply --unit-views before supplemental indexes"
+    );
+    ensure!(
+        a.unit_views == 0 || report["scope"] == "hero identities and NPCs",
+        "Use --unit-views with a joint dataset"
+    );
     let source = install::identity()?.1;
+    let mut units = unit_deficits(&report, a.image_goal, a.group_goal)?;
+    let registry = (report["scope"] == "hero identities and NPCs")
+        .then(|| npc::Catalog::current(home))
+        .transpose()?;
+    let mut supplements = Map::<u32, PathBuf>::new();
+    for dir in &a.unit_indexes {
+        let v: Value = read(&dir.join("npcs.json"))?;
+        let mid: u32 = serde_json::from_value(v["match_id"].clone())?;
+        ensure!(
+            supplements.insert(mid, dir.clone()).is_none(),
+            "Duplicate supplemental index"
+        );
+    }
     let roster = roster::Roster::current(home)?;
     let mut ids = fetch::priority(
         &report,
@@ -173,7 +306,7 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
             included.insert(mid.parse::<u32>()?);
         }
     }
-    let (mut used, mut times) = if let Some(prev) = a.after {
+    let (mut used, mut times, mut unit_history) = if let Some(prev) = a.after {
         let history: Earlier = read(&prev)?;
         ensure!(
             history.client == source.client && history.class_map_sha256 == hash,
@@ -185,13 +318,34 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
                 .iter()
                 .all(|(m, _)| history.proposed_ticks.contains_key(m))
                 && history.proposed_ticks.values().map(Vec::len).sum::<usize>()
-                    == history.proposed.len(),
+                    == history.proposed.len() + history.proposed_units.len()
+                && history
+                    .proposed_units
+                    .iter()
+                    .all(|(m, _)| history.proposed_ticks.contains_key(m))
+                && history.proposed_ticks.iter().all(|(mid, ticks)| {
+                    let n = history.proposed.iter().filter(|(m, _)| m == mid).count()
+                        + history
+                            .proposed_units
+                            .iter()
+                            .filter(|(m, _)| m == mid)
+                            .count();
+                    ticks.len() == n
+                        && ticks
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &t)| t >= 1920 && separated(&ticks[..i], t))
+                }),
             "Incomplete proposed timestamps"
         );
         included.extend(history.excluded_matches);
-        (history.proposed, history.proposed_ticks)
+        (
+            history.proposed,
+            history.proposed_ticks,
+            history.proposed_units,
+        )
     } else {
-        (Set::new(), Map::<u32, Vec<u32>>::new())
+        (Set::new(), Map::<u32, Vec<u32>>::new(), Set::new())
     };
     // Prefer a new identity among unresolved deficits. A proposal is never added to coverage.
     let mut rounds = Map::<u32, usize>::new();
@@ -199,10 +353,22 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
         *rounds.entry(hero).or_default() += 1;
     }
     ids.sort_by_key(|h| rounds.get(h).copied().unwrap_or_default());
+    let mut prior = Map::<String, usize>::new();
+    for (_, key) in &unit_history {
+        *prior.entry(key.clone()).or_default() += 1;
+    }
+    units.sort_by_key(|k| prior.get(k).copied().unwrap_or_default());
+    let want_units = a.unit_views > 0 && !units.is_empty();
     let root = home.join("library");
+    for mid in supplements.keys() {
+        ensure!(
+            root.join(mid.to_string()).join("verified.json").is_file() && !included.contains(mid),
+            "Use an unreserved library recording for the supplemental index"
+        );
+    }
     let mut recordings = vec![];
     let update = |recordings: &mut Vec<Library>| -> Result<()> {
-        if !ids.is_empty() && root.exists() {
+        if (!ids.is_empty() || want_units) && root.exists() {
             for e in fs::read_dir(&root)? {
                 let e = e?;
                 if !e.file_type()?.is_dir() {
@@ -214,11 +380,18 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
                 if included.contains(&mid) || recordings.iter().any(|r| r.index.match_id == mid) {
                     continue;
                 }
-                if let Some(l) = load(&e.path(), &source)? {
+                if let Some(l) = load(&e.path(), &source, registry.as_ref(), supplements.get(&mid))?
+                {
                     recordings.push(l)
                 }
             }
             recordings.sort_by_key(|r| r.index.match_id);
+            ensure!(
+                supplements
+                    .keys()
+                    .all(|mid| recordings.iter().any(|r| r.index.match_id == *mid)),
+                "Unusable or incompatible supplementary recording"
+            );
         }
         Ok(())
     };
@@ -239,23 +412,46 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
             .collect()
     };
     let before = recording_counts(&recordings);
-    let gaps = before
+    let mut gaps: Map<u32, usize> = before
         .iter()
         .map(|(&id, &n)| (id, a.per_hero.saturating_sub(n)))
         .collect();
     let have = before.values().map(|&n| n.min(a.per_hero)).sum();
-    let slots = a.limit.min(a.per_hero * ids.len()).saturating_sub(have);
-    if a.download > 0 && !ids.is_empty() {
+    let npc_slots = a.unit_views.min(units.len());
+    let mut slots = (a.limit - npc_slots)
+        .min(a.per_hero * ids.len())
+        .saturating_sub(have);
+    // A public roster cannot establish which NPCs rendered. If no eligible
+    // indexed units remain locally, try just one additional joint recording.
+    // Never consume an unbounded download budget chasing an inactive role.
+    if slots == 0
+        && want_units
+        && !recordings.iter().any(|rec| {
+            units.iter().any(|k| {
+                rec.units.contains(k) && !unit_history.contains(&(rec.index.match_id, k.clone()))
+            })
+        })
+    {
+        for name in roster.names.keys() {
+            if let Some(s) = name.strip_prefix("hero_") {
+                gaps.insert(s.parse()?, 1);
+            }
+        }
+        slots = 1;
+    }
+    if a.download > 0 && slots > 0 {
         fetch::acquire(
             home,
             fetch::Fetch {
                 count: a.download,
+                npcs: report["scope"] == "hero identities and NPCs",
                 budget_gib: a.budget_gib,
                 max_lookups: a.max_lookups,
                 ids: vec![],
                 hero: None,
                 fill_from: None,
                 reviewed_only: false,
+                require_clock_proof: false,
                 group_goal: a.group_goal,
                 image_goal: a.image_goal,
                 stride: 640,
@@ -278,6 +474,43 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
 
     let mut by_class = Map::<u32, usize>::new();
     let mut total = 0;
+    let mut pending_units = Map::<String, u32>::new();
+    if let Some(view_map) = &map
+        && want_units
+    {
+        for key in &units {
+            if total >= npc_slots {
+                break;
+            }
+            let mut candidates = recordings
+                .iter()
+                .filter(|r| {
+                    r.units.contains(key)
+                        && !unit_history.contains(&(r.index.match_id, key.clone()))
+                })
+                .collect::<Vec<_>>();
+            candidates.sort_by_key(|r| {
+                (
+                    by_match.get(&r.index.match_id).map_or(0, Vec::len),
+                    r.index.match_id,
+                )
+            });
+            for rec in candidates {
+                let mid = rec.index.match_id;
+                let occupied = times.entry(mid).or_default();
+                if let Some((tick, row)) =
+                    plan::scout::isolated_unit(view_map, &rec.index, key, occupied, a.varied)?
+                {
+                    occupied.push(tick);
+                    unit_history.insert((mid, key.clone()));
+                    pending_units.insert(key.clone(), mid);
+                    by_match.entry(mid).or_default().push(row);
+                    total += 1;
+                    break;
+                }
+            }
+        }
+    }
     for round in 0..a.per_hero {
         for &hero in &ids {
             if total >= a.limit {
@@ -320,10 +553,10 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
                 });
                 let occupied = times.entry(mid).or_default();
                 if let Some((tick, row)) = frames
-                    .into_iter()
+                    .into_par_iter()
                     .filter(|f| separated(occupied, f.tick))
-                    .find_map(|f| {
-                        plan::isolated(map.as_ref()?, idx, f, hero, 4).map(|mut v| {
+                    .find_map_first(|f| {
+                        plan::isolated(map.as_ref()?, idx, f, hero, 4, a.varied).map(|mut v| {
                             let (near_structure, stationary) = sampling_risk(idx, f, hero);
                             v["sampling"] =
                                 json!({"near_structure":near_structure,"stationary":stationary});
@@ -362,22 +595,16 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
         let p = tmp.path().join(&name);
         write(
             &p,
-            &json!({"source":source,"match_id":mid,"demo":rec.index.demo,"status":"pending","rows":rows}),
+            &json!({"source":source,"match_id":mid,"demo":rec.index.demo,"status":"pending","varied":a.varied,"rows":rows}),
         )?;
         let file = rec.path.join(format!("{mid}.dem"));
-        queues.push(json!({"queue":name,"queue_sha256":install::sha(&p)?,"rows":rows.len(),"match_id":mid,"replay":file,"index":rec.path.join("index")}));
+        queues.push(json!({"queue":name,"queue_sha256":install::sha(&p)?,"rows":rows.len(),"match_id":mid,"replay":file,"index":rec.index_dir}));
     }
     ensure!(
         install::identity()?.1 == source,
         "Client changed during planning"
     );
-    let status = if ids.is_empty() {
-        "count_goals_met"
-    } else if total == 0 {
-        "no_new_candidates"
-    } else {
-        "pending_pixel_review"
-    };
+    let status = coverage_status(ids.len(), units.len(), total);
     let uncovered = ids
         .iter()
         .filter(|id| !by_class.contains_key(*id))
@@ -385,17 +612,20 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
     write(
         &tmp.path().join("collection.json"),
         &json!({"status":status,"client":source.client,"class_map_sha256":hash,
-        "proposed":used,"proposed_ticks":times,"reviewed_only":a.reviewed_only,"open_training_ids":ids,"unfilled_this_round":uncovered,
+        "varied":a.varied,"open_npc_classes":units, "pending_by_npc":pending_units, "proposed_units":unit_history,
+        "proposed":used,"proposed_ticks":times,"reviewed_only":a.reviewed_only || a.require_clock_proof,"require_clock_proof":a.require_clock_proof,"open_training_ids":ids,"unfilled_this_round":uncovered,
         "available_before":before,"available_after":after,"frames":total,"queues":queues,"pending_by_hero_id":by_class,
         "image_goal":a.image_goal,"group_goal":a.group_goal,"excluded_matches":included,
         "note":"Counts are a sampling target. Never train directly from this queue."}),
     )?;
     fs::rename(tmp.path(), &a.out)?;
     println!(
-        "{status}. {total} review candidates in {} recordings for {} / {} underrepresented heroes. No labels added.",
+        "{status}. {total} review candidates in {} recordings for {} / {} underrepresented heroes. {} NPC proposals across {} open NPC classes. No labels added.",
         queues.len(),
         by_class.len(),
-        ids.len()
+        ids.len(),
+        pending_units.len(),
+        units.len()
     );
     Ok(())
 }

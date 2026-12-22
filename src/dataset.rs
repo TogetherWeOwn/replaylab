@@ -813,6 +813,8 @@ mod export_contract {
                 &quality::Options {
                     preview: true,
                     stats: true,
+                    min_train_images: 2,
+                    min_train_groups: 1,
                     ..Default::default()
                 },
             )?;
@@ -821,6 +823,13 @@ mod export_contract {
             ensure!(out.join("previews/train/f000000.png").is_file());
             let stats: serde_json::Value = read(&out.join("stats.json"))?;
             assert_eq!(stats["instances"], 1);
+            let cls = &stats["classes"][if pool { 0 } else { 1 }];
+            assert_eq!(cls["train_image_gap"], 1);
+            assert_eq!(cls["clock_train_image_gap"], 2);
+            assert_eq!(cls["clock_train_group_gap"], 1);
+            assert!(quality::coverage_report(&out, false).is_ok());
+            let err = quality::coverage_report(&out, true).unwrap_err();
+            assert!(err.to_string().contains("lacks a replay clock receipt"));
             assert_eq!(
                 stats["classes"][if pool { 0 } else { 1 }]["split"]["train"]["images"],
                 1

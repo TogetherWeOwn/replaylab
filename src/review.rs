@@ -43,6 +43,8 @@ struct Decision {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DecisionActor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patron_phase: Option<u32>,
     id: u32,
     class: String,
     disposition: String,
@@ -129,6 +131,10 @@ fn conclude(
                     actor.unit.as_ref().is_none_or(|u| u.in_stream),
                     "Unit left the replay stream. Hold the frame"
                 );
+                ensure!(
+                    actor.known_form() && actor.patron_phase == d.patron_phase,
+                    "Unknown or changed Patron phase. Re-index or hold this frame"
+                );
                 let bbox = d.bbox.context("Visible actor needs a reviewed box")?;
                 ensure!(
                     npc::source_matches(&key, actor.team.map(u32::from)),
@@ -207,8 +213,9 @@ pub(crate) fn check_decision(path: &Path, s: &Sample) -> Result<()> {
             ("not_visible", None) => (),
             ("stone_form", None) if a.class == "hero_20" => (),
             (v, Some(b)) if v == visible_as(&a.class) && a.class != "unresolved_npc" => ensure!(
-                visible.insert(a.id, (&a.class, b)).is_none(),
-                "Duplicate source actor"
+                (!a.class.starts_with("patron_") || a.patron_phase == Some(0))
+                    && visible.insert(a.id, (&a.class, b)).is_none(),
+                "Unverified Patron form or duplicate source actor"
             ),
             _ => bail!("Incomplete source decision"),
         }
@@ -321,6 +328,7 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
             .filter(|o| a.npcs || o.kind == "CCitadelPlayerPawn")
             .filter_map(|o| {
                 Some(DecisionActor {
+                    patron_phase: o.patron_phase,
                     id: o.entity,
                     class: actor_key(o)?,
                     disposition: "pending".into(),
@@ -441,6 +449,7 @@ mod tests {
             entity: id,
             unit: None,
             trooper_history: None,
+            patron_phase: None,
             serial: 3,
             kind: "CCitadelPlayerPawn".into(),
             pos: [0.; 3],
@@ -452,6 +461,20 @@ mod tests {
             skull: None,
             orb: None,
         }
+    }
+    #[test]
+    fn reject_unsupported_patron_forms_but_keep_them_for_visibility_review() {
+        let mut a = actor(1, 0);
+        a.kind = "CNPC_Boss_Tier3".into();
+        a.hero = None;
+        for phase in [None, Some(1), Some(2), Some(42)] {
+            a.patron_phase = phase;
+            assert!(!a.known_form());
+            assert!(a.review_candidate());
+        }
+        a.patron_phase = Some(0);
+        assert!(a.known_form());
+        assert!(actor(2, 1).known_form());
     }
     #[test]
     fn health_exceptions_cannot_promote_dead_heroes_or_mismatched_units() {
@@ -500,12 +523,14 @@ mod tests {
             reviewed_sizes: vec![],
             actors: vec![
                 DecisionActor {
+                    patron_phase: None,
                     id: 1,
                     class: "hero_80".into(),
                     disposition: "pending".into(),
                     bbox: None,
                 },
                 DecisionActor {
+                    patron_phase: None,
                     id: 2,
                     class: "hero_20".into(),
                     disposition: "pending".into(),
@@ -630,6 +655,7 @@ fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result
     cross_check(&review, &[], &points, 1280)?;
     points[0].primary = true;
     review.actors.push(DecisionActor {
+        patron_phase: None,
         id: 1,
         class: "hero_20".into(),
         bbox: None,

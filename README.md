@@ -24,7 +24,7 @@ Explicit ticks supplement the periodic samples. Set stride to zero for a single 
 
 Hero-only exports use a pinned identity order. To continue an earlier experiment, seed it once with `pin-classes old-export/classes.json` before the first export. New identities append to the ledger. `filter old-export/classes.json --exclude 2,20` takes game hero IDs and returns the numeric indices to keep. A pooled diagnostic export loses that ability.
 
-Use `--npcs` at index, review and export for joint hero and NPC coverage. Re-index prior NPC recordings before using them to plan new trooper shots. The replay stores the source role and side. The exporter maps them to a separate, pinned visual class list. Keep the classes and roster supplied with each export. Re-export older experimental team-labeled data from the original screenshots, masks and decisions.
+Use `--npcs` at index, review and export for joint hero and NPC coverage. Re-index prior NPC recordings before using them to plan trooper or Patron shots. The Patron effigy uses phase 0. Keep the solid statue or wood frame, excluding loose rubble, floating effects, flames and shadows. Missing or later phases stay in the scene inventory and cannot authorize a positive example. A full-size Patron or core needs its own visual checks. The replay stores the source role and side. The exporter maps them to a separate, pinned visual class list. Keep the classes and roster supplied with each export. Re-export older experimental team-labeled data from the original screenshots, masks and decisions.
 
 * Ranged, melee and medic troopers have separate Amber and Sapphire classes. The game supplies different models. Guardians use the same model with different team materials. Base Guardians, Shrines and Patrons have different team assets. A separate team annotation needs visible evidence in the actual frame. Index validation rejects a model used by multiple detector classes except for Guardians with their confirmed team materials.
 * Walkers, base sentries and each type of summon have one class per type across both sides. A viewpoint-relative material or a shared mesh alone cannot identify the absolute team. Preserve the side in the audit. Re-evaluate the visual cues after a build or skin change.
@@ -39,14 +39,18 @@ These PowerShell examples use fresh destinations. The numbers are illustrative. 
 
     $lab = (Resolve-Path .\target\release\replaylab.exe).Path
     Set-Location $env:REPLAYLAB_HOME
-    & $lab fetch --count 2 --max-lookups 12 --budget-gib 12
+    & $lab fetch --count 2 --max-lookups 12 --budget-gib 12 --npcs
     & $lab fetch --hero 86 --count 1
     & $lab index match.dem index-dir --npcs --stride 640
     & $lab plan index-dir queue.json --unit trooper_medic_sapphire --fly 4
     & $lab scout index-dir audit-queue.json --class walker,guardian_sapphire --isolated --limit 4 --per-class 2
     & $lab locations sites.json index-a index-b index-c
 
-Fetch uses the public [Deadlock API](https://api.deadlock-api.com/openapi.json) for recent completed match metadata and cached locations. It retrieves a matching Valve recording. Some recordings use HTTP. A local digest detects later changes but cannot authenticate an unsigned download. The downloader rejects changed clients, validates the match and replay clock, limits decoded size and disk use, observes retry windows and skips earlier recordings. Files under library/<match> stay local. An empty feed or expiring replay can prevent a download. No eviction or infinite loop runs.
+Fetch uses the public [Deadlock API](https://api.deadlock-api.com/openapi.json) for recent completed match metadata and cached locations. It retrieves a matching Valve recording. Some recordings use HTTP. A local digest detects later changes but cannot authenticate an unsigned download. The downloader rejects changed clients, validates the match and replay clock, limits decoded size and disk use, observes retry windows and skips earlier recordings. Files under library/<match> stay local. Use `fetch --npcs` to build a verified NPC index at download time. Point `scout` at library/<match>/index. When collecting for a joint dataset the downloader includes NPCs automatically. Existing hero-only recordings stay untouched. To add units to one, run `index --npcs` into a fresh directory. An empty feed or expiring replay can prevent a download. No eviction or infinite loop runs.
+
+Use `--varied` on scout or collect for a reproducible spread of screen positions. ReplayLab chooses different pitch and yaw values in the replay itself, then projects all actors using the resulting view. It keeps whole-degree headings because the spectator camera rounds some fractional angles. The displayed pose still has to pass the same verification as a centered shot. A shift in viewpoint can expose an additional actor. Review the entire new frame.
+
+    & $lab scout index-dir varied.json --class hero_6,trooper_melee_amber --varied --fly 14 --limit 4
 
 Scout ranks a bounded set of clear fly poses. Use `--probes` to change the number of views per requested class inspected in detail. A clear ray can miss moving occluders and effects. The planner requires a lane trooper to be in the stream and alive with matching identity, team and interpolation counter at the target and 8, 32 and 64 ticks earlier. This deliberately drops uncertain opportunities. It never removes actors from a full-frame review. An actor near the image margin also needs a second look even if every sampled ray hit scenery. The isolated switch filters proposed views. It cannot certify visibility. Pass the previous scout queue with `--after` to avoid adjacent moments in this match. The optional locations check requires three or more independently indexed matches on the same build. It checks each match against the others, rejects conflicting or incomplete positions, and records the model-independent objective side. Position never assigns an image class.
 
@@ -119,9 +123,13 @@ Use the appropriate split and a fresh destination every time. Keep every view of
 
 ## Inspection without training
 
-For a replay-only verification set, add `--require-clock-proof` to both `export` and `stats`. Export checks the pending capture receipt against the approved review, source image, replay, clocks and camera. The statistics command validates the stored record. Keep the original files for a full re-export. This mode rejects manually entered clocks and synthetic frames. In mixed diagnostics, review the separate clock counts in the per-class rows and the overall capture sources before interpreting totals.
+For a replay-only verification set, add `--require-clock-proof` to both `export` and `stats`. Export checks the pending capture receipt against the approved review, source image, replay, clocks and camera. The statistics command validates the stored record. Keep the original files for a full re-export. This mode rejects manually entered clocks and synthetic frames. In mixed diagnostics, review the separate clock counts in the per-class rows and the overall capture sources before interpreting totals. The CSV and JSON also show the number of additional clock-verified training images and matches needed per class. These counts ignore manual-only captures and renders even in a mixed export.
+
+Use the same `--require-clock-proof` switch with `collect`, `fetch --fill-from` or `scout --gaps` to reject a diagnostic dataset before using it to plan new coverage. You may still reserve a mixed set to keep its matches out of a new round.
 
 A normal export has no preview directory. Use `--preview` to draw copies in `previews/<split>`. The renderer reads the written YOLO text, then draws a class-specific color, readable class name and bounding box. Keep these copies outside every image list. The only image roots in data.yaml are under images. The names in classes.json and data.yaml are the stable keys. The local YAML contains the absolute export path.
+
+Check the nine `center_grid` counts for each class and split. Each box contributes once by the center of the box in the original viewport. The cells run across each row from top left to bottom right. The CSV gives each cell its own column. `touches_edge` counts boxes touching any source edge once. `only_center_third` flags a training class seen exclusively in the middle cell. Counts can look balanced while a camera bias remains. Check the mix of distances, viewpoints, effects, and cover against real player views as well.
 
 `--stats` writes stats.json and stats.csv. The stats command reads the dataset again, verifies hashes, labels, sizes, classes, groups and file counts, and prints a fresh JSON report. Reapply the same count targets when comparing a report. A class can have many boxes in a handful of nearly identical scenes. Check the distinct groups, reviewed image counts, sizes and source teams per split, including zero rows. The example thresholds are small smoke tests. They say nothing about detector performance.
 
@@ -145,3 +153,12 @@ A joint export requires the original instance masks and the source role informat
 Collect prioritizes underrepresented hero identities using verified local recordings first. A positive download limit lets it look for more completed recordings if needed. Reserve entire datasets to keep their matches out of the round. Use scout on a fresh NPC-aware index to cover all class types. It ranks by reviewed training coverage. Additional views, downloads and proposed labels do not increment the accepted totals. Re-export accepted groups and check the new report before another round.
 
 Group by source match for real recordings and scene for renders. Keep independent evaluation matches out of image selection for training. Test unusual occlusions, views, weather, HUD cues, near duplicates and effects in a separate sample. A passing count check does not authorize unattended labeling, large-scale generation, upload or training.
+
+### Sampling heroes and NPCs together
+
+    & $lab collect review640 round-joint --image-goal 10 --group-goal 3 --require-clock-proof --unit-views 3 --limit 6
+    & $lab collect review640 round-more --image-goal 10 --group-goal 3 --require-clock-proof --unit-views 3 --varied --limit 6 --after round-joint/collection.json --unit-index extra-index
+
+Each NPC selection uses one of the total slots. The remaining slots can go to heroes. NPC deficits count reviewed training images and distinct matches only. The optional supplemental index must match a verified recording in the local library. New downloads from joint collection include the NPC index. A requested download can look for another joint recording if no locally indexed units remain available. Match metadata cannot guarantee a particular NPC. Repeated rounds exclude earlier recording and visual class pairs, nearby ticks and reserved matches. Unavailable classes remain listed. No proposed row counts as an annotation.
+
+The planner writes pending_by_npc and open_npc_classes alongside the hero totals in collection.json. A round with no new proposals can still have open NPC classes. Use scout on a different indexed recording to investigate unfilled targets or to inspect crowded views outside the isolated sample. Count goals are sampling aids. Check visual legibility, source sides and the independent validation set separately.

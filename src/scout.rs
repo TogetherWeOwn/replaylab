@@ -16,12 +16,18 @@ pub struct Scout {
     /// Audit this export again and sample its underrepresented classes.
     #[arg(long)]
     pub gaps: Option<PathBuf>,
+    /// Require every image in the input dataset to have verified replay clocks.
+    #[arg(long, requires = "gaps")]
+    pub require_clock_proof: bool,
     #[arg(long, default_value_t = 10)]
     pub images: usize,
     #[arg(long, default_value_t = 3)]
     pub groups: usize,
     #[arg(long, default_value_t = 2)]
     pub per_class: usize,
+    /// Vary the actual camera angle so subjects appear away from screen center.
+    #[arg(long)]
+    pub varied: bool,
     /// Search this many angles for each actor.
     #[arg(long, default_value_t = 8)]
     pub fly: u32,
@@ -68,7 +74,7 @@ struct Ranked {
     primary_samples: usize,
     distance_m: f32,
 }
-fn rank(map: &Map, frame: &Frame, c: Candidate) -> Option<Ranked> {
+fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool) -> Option<Ranked> {
     if c.mode != "fly"
         || c.mask != 0
         || c.foreground != 0
@@ -80,13 +86,14 @@ fn rank(map: &Map, frame: &Frame, c: Candidate) -> Option<Ranked> {
     }
     let [x, y, z] = c.position;
     let [p, q] = c.angles;
-    let projected = inspect_view(
+    let projected = inspect_candidates(
         map,
         frame,
         [x.into(), y.into(), z.into(), p.into(), q.into(), 0.],
         c.target,
         2560,
         1440,
+        isolated,
     );
     let target = projected.iter().find(|p| p.primary)?;
     if target.class != c.identity
@@ -155,7 +162,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         .chain(roster::Roster::current(home)?.names.into_keys())
         .collect::<Set<_>>();
     let keys = if let Some(path) = &a.gaps {
-        let report = quality::read_report(path)?;
+        let report = quality::coverage_report(path, a.require_clock_proof)?;
         ensure!(
             report["match_splits"]
                 .get(idx.match_id.to_string())
@@ -223,7 +230,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
             })
             .flat_map_iter(|f| {
                 let m = &map;
-                frame(m, &idx, f, hero, a.fly, unit)
+                frame(m, &idx, f, hero, a.fly, unit, a.varied)
                     .into_iter()
                     .filter(|r| {
                         (r.identity == *key || npc::visual(&r.identity) == key)
@@ -252,7 +259,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         candidates.truncate(a.probes);
         let mut options: Vec<_> = candidates
             .into_par_iter()
-            .filter_map(|(f, r)| rank(&map, f, r))
+            .filter_map(|(f, r)| rank(&map, f, r, a.isolated))
             .filter(|r| !a.isolated || r.other_candidates == 0)
             .collect();
         options.sort_by_key(|r| {
@@ -306,9 +313,61 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         &a.out,
         &json!({"source":source,"match_id":idx.match_id,"demo":idx.demo,
        "index_sha256":install::sha(&a.index.join("index.json"))?,"status":"pending","rows":rows,
-       "no_view":empty,"requested":keys,"isolated":a.isolated,"exclude_ticks":used}),
+       "no_view":empty,"requested":keys,"varied":a.varied,"isolated":a.isolated,"require_clock_proof":a.require_clock_proof,"exclude_ticks":used}),
     )
 }
+/// Choose an isolated NPC for a mixed collection round. The caller has
+/// already verified the replay, NPC identities, class map and held-out matches.
+pub(crate) fn isolated_unit(
+    map: &Map,
+    idx: &Index,
+    key: &str,
+    used: &[u32],
+    varied: bool,
+) -> Result<Option<(u32, serde_json::Value)>> {
+    let mut frames: Vec<_> = idx
+        .frames
+        .iter()
+        .filter(|f| {
+            f.tick >= 1920
+                && fresh(used, f.tick)
+                && f.actors.iter().any(|a| {
+                    a.review_candidate()
+                        && a.known_form()
+                        && a.unit.as_ref().is_some_and(|u| {
+                            u.in_stream && u.class.as_deref().is_some_and(|s| npc::visual(s) == key)
+                        })
+                })
+        })
+        .collect();
+    frames.sort_by_key(|f| (f.tick.wrapping_mul(2654435761) ^ idx.match_id, f.tick));
+    // Bound the traces even for a structure present throughout the round.
+    // find_map_first preserves the serial result across thread counts.
+    let best = frames.into_par_iter().take(16).find_map_first(|f| {
+        let mut candidates = frame(map, idx, f, None, 12, Some(key), varied);
+        candidates.retain(|c| {
+            c.mode == "fly"
+                && c.clear == 15
+                && c.foreground == 0
+                && c.mask == 0
+                && !c.clip
+                && npc::visual(&c.identity) == key
+        });
+        // Prefer different orientations on independent matches.
+        candidates.sort_by_key(|c| (c.angles[1].to_bits() ^ idx.match_id, c.target));
+        for candidate in candidates {
+            if let Some(v) = rank(map, f, candidate, true)
+                && v.other_candidates == 0
+            {
+                return Some((f.tick, v));
+            }
+        }
+        None
+    });
+    best.map(|(tick, v)| Ok((tick, serde_json::to_value(v)?)))
+        .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

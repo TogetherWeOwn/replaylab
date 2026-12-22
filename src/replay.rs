@@ -183,7 +183,13 @@ impl Observer for Study {
                         !x.left_stream(),
                     )
                 });
+            let patron_phase = if name == "CNPC_Boss_Tier3" {
+                uint(x, "m_ePhase")
+            } else {
+                None
+            };
             actors.push(Actor {
+                patron_phase,
                 trooper_history: (self.units.is_some() && name == "CNPC_Trooper")
                     .then(|| present(x).is_some_and(|k| self.stable(tick, k))),
                 unit,
@@ -297,6 +303,8 @@ pub struct Actor {
     pub unit: Option<crate::npc::Unit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trooper_history: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patron_phase: Option<u32>,
     pub entity: u32,
     pub serial: u32,
     pub kind: String,
@@ -310,6 +318,11 @@ pub struct Actor {
     pub orb: Option<(i32, f32, f32, f32, u32)>,
 }
 impl Actor {
+    // The full-size boss and core can reuse the effigy's identity and origin.
+    // Keep unverified phases in the scene inventory, never as positive examples.
+    pub fn known_form(&self) -> bool {
+        self.kind != "CNPC_Boss_Tier3" || self.patron_phase == Some(0)
+    }
     // Review eligibility only. Network health is absent on two critter
     // definitions and is always zero on these spell pieces on client 6916.
     // Unknown, dead or stale actors must not get a general exemption.

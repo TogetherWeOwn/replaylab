@@ -18,6 +18,9 @@ pub struct Fetch {
     /// Stop after this many new, compatible recordings.
     #[arg(long, default_value_t = 1)]
     pub count: u32,
+    /// Resolve and verify NPC roles in every new replay index.
+    #[arg(long)]
+    pub npcs: bool,
     /// Upper bound on public metadata requests for this pass.
     #[arg(long, default_value_t = 12)]
     pub max_lookups: u32,
@@ -35,6 +38,9 @@ pub struct Fetch {
     /// When targeting coverage, ignore synthetic examples.
     #[arg(long, requires = "fill_from")]
     pub reviewed_only: bool,
+    /// Recheck that every source frame in --fill-from has an original replay receipt.
+    #[arg(long, requires = "fill_from")]
+    pub require_clock_proof: bool,
     #[arg(long, default_value_t = 1)]
     pub group_goal: u64,
     /// Optional explicit completed match IDs, still subject to all validation.
@@ -497,7 +503,7 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
         .build()
         .into();
     let hero = if let Some(path) = &a.fill_from {
-        let report = quality::read_report(path)?;
+        let report = quality::coverage_report(path, a.require_clock_proof)?;
         let roster = roster::Roster::current(home)?;
         let ids = priority(
             &report,
@@ -620,7 +626,8 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
             }
         };
         let index = tmp.path().join("index");
-        if replay::run(&file, &index, vec![], a.stride, source.client).is_err() {
+        let units = a.npcs.then(|| npc::Catalog::current(home)).transpose()?;
+        if replay::run_with_units(&file, &index, vec![], a.stride, source.client, units).is_err() {
             note(&log, mid, source.client, "incompatible")?;
             eprintln!("Held match {mid}, replay validation failed");
             continue;
@@ -658,9 +665,17 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
             continue;
         }
         let index_sha256 = install::sha(&index.join("index.json"))?;
+        let npc_sha256 = if a.npcs {
+            let path = index.join("npcs.json");
+            let cat = npc::Catalog::current(home)?;
+            cat.verify(&idx, &path)?;
+            Some(install::sha(&path)?)
+        } else {
+            None
+        };
         write(
             &tmp.path().join("verified.json"),
-            &json!({"match_id":mid,"client":idx.client,"sha256":idx.demo,"index_sha256":index_sha256,"parser_revision":PARSER_REVISION,"hero_ids":heroes,"bytes":length,"at":now()?,"stride":a.stride,"state":"indexed_only","transport":if url.starts_with("https://"){"https"}else{"http"}}),
+            &json!({"match_id":mid,"client":idx.client,"sha256":idx.demo,"index_sha256":index_sha256,"npc_sha256":npc_sha256,"parser_revision":PARSER_REVISION,"hero_ids":heroes,"bytes":length,"at":now()?,"stride":a.stride,"state":"indexed_only","transport":if url.starts_with("https://"){"https"}else{"http"}}),
         )?;
         occupied += used(tmp.path())?;
         ensure!(occupied <= budget, "Storage ceiling exceeded");
