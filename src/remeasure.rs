@@ -294,6 +294,82 @@ struct Comparison {
     same_class_lists: usize,
     same_geometry_different_labels: usize,
 }
+// Count identities only for isolated geometry links. A complete strict
+// assignment can hide a second valid partner at the same overlap threshold.
+#[derive(Default, Serialize)]
+struct ClassSignals {
+    boxes: usize,
+    skipped: usize,
+    unmatched: usize,
+    ambiguous: usize,
+    geometry_only: usize,
+    same: usize,
+    unknown: usize,
+    different: Map<String, usize>,
+}
+
+#[derive(Default, Serialize)]
+struct SplitSignals {
+    by_export_class: Map<String, ClassSignals>,
+    unmatched_answers: Map<String, usize>,
+}
+
+impl SplitSignals {
+    fn record(&mut self, o: &Object) -> &mut ClassSignals {
+        let v = self.by_export_class.entry(o.class.clone()).or_default();
+        v.boxes += 1;
+        v
+    }
+
+    fn measure(
+        &mut self,
+        expected: &[Object],
+        blind: &[Object],
+        links: &[(usize, usize, f64)],
+        boxes_only: bool,
+        min_iou: f64,
+    ) {
+        let mut matched = vec![None; expected.len()];
+        let mut paired = vec![false; blind.len()];
+        for &(i, j, _) in links {
+            matched[i] = Some(j);
+            paired[j] = true;
+        }
+        let other = |set: &[Object], idx: usize, target: &Object| {
+            set.iter()
+                .enumerate()
+                .any(|(i, o)| i != idx && propose::overlap(o.rect, target.rect) >= min_iou)
+        };
+        for (i, item) in expected.iter().enumerate() {
+            let counts = self.record(item);
+            let Some(j) = matched[i] else {
+                counts.unmatched += 1;
+                continue;
+            };
+            let answer = &blind[j];
+            if other(expected, i, answer) || other(blind, j, item) {
+                counts.ambiguous += 1;
+            } else if boxes_only {
+                counts.geometry_only += 1;
+            } else if answer.class == "?" {
+                counts.unknown += 1;
+            } else if item.class == answer.class {
+                counts.same += 1;
+            } else {
+                *counts.different.entry(answer.class.clone()).or_default() += 1;
+            }
+        }
+        for (j, answer) in blind.iter().enumerate() {
+            if !paired[j] {
+                *self
+                    .unmatched_answers
+                    .entry(answer.class.clone())
+                    .or_default() += 1;
+            }
+        }
+    }
+}
+
 fn class_list(v: &[Object]) -> Vec<&str> {
     let mut keys: Vec<_> = v.iter().map(|o| o.class.as_str()).collect();
     keys.sort_unstable();
@@ -333,6 +409,7 @@ impl Comparison {
         boxes_only: bool,
         min_iou: f64,
         strict: &[(usize, usize, f64)],
+        split: &mut SplitSignals,
     ) -> Value {
         let missing = blind.iter().filter(|o| o.class == "?").count();
         self.unknown_class_boxes += missing;
@@ -351,6 +428,7 @@ impl Comparison {
             geometry = pairs(expected, blind, true, min_iou);
             &geometry
         };
+        split.measure(expected, blind, links, boxes_only, min_iou);
         let agree = self
             .geometry
             .record(expected.len(), blind.len(), links.len());
@@ -391,10 +469,15 @@ fn grade(
 ) -> Value {
     let mut totals = Summary::default();
     let mut comparison = Comparison::default();
+    let mut classes_by_split = Map::<String, SplitSignals>::new();
     let mut details = vec![];
     for s in cases {
+        let split = classes_by_split.entry(s.split.clone()).or_default();
         let blind: &[Object] = match &responses[&s.key] {
             Answer::Unclear => {
+                for o in &s.expected {
+                    split.record(o).skipped += 1;
+                }
                 totals.skip();
                 comparison.geometry.skip();
                 details.push(json!({"sample":s.key,"frame":s.frame,"split":s.split,"group":s.group,"outcome":"unclear"}));
@@ -417,12 +500,13 @@ fn grade(
         } else {
             "inspect"
         };
-        let diagnostic = comparison.measure(&s.expected, blind, boxes_only, min_iou, &matched);
+        let diagnostic =
+            comparison.measure(&s.expected, blind, boxes_only, min_iou, &matched, split);
         details.push(json!({"sample":s.key,"frame":s.frame,"split":s.split,"group":s.group,
              "outcome":outcome,"export":s.expected,"review":blind,"comparison":diagnostic,
              "pairs":matched.iter().map(|(a,b,iou)|json!({"export_index":a,"review_index":b,"iou":iou})).collect::<Vec<_>>() }));
     }
-    json!({"summary":totals,"comparison":comparison,"boxes_only":boxes_only,"min_iou":min_iou,"details":details,
+    json!({"summary":totals,"comparison":comparison,"classes_by_split":classes_by_split,"boxes_only":boxes_only,"min_iou":min_iou,"details":details,
         "message":"Annotation agreement only. An unknown class excludes the frame from the main score but preserves its geometry. A fully unclear frame has no box or count scores. Edge shifts are review minus export in left, top, right, bottom order. inspect_overlap is a diagnostic only. Both boxes remain unmatched."})
 }
 
@@ -558,6 +642,89 @@ mod tests {
         let response = answers(&cases, &format!("{HEADER}\n{rows}"), &keys, false)?;
         Ok(grade(&cases, &response, false, 0.9))
     }
+    #[test]
+    fn report_partial_identity_without_scoring_skipped_frames() -> Result<()> {
+        let v = score_mixed(
+            "one,hero_2,1,0,101,100\none,?,120,0,220,100\none,hero_1,232,0,290,100",
+            vec![rect(1), rect(120), rect(210)],
+        )?;
+        let split = &v["classes_by_split"]["train"];
+        let x = &split["by_export_class"]["hero_1"];
+        assert_eq!(x["boxes"], 3);
+        assert_eq!(x["different"]["hero_2"], 1);
+        assert_eq!(x["unknown"], 1);
+        assert_eq!(x["unmatched"], 1);
+        assert_eq!(x["same"], 0);
+        assert_eq!(split["unmatched_answers"]["hero_1"], 1);
+        assert_eq!(v["summary"]["unclear_frames"], 1);
+        assert_eq!(v["summary"]["paired_boxes"], 0);
+        assert_eq!(v["comparison"]["geometry"]["paired_boxes"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn competing_geometry_does_not_assign_per_class_credit() -> Result<()> {
+        for (answers, expected, count) in [
+            (
+                "one,hero_1,1,0,101,100\none,hero_2,2,0,102,100",
+                vec![rect(1)],
+                1,
+            ),
+            ("one,hero_2,1,0,101,100", vec![rect(1), rect(2)], 1),
+            (
+                "one,hero_1,1,0,101,100\none,hero_1,2,0,102,100",
+                vec![rect(1), rect(2)],
+                2,
+            ),
+        ] {
+            let v = score_mixed(answers, expected)?;
+            let x = &v["classes_by_split"]["train"]["by_export_class"]["hero_1"];
+            assert_eq!(x["ambiguous"], count);
+            assert_eq!(x["same"], 0);
+            assert_eq!(x["different"], json!({}));
+            assert_eq!(v["comparison"]["geometry"]["paired_boxes"], count);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn class_signals_separate_splits_and_no_judgement_from_empty() {
+        let cases = [
+            frame(),
+            Sample {
+                key: "two".into(),
+                split: "val".into(),
+                ..frame()
+            },
+            Sample {
+                key: "three".into(),
+                ..frame()
+            },
+        ];
+        let responses = Map::from([
+            ("one".into(), Answer::Unclear),
+            (
+                "two".into(),
+                Answer::Boxes(vec![Object {
+                    class: "object".into(),
+                    ..rect(1)
+                }]),
+            ),
+            ("three".into(), Answer::Empty),
+        ]);
+        let v = grade(&cases, &responses, true, 0.9);
+        let x = &v["classes_by_split"]["train"]["by_export_class"]["hero_1"];
+        assert_eq!(x["boxes"], 2);
+        assert_eq!(x["skipped"], 1);
+        assert_eq!(x["unmatched"], 1);
+        let y = &v["classes_by_split"]["val"]["by_export_class"]["hero_1"];
+        assert_eq!(y["boxes"], 1);
+        assert_eq!(y["geometry_only"], 1);
+        assert_eq!(y["same"], 0);
+        assert_eq!(y["different"], json!({}));
+        assert_eq!(v["comparison"]["geometry"]["unclear_frames"], 1);
+    }
+
     #[test]
     fn unsure_name_preserves_all_geometry_but_never_earns_class_credit() -> Result<()> {
         let v = score_mixed(

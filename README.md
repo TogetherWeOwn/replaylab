@@ -393,6 +393,8 @@ A reviewer who sees an object but cannot identify it can put `?` in the class co
 
 The main score skips frames with an unknown name. The separate `comparison` counts geometry matches on all measured frames, including objects marked `?`. It also reports count differences and compares class lists with repetitions. Matching lists alone can hide a swap, so check `same_geometry_different_labels` for frames where all boxes match geometrically but no full assignment respects the names. A completely unclear scene contributes no counts, boxes or classes to either comparison.
 
+The `classes_by_split` section separates training and validation. Under `by_export_class`, every sampled box contributes once to `boxes` and once to a category. A fully unclear frame puts its exported boxes in `skipped`. A box with no assigned geometry partner goes into `unmatched`. A matched pair with another possible partner on either side goes into `ambiguous`, even when the class names resolve a tie in the main score. Only a unique link can count toward `same`, `different` by answer, `unknown` for `?` or `geometry_only` for a boxes-only review. Inspect `unmatched_answers` separately. A poor overlap can leave entries on both sides. These counts describe the selected review and never change the grade or the labels.
+
 In each detail, `edge_delta_px` gives the review edge minus the exported edge in pixels, ordered left, top, right, bottom. When exactly one unmatched box remains on each side and they overlap, `inspect_overlap` shows their shifts for inspection. This is a lead for visual review. It adds no match, does not identify a ground truth and never changes the dataset.
 
 ### Check for visually repeated scenes and objects
