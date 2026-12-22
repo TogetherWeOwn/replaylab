@@ -127,6 +127,8 @@ enum Action {
     Events(plan::events::Events),
     /// Re-index witnessed launch pairs that a fixed replay sampling interval can miss.
     OrbIndex(plan::events::orb_index::OrbIndex),
+    /// Compare the last five projected positions in a verified event capture.
+    EventMotion(plan::events::motion::Motion),
     /// Check fixed NPC locations using independent same-build replays.
     Locations(locations::Locations),
     Plan {
@@ -198,6 +200,7 @@ fn main() -> Result<()> {
         Action::Scout(a) => plan::scout::run(&dir, a)?,
         Action::Events(a) => plan::events::run(&dir, a)?,
         Action::OrbIndex(a) => plan::events::orb_index::run(&dir, a)?,
+        Action::EventMotion(a) => plan::events::motion::run(&dir, a)?,
         Action::Plan {
             index,
             out,
