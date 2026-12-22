@@ -793,8 +793,14 @@ pub(crate) struct Projected {
     pub edge_check: bool,
     pub tip_only: bool,
     pub hand_only: bool,
+    pub shrine_only: bool,
     pub primary: bool,
     pub transitioning: bool,
+}
+impl Projected {
+    pub(crate) fn partial_structure(&self) -> bool {
+        self.tip_only || self.hand_only || self.shrine_only
+    }
 }
 // A map ray can hit scenery that is missing in the replay. Near a border
 // even a small pose error can hide a second subject from the ray grid.
@@ -1051,6 +1057,7 @@ fn inspect_candidates(
         }
         let mut tip_only = false;
         let mut hand_only = false;
+        let mut shrine_only = false;
         if clear == 0 && a.entity != target {
             let check = |p| {
                 let xyz = proj(p)?;
@@ -1067,14 +1074,22 @@ fn inspect_candidates(
                 center = Some(point);
                 hand_only = true;
             }
+            if !tip_only
+                && let Some(base) = shrine_origin(a)
+                && let Some(point) = map.shrine_probe(base, check)
+            {
+                center = Some(point);
+                shrine_only = true;
+            }
         }
-        if n == 0 && !tip_only && !hand_only {
+        let partial = tip_only || hand_only || shrine_only;
+        if n == 0 && !partial {
             continue;
         }
         let Some([x, y, depth_m]) = center else {
             continue;
         };
-        let edge_check = tip_only || hand_only || edge_check([x, y, depth_m], scale, width, height);
+        let edge_check = partial || edge_check([x, y, depth_m], scale, width, height);
         if isolated && edge_check && a.entity != target {
             return Vec::new();
         }
@@ -1096,6 +1111,7 @@ fn inspect_candidates(
             edge_check,
             tip_only,
             hand_only,
+            shrine_only,
             primary: a.entity == target,
             transitioning: a.transitioning_hero(),
         });

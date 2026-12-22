@@ -126,8 +126,7 @@ fn second_candidate(points: &[Projected]) -> Option<u32> {
     (visible.next().is_none()
         && !p.transitioning
         && !p.edge_check
-        && !p.tip_only
-        && !p.hand_only
+        && !p.partial_structure()
         && p.surface_mask == 0
         && p.clear == 35
         && p.on_screen == 35
@@ -150,6 +149,7 @@ fn example_point(id: u32) -> Projected {
         edge_check: false,
         tip_only: false,
         hand_only: false,
+        shrine_only: false,
         transitioning: false,
         surface_mask: 0,
         zipline_lane: None,
@@ -194,6 +194,10 @@ fn pair_requires_a_single_clean_secondary() {
         Some(2)
     );
     for second in [
+        Projected {
+            shrine_only: true,
+            ..point(2)
+        },
         Projected {
             hand_only: true,
             ..point(2)
@@ -248,6 +252,14 @@ fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool, pair: bool) -> O
         1440,
         isolated,
     );
+    // A known partial structure or a possible respawn already needs
+    // a hold at review. Avoid spending a capture on that pose.
+    if projected
+        .iter()
+        .any(|p| p.watch && (p.partial_structure() || p.transitioning))
+    {
+        return None;
+    }
     let target = projected.iter().find(|p| p.primary)?;
     if target.class != c.identity
         || target.clear < 30
@@ -301,7 +313,7 @@ fn same_subjects(
     ensure!(
         !watching
             .iter()
-            .any(|p| p.hand_only || p.tip_only || p.transitioning),
+            .any(|p| p.partial_structure() || p.transitioning),
         "Inspect a partial structure or possible respawn before scheduling"
     );
     // Older scout files have counts only. New queues can also detect a

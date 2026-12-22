@@ -32,7 +32,10 @@ fn shrine_surface(layer: u32, start: Vec3, dir: Vec3, distance: f32, anchor: Opt
     let Some(origin) = anchor else {
         return false;
     };
-    let d = (start + dir * distance - origin) * 0.0254;
+    shrine_extent(origin, start + dir * distance)
+}
+fn shrine_extent(origin: Vec3, point: Vec3) -> bool {
+    let d = (point - origin) * 0.0254;
     // The four rig roots agree with replay coordinates. The wider asset
     // spans 5.35 m from its axis and reaches 11.28 m above its base.
     d.truncate().length_squared() <= 36. && (-0.05..=12.3).contains(&d.z)
@@ -41,6 +44,87 @@ fn shrine_surface(layer: u32, start: Vec3, dir: Vec3, distance: f32, anchor: Opt
 pub struct Map {
     tri: Vec<Tri>,
     nodes: Vec<Node>,
+    shrine_points: Vec<Vec3>,
+}
+
+impl Map {
+    fn new(tri: Vec<Tri>, nodes: Vec<Node>) -> Self {
+        // Keep real extremal vertices of each tagged mesh in horizontal
+        // slices. The speakers and the book can enter a shot from the
+        // side when every body and crown probe is outside it. Cell
+        // boundaries only add samples. No boxes are derived from them.
+        let mut cells = BTreeMap::new();
+        let dirs = [
+            Vec3::X,
+            -Vec3::X,
+            Vec3::Y,
+            -Vec3::Y,
+            Vec3::X + Vec3::Y,
+            Vec3::X - Vec3::Y,
+            -Vec3::X + Vec3::Y,
+            -Vec3::X - Vec3::Y,
+        ];
+        for t in tri.iter().filter(|t| t.layer & SHRINE_MESH != 0) {
+            for p in t.p.map(Vec3::from) {
+                let key = (p / Vec3::new(640., 640., 80.))
+                    .floor()
+                    .as_ivec3()
+                    .to_array();
+                let support = cells.entry(key).or_insert([p; 8]);
+                for (dir, old) in dirs.iter().zip(support) {
+                    if dir.dot(p) > dir.dot(*old) {
+                        *old = p;
+                    }
+                }
+            }
+        }
+        let mut shrine_points: Vec<_> = cells.into_values().flatten().collect();
+        shrine_points.sort_by_key(|p| p.to_array().map(f32::to_bits));
+        shrine_points.dedup();
+        Self {
+            tri,
+            nodes,
+            shrine_points,
+        }
+    }
+    pub(crate) fn shrine_probe(
+        &self,
+        base: Vec3,
+        check: impl FnMut(Vec3) -> Option<[f32; 3]>,
+    ) -> Option<[f32; 3]> {
+        self.shrine_points
+            .iter()
+            .copied()
+            .filter(|&p| shrine_extent(base, p))
+            .find_map(check)
+    }
+}
+#[test]
+fn shrine_outline_uses_local_tagged_mesh_vertices() {
+    // Measured in a front-on view of the Amber base. One speaker at
+    // either edge was omitted even though parts of both were visible.
+    let a = Vec3::new(299., -7535., 980.);
+    let b = Vec3::new(-2859., -7535., 980.);
+    let left = [240.91, -7615.3833, 1253.7384];
+    let right = [-2861.53, -7605.0195, 1268.3536];
+    let mesh = |p: [f32; 3], layer| Tri { p: [p; 3], layer };
+    let m = Map::new(
+        vec![
+            mesh(left, 3 | SHRINE_MESH),
+            mesh(right, 3 | SHRINE_MESH),
+            mesh([265., -7600., 1190.], 3),
+        ],
+        vec![],
+    );
+    let q = |p: Vec3| Some(p.to_array());
+    assert_eq!(m.shrine_probe(a, q), Some(left));
+    assert_eq!(m.shrine_probe(b, q), Some(right));
+    assert_eq!(m.shrine_probe(a, |_| None), None);
+    assert_eq!(
+        m.shrine_probe(a, |p| (p.x > 250.).then(|| p.to_array())),
+        None
+    );
+    assert_eq!(m.shrine_probe(Vec3::ZERO, q), None);
 }
 fn layer(mat: &str, alpha: gltf::material::AlphaMode, node: &str) -> u32 {
     let has = |s: &str, t: &str| t.split('|').any(|k| s.contains(k));
@@ -243,10 +327,7 @@ pub fn build(d: &Path) -> Result<[usize; 8]> {
     );
     let mut nodes = Vec::new();
     split(&mut mesh.tri, 0, &mut nodes);
-    let map = Map {
-        tri: mesh.tri,
-        nodes,
-    };
+    let map = Map::new(mesh.tri, nodes);
     map.audit()?;
     save(&d.join("nodes"), &map.nodes)?;
     save(&d.join("triangles"), &map.tri)?;
@@ -284,10 +365,7 @@ fn intersect(t: &Tri, o: Vec3, d: Vec3) -> Option<(f32, bool)> {
 }
 impl Map {
     pub fn open(d: &Path) -> Result<Self> {
-        let m = Self {
-            tri: load(&d.join("triangles"))?,
-            nodes: load(&d.join("nodes"))?,
-        };
+        let m = Self::new(load(&d.join("triangles"))?, load(&d.join("nodes"))?);
         m.audit()?;
         Ok(m)
     }
@@ -419,7 +497,7 @@ fn detect_inside_solid_and_ignore_farther_reversed_faces() {
     }
     let mut nodes = vec![];
     split(&mut tri, 0, &mut nodes);
-    let mut m = Map { tri, nodes };
+    let mut m = Map::new(tri, nodes);
     let e = m.enclosure([0.; 3]);
     assert!(e.suspect && e.back == 64 && e.front == 0);
     let e = m.enclosure([145., 0., 0.]);
@@ -442,7 +520,7 @@ fn reverse_and_clip() {
     tri[0].layer = 0;
     let mut nodes = vec![];
     split(&mut tri, 0, &mut nodes);
-    let m = Map { tri, nodes };
+    let m = Map::new(tri, nodes);
     let h = m.trace(Vec3::Z, -Vec3::Z);
     assert!(h.front && h.wall == Some(1.));
     assert!(m.trace(-Vec3::Z, Vec3::Z).back);
@@ -500,10 +578,7 @@ fn bound_instances_move_out_of_the_street() -> Result<()> {
     assert_eq!(mesh.tri.len(), 2);
     let mut nodes = vec![];
     split(&mut mesh.tri, 0, &mut nodes);
-    let map = Map {
-        nodes,
-        tri: mesh.tri,
-    };
+    let map = Map::new(mesh.tri, nodes);
     for (offset, mask) in [(-8., 8), (0., 0), (8., 8), (22., 0)] {
         let at = Vec3::Y * offset / 0.0254;
         let hit = map.trace(at - Vec3::X, at + Vec3::X);
@@ -519,10 +594,7 @@ fn own_shrine_never_hides_another_surface() {
         p: [[-2., -2., 0.], [2., -2., 0.], [0., 2., 0.]],
         layer: 3 | SHRINE_MESH,
     };
-    let mut m = Map {
-        tri: vec![a, a],
-        nodes: vec![],
-    };
+    let mut m = Map::new(vec![a, a], vec![]);
     split(&mut m.tri, 0, &mut m.nodes);
     let probe = |m: &Map, x| m.trace_to(Vec3::Z, -Vec3::Z, Some(Vec3::X * x));
     assert_eq!(m.trace(Vec3::Z, -Vec3::Z).surface_mask, 8);
