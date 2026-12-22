@@ -33,6 +33,15 @@ pub struct Next {
     /// Copy the completed steps to a fresh folder and retry a partial shot.
     #[arg(long,conflicts_with_all=["image","step"])]
     pub retry_in: Option<PathBuf>,
+    /// Leave the current row out and continue in a new folder. Original evidence stays intact.
+    #[arg(long,conflicts_with_all=["retry_in","image","step"],requires_all=["held_row","reason"])]
+    pub hold_in: Option<PathBuf>,
+    /// Confirm the exact current queue row to avoid dropping the next row by mistake.
+    #[arg(long, requires = "hold_in")]
+    pub held_row: Option<usize>,
+    /// Reason this capture could not be completed.
+    #[arg(long, requires = "hold_in")]
+    pub reason: Option<HoldReason>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,12 +69,57 @@ impl Input {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Held {
+    row: usize,
+    step: usize,
+    reason: HoldReason,
+    previous_batch_sha256: String,
+}
+#[derive(clap::ValueEnum, Copy, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldReason {
+    Timing,
+    Pose,
+    Scene,
+    Obstruction,
+    Interrupted,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Batch {
     queue: Input,
     reference: Input,
     replay: Input,
     rows: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held: Vec<Held>,
     match_id: u32,
+}
+impl Batch {
+    fn validate_all(&self, q: &Value) -> Result<()> {
+        let all: Vec<_> = self
+            .rows
+            .iter()
+            .copied()
+            .chain(self.held.iter().map(|h| h.row))
+            .collect();
+        validate(&all, q, self.match_id, &self.replay.sha256)
+    }
+    fn hold(&mut self, step: usize, row: usize, reason: HoldReason, old: String) -> Result<()> {
+        let i = step / 3;
+        ensure!(
+            self.rows.get(i) == Some(&row),
+            "Only the current pending row can be held"
+        );
+        self.rows.remove(i);
+        self.held.push(Held {
+            row,
+            step,
+            reason,
+            previous_batch_sha256: old,
+        });
+        Ok(())
+    }
 }
 fn seek(row: &Value) -> Result<String> {
     let target: u32 = serde_json::from_value(row["tick"].clone())?;
@@ -121,6 +175,7 @@ pub fn start(a: Sequence) -> Result<()> {
         reference: Input::new(&a.reference)?,
         replay: Input::new(&a.replay)?,
         rows: a.rows,
+        held: Vec::new(),
         match_id: a.match_id,
     };
     let q: Value = read(&batch.queue.path)?;
@@ -141,6 +196,9 @@ pub fn start(a: Sequence) -> Result<()> {
         image: None,
         step: None,
         retry_in: None,
+        hold_in: None,
+        held_row: None,
+        reason: None,
     })
 }
 
@@ -194,7 +252,9 @@ fn phase(row: &Value, chunk: &[Input], reference: &Input) -> Result<Value> {
 }
 fn report(batch: &Batch, q: &Value, seq: &[Input]) -> Result<Value> {
     let slot = seq.len() / 3;
-    let mut out = if slot == batch.rows.len() {
+    let mut out = if batch.rows.is_empty() {
+        json!({"stage":"all_held","commands":[],"console":false})
+    } else if slot == batch.rows.len() {
         json!({"stage":"ready_to_verify","commands":[],"console":false})
     } else {
         let i = batch.rows[slot];
@@ -209,16 +269,17 @@ fn report(batch: &Batch, q: &Value, seq: &[Input]) -> Result<Value> {
     out["step"] = json!(seq.len());
     out["collected"] = json!(slot);
     out["total"] = json!(batch.rows.len());
+    out["held_count"] = json!(batch.held.len());
     Ok(out)
 }
 
 pub fn next(a: Next) -> Result<()> {
     let spec = a.dir.join("batch.json");
     let digest = install::sha(&spec)?;
-    let b: Batch = read(&spec)?;
+    let mut b: Batch = read(&spec)?;
     b.queue.check()?;
     let q: Value = read(&b.queue.path)?;
-    validate(&b.rows, &q, b.match_id, &b.replay.sha256)?;
+    b.validate_all(&q)?;
     let total = b.rows.len() * 3;
     let p = |i: usize| a.dir.join(format!("step-{i:04}.json"));
     let mut inputs = Vec::<Input>::new();
@@ -231,10 +292,20 @@ pub fn next(a: Next) -> Result<()> {
             inputs.push(cap);
         }
     }
-    if let Some(dst) = &a.retry_in {
+    if let Some(dst) = a.retry_in.as_ref().or(a.hold_in.as_ref()) {
         // Keep the old recording and all attempts intact. An incomplete
         // triplet is never promoted after a replay re-seek.
-        ensure!(!inputs.len().is_multiple_of(3), "No partial shot to retry");
+        if a.hold_in.is_some() {
+            b.hold(
+                inputs.len(),
+                a.held_row.context("Missing queue row")?,
+                a.reason.context("Missing reason")?,
+                digest.clone(),
+            )?;
+            b.validate_all(&q)?;
+        } else {
+            ensure!(!inputs.len().is_multiple_of(3), "No partial shot to retry");
+        }
         let done = inputs.len() / 3 * 3;
         let prior = &inputs[..done];
         b.replay.check()?;
@@ -242,16 +313,27 @@ pub fn next(a: Next) -> Result<()> {
         for c in prior {
             c.check()?;
         }
-        let mut status = report(&b, &q, prior)?;
+        ensure!(
+            install::sha(&spec)? == digest && !p(inputs.len()).exists(),
+            "Sequence changed while copying"
+        );
         folder(dst)?;
         save(&dst.join("batch.json"), &b)?;
         let new_id = install::sha(&dst.join("batch.json"))?;
         for (i, c) in prior.iter().enumerate() {
             save(&dst.join(format!("step-{i:04}.json")), &(&new_id, c))?;
         }
-        status["directory"] = json!(dst);
-        println!("{status}");
-        return Ok(());
+        // The last incomplete shot might have been held. In that case the
+        // new sequence immediately makes its sheet from the complete triples.
+        return next(Next {
+            dir: dst.clone(),
+            image: None,
+            step: None,
+            retry_in: None,
+            hold_in: None,
+            held_row: None,
+            reason: None,
+        });
     }
     let mut status = report(&b, &q, &inputs)?;
     if let Some(image) = &a.image {
@@ -274,7 +356,7 @@ pub fn next(a: Next) -> Result<()> {
         );
         save(&p(n), &(&digest, &inputs[n]))?;
     }
-    if inputs.len() == total {
+    if total > 0 && inputs.len() == total {
         b.replay.check()?;
         b.reference.check()?;
         for c in &inputs {
@@ -294,6 +376,7 @@ pub fn next(a: Next) -> Result<()> {
         );
         status["sheet"] = json!(file);
     }
+    status["directory"] = json!(&a.dir);
     println!("{status}");
     Ok(())
 }
@@ -319,6 +402,50 @@ mod tests {
         assert!(seek(&q["rows"][0]).is_err());
         Ok(())
     }
+    #[test]
+    fn held_rows_cannot_replace_completed_steps_or_reappear() -> Result<()> {
+        let input = || Input {
+            path: PathBuf::new(),
+            sha256: "ref".into(),
+        };
+        let mut b = Batch {
+            queue: input(),
+            reference: input(),
+            replay: input(),
+            rows: vec![2, 0, 1],
+            match_id: 1,
+            held: vec![],
+        };
+        let row = json!({"tick":3200,"engine":4800,"clear":15,"pre_roll":3072,"mode":"fly","position":[1.,2.,3.],"angles":[9.,90.]});
+        let q = json!({"match_id":1,"demo":"ref","rows":vec![row;3]});
+        b.validate_all(&q)?;
+        assert!(b.hold(4, 2, HoldReason::Scene, "old".into()).is_err());
+        b.hold(4, 0, HoldReason::Scene, "old".into())?;
+        assert_eq!(b.rows, vec![2, 1]);
+        assert!(b.hold(4, 0, HoldReason::Scene, "old".into()).is_err());
+        b.validate_all(&q)?;
+        b.rows.push(0);
+        assert!(b.validate_all(&q).is_err());
+        b.rows.pop();
+        b.hold(3, 1, HoldReason::Obstruction, "new".into())?;
+        assert!(b.hold(3, 2, HoldReason::Timing, "new".into()).is_err());
+        assert_eq!(
+            report(&b, &q, &[input(), input(), input()])?["stage"],
+            "ready_to_verify"
+        );
+        let mut last = Batch {
+            rows: vec![0],
+            held: vec![],
+            ..b
+        };
+        last.hold(2, 0, HoldReason::Timing, "none".into())?;
+        last.validate_all(&q)?;
+        let r = report(&last, &q, &[])?;
+        assert_eq!(r["stage"], "all_held");
+        assert_eq!(r["held_count"], 1);
+        Ok(())
+    }
+
     #[test]
     fn compare_step_and_never_clobber_evidence() -> Result<()> {
         let d = tempfile::tempdir()?;

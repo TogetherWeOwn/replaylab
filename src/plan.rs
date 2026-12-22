@@ -134,7 +134,7 @@ fn varied_look([pitch, yaw]: [f32; 2], mid: u32, tick: u32, entity: u32, i: u32)
         .wrapping_add(entity.wrapping_mul(7))
         .wrapping_add(i.wrapping_mul(5));
     let side = [-32., 9., 26., -18., 32., -9., -26., 18.][(n % 8) as usize];
-    let up = [-7., 0., 7.][(n % 3) as usize];
+    let up = [-18., 0., 18.][(n % 3) as usize];
     [pitch + up, (yaw + side).rem_euclid(360.)]
 }
 
@@ -145,6 +145,7 @@ fn varied_pose_moves_subject_on_both_axes_without_changing_the_eye() {
         let forward = axes(aim).0;
         let mut sides = [false; 2];
         let mut levels = [false; 2];
+        let mut grid = [false; 9];
         for i in 0..24 {
             let angles = varied_look(aim, 158459390, 8320, 86, i);
             assert!((0.0..360.).contains(&angles[1]));
@@ -154,10 +155,17 @@ fn varied_pose_moves_subject_on_both_axes_without_changing_the_eye() {
             let x = 0.5 + 0.375 * forward.dot(r) / z;
             let y = 0.5 + (2. / 3.) * forward.dot(down) / z;
             assert!(z > 0. && (0.18..0.82).contains(&x) && (0.21..0.79).contains(&y));
+            grid[(y * 3.) as usize * 3 + (x * 3.) as usize] = true;
             sides[usize::from(x > 0.5)] = true;
             levels[usize::from(y > 0.5)] = true;
         }
         assert!(sides.into_iter().chain(levels).all(|ok| ok));
+        if pitch.abs() <= 19. {
+            assert!(
+                grid.into_iter().all(|cell| cell),
+                "missing camera regions for {pitch}"
+            );
+        }
     }
 }
 

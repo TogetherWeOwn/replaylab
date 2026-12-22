@@ -101,6 +101,12 @@ The commands below illustrate one shot. Verify the match number against the repl
 
 Each response gives the step, console state and numeric commands for the next local capture. Wait for the seek to settle before pausing and stepping. At the arrival stage let playback run through the requested ticks before entering `getpos`. Use the clean frame only after closing the console without moving. A rejected input does not advance the step. Run `next` without an image to resume. After a successful step do not resend a previous relative step command. If the replay moved independently or a message interrupted the console, use `next round-a --retry-in round-b` during an incomplete shot. It retains all completed steps in a fresh folder, leaves the earlier attempt intact and starts the interrupted shot with a new seek. Confirm the paused match again before sending any command.
 
+For a repeatedly unusable shot, hold just that queue row. First read the current row from `next`. Supply it explicitly, even for the first shot. The reason is one of `timing`, `pose`, `scene`, `obstruction` or `interrupted`. The example assumes row 4 is currently pending.
+
+    & $lab next round-a --hold-in round-c --held-row 4 --reason scene
+
+The new folder preserves completed triples and the remaining order. Its batch records each held row, previous batch digest, step and reason. A stale row number fails. Keep earlier folders for the attempted images. If every row was held, the stage is `all_held` and there is no sheet or training image. When the last row is held after other completed shots, verify the new sheet as usual. This command never turns a partial shot into a negative image.
+
 The final sheet retains original file paths. `verify-frames` rereads the clocks, pose, margins and content digests from the original inputs and creates pending captures. An accepted sheet still needs review. No model or image-generation service participates in these commands.
 
 ## Review and export
@@ -128,6 +134,8 @@ For a replay-only verification set, add `--require-clock-proof` to both `export`
 Use the same `--require-clock-proof` switch with `collect`, `fetch --fill-from` or `scout --gaps` to reject a diagnostic dataset before using it to plan new coverage. You may still reserve a mixed set to keep its matches out of a new round.
 
 A normal export has no preview directory. Use `--preview` to draw copies in `previews/<split>`. The renderer reads the written YOLO text, then draws a class-specific color, readable class name and bounding box. Keep these copies outside every image list. The only image roots in data.yaml are under images. The names in classes.json and data.yaml are the stable keys. The local YAML contains the absolute export path.
+
+Scout prefers less common positions when several camera views meet the same visibility checks with `--varied`. Its `planned_center_grid` counts estimated aim points. The report below uses the observed box centers. Check both because an offset pose can change occlusion or cut off the subject.
 
 Check the nine `center_grid` counts for each class and split. Each box contributes once by the center of the box in the original viewport. The cells run across each row from top left to bottom right. The CSV gives each cell its own column. `touches_edge` counts boxes touching any source edge once. `only_center_third` flags a training class seen exclusively in the middle cell. Counts can look balanced while a camera bias remains. Check the mix of distances, viewpoints, effects, and cover against real player views as well.
 

@@ -130,6 +130,19 @@ fn gap_keys(report: &serde_json::Value, images: usize, groups: usize) -> Result<
     keys.sort();
     Ok(keys.into_iter().map(|(_, _, k)| k).collect())
 }
+fn region([x, y]: [f32; 2]) -> usize {
+    let third = |c: f32| ((c * 3.) as usize).min(2);
+    third(x) + 3 * third(y)
+}
+#[test]
+fn camera_regions_cover_the_frame_without_padding() {
+    for k in 0..9 {
+        let x = (k % 3) as f32 / 3. + 0.15;
+        let y = (k / 3) as f32 / 3. + 0.15;
+        assert_eq!(region([x, y]), k);
+    }
+    assert_eq!(region([1., 1.]), 8);
+}
 fn fresh(used: &[u32], t: u32) -> bool {
     used.iter().all(|v| t.abs_diff(*v) >= 640)
 }
@@ -275,19 +288,38 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         if options.is_empty() {
             empty.push(key.clone());
         }
-        ranked.insert(key.clone(), options.into_iter());
+        ranked.insert(key.clone(), options);
     }
     let mut rows = vec![];
+    let mut grid = [0usize; 9];
     for _ in 0..a.per_class {
         for k in &keys {
             if rows.len() >= a.limit {
                 break;
             }
-            if let Some(r) = ranked
-                .get_mut(k)
-                .unwrap()
-                .find(|r| fresh(&used, r.row.tick))
-            {
+            let choices = ranked.get_mut(k).unwrap();
+            // The candidates are sorted by safety and then distance. Within
+            // equally clear views, sample a less represented area when asked.
+            let choice = choices
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| fresh(&used, r.row.tick))
+                .min_by_key(|(i, r)| {
+                    (
+                        r.other_candidates,
+                        std::cmp::Reverse(r.primary_clear),
+                        if a.varied {
+                            grid[region(r.row.center)]
+                        } else {
+                            0
+                        },
+                        *i,
+                    )
+                })
+                .map(|(i, _)| i);
+            if let Some(i) = choice {
+                let r = choices.remove(i);
+                grid[region(r.row.center)] += 1;
                 used.push(r.row.tick);
                 rows.push(r);
             }
@@ -313,7 +345,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         &a.out,
         &json!({"source":source,"match_id":idx.match_id,"demo":idx.demo,
        "index_sha256":install::sha(&a.index.join("index.json"))?,"status":"pending","rows":rows,
-       "no_view":empty,"requested":keys,"varied":a.varied,"isolated":a.isolated,"require_clock_proof":a.require_clock_proof,"exclude_ticks":used}),
+       "no_view":empty,"requested":keys,"planned_center_grid":grid,"varied":a.varied,"isolated":a.isolated,"require_clock_proof":a.require_clock_proof,"exclude_ticks":used}),
     )
 }
 /// Choose an isolated NPC for a mixed collection round. The caller has
