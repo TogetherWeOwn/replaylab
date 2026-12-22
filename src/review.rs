@@ -315,6 +315,7 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
         let d = e.path();
         let data: serde_json::Value = read(&d.join("pending.json"))?;
         let row = &data["requested"];
+        chain::check_training_row(row)?;
         let empty = row["identity"] == "empty_scene";
         ensure!(
             empty == a.empty_from.is_some(),
@@ -374,10 +375,6 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
                 "A possible actor is in the recorded view"
             );
         } else {
-            ensure!(
-                row["research_only"] != true,
-                "Research frames cannot become training data"
-            );
             let hero = candidates
                 .iter()
                 .find(|o| o.primary)

@@ -172,6 +172,61 @@ pub(crate) fn pending(dir: &Path) -> Result<Value> {
     );
     Ok(data)
 }
+/// Research timing and reference backgrounds do not certify a class or a box.
+/// Keep these checks separate from pending(), which also serves diagnostics.
+pub(crate) fn check_training_row(row: &Value) -> Result<()> {
+    let identity = row["identity"]
+        .as_str()
+        .context("Missing camera identity")?;
+    ensure!(
+        matches!(row.get("research_only"), None | Some(Value::Bool(false)))
+            && row["event"].is_null()
+            && !matches!(
+                identity,
+                "background_reference"
+                    | "deadhead"
+                    | "pickup"
+                    | "orb_open"
+                    | "orb_closed"
+                    | "orb_boundary"
+                    | "orb_window"
+            ),
+        "Research frames cannot become training data"
+    );
+    Ok(())
+}
+
+#[test]
+fn keep_studies_and_references_out_of_review_and_export() {
+    use serde_json::json;
+    for identity in [
+        "background_reference",
+        "deadhead",
+        "pickup",
+        "orb_open",
+        "orb_closed",
+        "orb_boundary",
+        "orb_window",
+    ] {
+        assert!(check_training_row(&json!({"identity":identity})).is_err());
+    }
+    for identity in ["hero_3", "medic_amber", "empty_scene"] {
+        assert!(check_training_row(&json!({"identity":identity})).is_ok());
+        assert!(check_training_row(&json!({"identity":identity,"research_only":false})).is_ok());
+        for v in [json!(true), json!("false"), json!(null), json!(1)] {
+            assert!(check_training_row(&json!({"identity":identity,"research_only":v})).is_err());
+        }
+        // Even when a nested flag is missing, a study is still a study.
+        for ev in [
+            json!({"research_only":true}),
+            json!({}),
+            json!({"research_only":false}),
+        ] {
+            assert!(check_training_row(&json!({"identity":identity,"event":ev})).is_err());
+        }
+    }
+}
+
 fn compare(
     data: &Value,
     receipt: &Value,
@@ -187,9 +242,10 @@ fn compare(
         "Review source mismatch"
     );
     let decisions = record["decisions"].as_array().context("Missing review")?;
+    check_training_row(&data["requested"])?;
     let empty = data["requested"]["identity"] == "empty_scene";
     ensure!(
-        empty == s.objects.is_empty() && data["requested"]["research_only"] != true,
+        empty == s.objects.is_empty(),
         "An empty example needs an explicit camera and review"
     );
     let status = review::confirmed_status(empty);
