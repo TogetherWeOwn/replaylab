@@ -327,6 +327,20 @@ pub(crate) fn letter(w: u32, h: u32, size: u32) -> (u32, u32, u32, u32) {
     let nh = ((h as f64 * scale).round() as u32).max(1);
     (nw, nh, (size - nw) / 2, (size - nh) / 2)
 }
+// Review diagnostics and export must see exactly the same resized pixels.
+pub(crate) fn training_view(im: &image::DynamicImage, size: u32) -> RgbImage {
+    let (w, h) = im.dimensions();
+    let (nw, nh, x, y) = letter(w, h, size);
+    let mut rgb = RgbImage::from_pixel(size, size, Rgb([114; 3]));
+    replace(
+        &mut rgb,
+        &im.resize_exact(nw, nh, FilterType::Lanczos3).to_rgb8(),
+        x.into(),
+        y.into(),
+    );
+    rgb
+}
+
 fn yolo(b: [u32; 4], w: u32, h: u32, size: u32) -> Result<[f64; 4]> {
     let (nw, nh, x, y) = letter(w, h, size);
     let [l, t, r, d] = b.map(f64::from);
@@ -438,14 +452,7 @@ pub fn export(
             labels.push_str(&format!("{cls} {x:.9} {y:.9} {bw:.9} {bh:.9}\n"));
             counts[cls] += 1;
         }
-        let (nw, nh, x, y) = letter(w, h, size);
-        let mut rgb = RgbImage::from_pixel(size, size, Rgb([114; 3]));
-        replace(
-            &mut rgb,
-            &im.resize_exact(nw, nh, FilterType::Lanczos3).to_rgb8(),
-            x.into(),
-            y.into(),
-        );
+        let rgb = training_view(&im, size);
         let name = format!("f{:06}", seen.len());
         let split = &s.split;
         splits.insert(split.as_str());

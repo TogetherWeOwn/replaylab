@@ -9,9 +9,13 @@ use rayon::prelude::*;
 pub mod controls;
 #[path = "events.rs"]
 pub mod events;
+#[path = "guardian.rs"]
+pub mod guardian;
 #[path = "scout.rs"]
 pub mod scout;
 const M: f32 = 1. / 0.0254;
+const BODY_HEIGHTS: [f32; 7] = [0.08, 0.5, 1.0, 1.5, 1.8, 2.1, 2.45];
+const BODY_OFFSETS: [f32; 5] = [-0.65, -0.33, 0., 0.33, 0.65];
 #[derive(Serialize, Deserialize)]
 struct Candidate {
     tick: u32,
@@ -933,8 +937,8 @@ fn second_guardian_can_extend_into_the_view_without_a_body_ray() {
         let y = 720. + 960. * q.dot(down) / z;
         (z > 8. && (0.0..2560.).contains(&x) && (0.0..1440.).contains(&y)).then_some([x, y, z / M])
     };
-    for dz in [0.08, 0.5, 1.0, 1.5, 1.8, 2.1, 2.45] {
-        for dx in [-0.65, -0.33, 0., 0.33, 0.65] {
+    for dz in BODY_HEIGHTS {
+        for dx in BODY_OFFSETS {
             assert!(proj(base + (Vec3::Z * dz + right * dx) * M * 3.1).is_none());
         }
     }
@@ -983,8 +987,8 @@ fn hands_can_enter_when_the_neighbouring_tower_is_offscreen() {
         let y = 720. + 960. * v.dot(down) / z;
         (z > 8. && (0.0..2560.).contains(&x) && (0.0..1440.).contains(&y)).then_some([x, y, z / M])
     };
-    for dz in [0.08, 0.5, 1.0, 1.5, 1.8, 2.1, 2.45] {
-        for dx in [-0.65, -0.33, 0., 0.33, 0.65] {
+    for dz in BODY_HEIGHTS {
+        for dx in BODY_OFFSETS {
             assert!(project(base + (Vec3::Z * dz + right * dx) * M * 3.1).is_none());
         }
     }
@@ -994,6 +998,28 @@ fn hands_can_enter_when_the_neighbouring_tower_is_offscreen() {
     assert!(p[0] < 240. && p[1] > 980.);
     assert!(hand_probe(kind, base, |_| None).is_none());
     assert!(hand_probe("unknown", base, project).is_none());
+}
+
+impl View {
+    fn project(&self, p: Vec3, width: u32, height: u32) -> Option<[f32; 3]> {
+        let q = p - self.eye;
+        let z = q.dot(self.dir);
+        if z < 8. {
+            return None;
+        }
+        let lens = width as f32 * 0.375;
+        Some([
+            width as f32 * 0.5 + lens * q.dot(self.right) / z,
+            height as f32 * 0.5 + lens * q.dot(self.down) / z,
+            z / M,
+        ])
+    }
+}
+fn recorded_view(pose: [f64; 6]) -> View {
+    fly_view(
+        [pose[0] as f32, pose[1] as f32, pose[2] as f32],
+        [pose[3] as f32, pose[4] as f32],
+    )
 }
 
 // Isolation checks may reject a view the instant a secondary ray clears.
@@ -1007,21 +1033,10 @@ fn inspect_candidates(
     height: u32,
     isolated: bool,
 ) -> Vec<Projected> {
-    let (dir, right, down) = axes([pose[3] as f32, pose[4] as f32]);
-    let eye = Vec3::new(pose[0] as f32, pose[1] as f32, pose[2] as f32);
-    let proj = |p: Vec3| -> Option<[f32; 3]> {
-        let q = p - eye;
-        let z = q.dot(dir);
-        if z < 8. {
-            return None;
-        }
-        let lens = width as f32 * 0.375;
-        Some([
-            width as f32 * 0.5 + lens * q.dot(right) / z,
-            height as f32 * 0.5 + lens * q.dot(down) / z,
-            z / M,
-        ])
-    };
+    let view = recorded_view(pose);
+    let eye = view.eye;
+    let right = view.right;
+    let proj = |p| view.project(p, width, height);
     if isolated && !lens_risks(frame, eye.to_array(), target).is_empty() {
         return Vec::new();
     }
@@ -1039,8 +1054,8 @@ fn inspect_candidates(
         let mut n = 0;
         let mut mask = 0;
         let mut center = proj(base + Vec3::Z * M * scale);
-        for z in [0.08, 0.5, 1.0, 1.5, 1.8, 2.1, 2.45] {
-            for dx in [-0.65, -0.33, 0., 0.33, 0.65] {
+        for z in BODY_HEIGHTS {
+            for dx in BODY_OFFSETS {
                 let p = base + (Vec3::Z * z + right * dx) * M * scale;
                 let Some(xyz) = proj(p) else {
                     continue;

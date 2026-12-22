@@ -283,6 +283,14 @@ Rebuild old indexes into a fresh directory before scouting, checking a queue or 
 
 For existing reviews, run `recheck` and use `--require-active-play` during export and statistics. The latter checks each recorded hero label against the pawn, hero, team and model at the actual tick while reading the original for victory boundaries. See `verified_hero_models` in the report. A matching handle cannot prove the normal form was present at the beginning, show what was visible, detect every material change, or certify box edges. Visual review still applies.
 
+### Check lane Guardian color
+
+With `review --npcs`, inspect `guardian_cues` in each frame of `evidence.json`. A lane Guardian can have all 35 rays clear and still appear nearly black under blue light. Inspect the visible armor at the actual export size. If its team is unclear, hold the entire frame.
+
+ReplayLab projects three small regions 1.8, 2.7 and 3.6 metres above the recorded origin. It samples the same 320 and 640 pixel images as export, excluding padding. Each half-open `rect` uses coordinates in the padded square. The radius is the projected width of 25 cm rounded down. A radius below one pixel or a patch crossing the viewport makes the reading unavailable. Each patch reports its median red value minus blue, computed per pixel.
+
+At least two of the three medians must reach +16 for a warm reading or -16 for a cool reading, with no strong opposite patch. This is a review heuristic. `check_color` warns when a reading is weak, mixed, unavailable or inconsistent with the recorded side, or when the body probes are incomplete. Even a consistent reading can come from scenery or an effect. Only the reviewer can mark `visible_team_confirmed`. These measurements never supply a box or approve a frame. Base Guardians and other NPCs have different visual cues and are outside this check.
+
 ## Review and export
 
     & $lab review index-dir pending draft --npcs --locations sites.json --split val

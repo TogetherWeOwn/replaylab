@@ -426,7 +426,27 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
             )
         });
         let enclosure = map.enclosure([pose[0] as f32, pose[1] as f32, pose[2] as f32]);
-        traces.push(json!({"active_play":play.contains(tick),"camera_surfaces":enclosure,"pickup_candidates":pickups,"check_respawn":transitioning,"close_actors":lens_risks,"no_health_signal":no_health_signal,"out_of_stream":inactive,"frame_sha256":digest,"path":path,"tick":tick,"queue_row":data["queue_row"],"geometry_only":candidates,"dimensions":[w,h],"target":target,"pose":pose,"from":from,"engine":engine}));
+        let guardian_cues = if a.npcs {
+            plan::guardian::inspect(&path, frame, pose, &candidates)?
+        } else {
+            Vec::new()
+        };
+        for reading in guardian_cues.iter().filter(|row| row.check_color) {
+            println!(
+                "Inspect Guardian color at tick {tick}, actor {}, {} px. See guardian_cues in evidence.json",
+                reading.id, reading.size
+            );
+        }
+        traces.push(json!({
+            "guardian_cues": guardian_cues, "active_play": play.contains(tick),
+            "camera_surfaces": enclosure, "pickup_candidates": pickups,
+            "check_respawn": transitioning, "close_actors": lens_risks,
+            "no_health_signal": no_health_signal, "out_of_stream": inactive,
+            "frame_sha256": digest, "path": path, "tick": tick,
+            "queue_row": data["queue_row"], "geometry_only": candidates,
+            "dimensions": [w,h], "target": target, "pose": pose, "from": from,
+            "engine": engine
+        }));
         projections.push((w, candidates, enclosure.suspect));
     }
     ensure!(!expected.is_empty(), "No fly captures");
