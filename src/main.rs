@@ -103,6 +103,9 @@ enum Action {
     },
     Export {
         manifest: PathBuf,
+        /// Treat the first argument as an ordered JSON list of manifests. Paths are relative to that list.
+        #[arg(long)]
+        manifest_list: bool,
         out: PathBuf,
         #[arg(long, default_value_t = 640)]
         size: u32,
@@ -196,6 +199,7 @@ fn main() -> Result<()> {
         Action::Pairs { frames, clean, out } => dataset::pairs(&frames, &clean, &out)?,
         Action::Export {
             manifest,
+            manifest_list,
             out,
             size,
             pool_heroes,
@@ -204,6 +208,11 @@ fn main() -> Result<()> {
             let mut r = roster::Roster::current(&dir)?;
             r.pin(&dir, None)?;
             report.roster = Some(r);
+            let manifest = if manifest_list {
+                dataset::expand_list(&manifest, &mut report.add)?
+            } else {
+                manifest
+            };
             dataset::export(&manifest, &out, size, pool_heroes, &report)?
         }
         Action::PinClasses { seed } => {

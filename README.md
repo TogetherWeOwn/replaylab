@@ -186,6 +186,14 @@ Use the appropriate split and a fresh destination every time. Keep every view of
 * Use `not_visible` with null bounds only after checking the scene. The `stone_form` exception is exclusive to Ivy. A positive health value can survive after the entity leaves the replay stream. Never infer an object from a stale record, nor mark an uncertain frame empty.
 * Set `verified_full_frame` and list the actual `reviewed_sizes`, such as [320, 640], only after all objects are resolved. Leave any uncertain frame on hold. The proposal command can compare a later fixed-camera background, but a proposal cannot approve a box. A manual decision records the reviewer’s judgment. Use independent checks for accuracy.
 
+For many reviewed batches, save an ordered UTF-8 JSON array of manifest paths as `sources.json`. Use a file list to avoid command-line length limits. Relative names start in the directory containing the list. Only include reviewed batches you chose. Leave out superseded reviews and research views.
+
+    ["round-01/reviewed.json", "round-02/reviewed.json"]
+
+    & $lab export sources.json review640 --manifest-list --npcs --size 640 --preview --stats --require-clock-proof
+
+This uses the same exporter and checks as separate `--add` options. Extra options are appended after the list. A missing, empty or repeated manifest path stops the export. Keep the list beside your original evidence.
+
 ## Inspection without training
 
 For a replay-only verification set, add `--require-clock-proof` to both `export` and `stats`. Export checks the pending capture receipt against the approved review, source image, replay, clocks and camera. The statistics command validates the stored record. Keep the original files for a full re-export. This mode rejects manually entered clocks and synthetic frames. In mixed diagnostics, review the separate clock counts in the per-class rows and the overall capture sources before interpreting totals. The CSV and JSON also show the number of additional clock-verified training images and matches needed per class. These counts ignore manual-only captures and renders even in a mixed export.

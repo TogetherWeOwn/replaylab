@@ -22,6 +22,64 @@ impl SourceRef {
         })
     }
 }
+/// Resolve a long, explicitly selected list without scanning unrelated
+/// scratch directories. Relative paths start at the JSON file.
+pub(crate) fn expand_list(path: &Path, add: &mut Vec<PathBuf>) -> Result<PathBuf> {
+    let bytes = fs::read(path)?;
+    let names: Vec<PathBuf> =
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+            .context("Expected a JSON array of manifest paths")?;
+    ensure!(!names.is_empty(), "Empty manifest list");
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut paths = Vec::new();
+    let mut seen = Set::new();
+    for file in names
+        .into_iter()
+        .map(|name| dir.join(name))
+        .chain(add.iter().cloned())
+    {
+        let p = file
+            .canonicalize()
+            .with_context(|| format!("Missing manifest {}", file.display()))?;
+        ensure!(
+            p.is_file() && seen.insert(p.clone()),
+            "Expected a distinct manifest file {}",
+            file.display()
+        );
+        paths.push(p);
+    }
+    let mut files = paths.into_iter();
+    let first = files.next().context("Missing first manifest")?;
+    *add = files.collect();
+    Ok(first)
+}
+#[test]
+fn expand_lists_relative_to_the_list_and_keep_explicit_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let p = dir.path().join("list.json");
+    let a = dir.path().join("a space.json");
+    let b = dir.path().join("b.json");
+    let c = dir.path().join("c.json");
+    for f in [&a, &b, &c] {
+        fs::write(f, "{}")?;
+    }
+    fs::write(&p, "\u{feff}[\"b.json\",\"a space.json\"]")?;
+    let mut more = vec![c.clone()];
+    assert_eq!(expand_list(&p, &mut more)?, b.canonicalize()?);
+    assert_eq!(more, vec![a.canonicalize()?, c.canonicalize()?]);
+    assert!(expand_list(&p, &mut vec![b]).is_err());
+    for bad in [
+        "[]",
+        "{}",
+        r#"["."]"#,
+        r#"["b.json","./b.json"]"#,
+        r#"["missing"]"#,
+    ] {
+        fs::write(&p, bad)?;
+        assert!(expand_list(&p, &mut vec![]).is_err());
+    }
+    Ok(())
+}
 fn source_classes(b: &Batch) -> Result<()> {
     let names = mapping(&b.classes)?;
     ensure!(
