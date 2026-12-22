@@ -53,7 +53,7 @@ pub fn color(name: &str) -> [u8; 3] {
         "summon_familiar" => return [203, 255, 159],
         "summon_leech" => return [213, 91, 157],
         "summon_queen" => return [242, 182, 251],
-        "summon_rat" => return [199, 193, 111],
+        "rat" => return [199, 193, 111],
         "summon_skeleton" => return [241, 232, 174],
         "summon_turret" => return [142, 239, 235],
         _ => (),

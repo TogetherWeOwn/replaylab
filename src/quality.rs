@@ -423,6 +423,9 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
         {
             flags.push("missing_source_side");
         }
+        if name == "rat" && !train.by_source_team.contains_key("neutral") {
+            flags.push("missing_neutral_source");
+        }
         if train.instances == 0 {
             flags.push("no_train");
         }

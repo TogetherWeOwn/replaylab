@@ -395,6 +395,50 @@ mod tests {
         assert_eq!(display("trooper_medic_sapphire"), "Sapphire Medic");
     }
 }
+// A shared model is a warning that two names may be visually identical.
+// Guardians are the one documented exception. A visible team material and
+// a separate confirmation at each reviewed size are required there.
+fn appearance_family(role: &str) -> &str {
+    match visual(role) {
+        "guardian_amber" | "guardian_sapphire" => "guardian",
+        v => v,
+    }
+}
+fn check_models<'a>(units: impl Iterator<Item = &'a Unit>) -> Result<()> {
+    let mut identities = Map::new();
+    for unit in units.filter(|u| u.in_stream) {
+        if let (Some(model), Some(role)) = (unit.model.as_ref(), unit.class.as_deref()) {
+            let family = appearance_family(role);
+            if let Some(other) = identities.insert(model, family) {
+                ensure!(
+                    other == family,
+                    "One model maps to different visual roles {other} and {family}. Review the role mapping before using this index"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn shared_model_requires_one_visual_identity_or_documented_materials() {
+    let mk = |role: &str| Unit {
+        in_stream: true,
+        token: None,
+        model: Some("same".into()),
+        definition: None,
+        class: Some(role.into()),
+        reason: None,
+    };
+    for (a, b, ok) in [
+        ("guardian_amber", "guardian_sapphire", true),
+        ("neutral_rat", "summon_rat_amber", true),
+        ("walker_amber", "walker_sapphire", true),
+        ("neutral_bookmoth", "neutral_library_watcher", false),
+        ("trooper_medic_sapphire", "trooper_medic_amber", false),
+    ] {
+        assert_eq!(check_models([mk(a), mk(b)].iter()).is_ok(), ok);
+    }
+}
 impl Catalog {
     pub fn verify(&self, index: &replay::Index, report: &Path) -> Result<()> {
         ensure!(
@@ -424,7 +468,13 @@ impl Catalog {
             self.report(index) == read::<serde_json::Value>(report)?,
             "Unit source or summary changed"
         );
-        Ok(())
+        check_models(
+            index
+                .frames
+                .iter()
+                .flat_map(|f| &f.actors)
+                .filter_map(|a| a.unit.as_ref()),
+        )
     }
 }
 #[test]
@@ -609,10 +659,18 @@ pub fn shared(role: &str) -> bool {
             | "summon_familiar"
             | "summon_bishop"
             | "summon_queen"
-            | "summon_rat"
+            | "rat"
     )
 }
 pub fn visual(source: &str) -> &str {
+    // All three source roles can render the very same ratking_minion.
+    // Preserve their relationship outside the image class.
+    if matches!(
+        source,
+        "neutral_rat" | "summon_rat" | "summon_rat_amber" | "summon_rat_sapphire"
+    ) {
+        return "rat";
+    }
     match source.rsplit_once('_') {
         Some((role, "amber" | "sapphire")) if shared(role) => role,
         _ => source,
@@ -638,6 +696,9 @@ pub fn source_matches(source: &str, team: Option<u32>) -> bool {
     }
 }
 pub fn validate_team(class: &str, team: Option<u32>) -> bool {
+    if class == "rat" {
+        return matches!(team, Some(0 | 2 | 3 | 4));
+    }
     if shared(class) {
         return matches!(team, Some(2 | 3));
     }
@@ -661,6 +722,24 @@ impl Catalog {
     }
 }
 #[test]
+fn same_rat_model_across_neutral_and_summoned_sources() {
+    for (key, t) in [
+        ("neutral_rat", 4),
+        ("neutral_rat", 0),
+        ("summon_rat_amber", 2),
+        ("summon_rat_sapphire", 3),
+    ] {
+        assert_eq!(visual(key), "rat");
+        assert!(source_matches(key, Some(t)));
+        assert!(validate_team(visual(key), Some(t)));
+        assert!(!validate_team(key, Some(t)));
+    }
+    assert!(!validate_team("rat", None));
+    assert!(!validate_team("rat", Some(1)));
+    assert!(!source_matches("neutral_rat", Some(3)));
+    assert!(!source_matches("summon_rat_sapphire", Some(4)));
+}
+#[test]
 fn team_identity_does_not_create_hidden_classes() {
     for k in [
         "walker",
@@ -671,7 +750,6 @@ fn team_identity_does_not_create_hidden_classes() {
         "summon_queen",
         "summon_skeleton",
         "summon_familiar",
-        "summon_rat",
     ] {
         for (t, s) in [(2, "amber"), (3, "sapphire")] {
             let original = format!("{k}_{s}");

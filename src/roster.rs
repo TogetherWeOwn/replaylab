@@ -160,7 +160,7 @@ impl Roster {
             self.names.insert(n.clone(), npc::display(n));
         }
         initial.extend(keys);
-        self.pin_scope(home, None, "visual-unit-v1", initial)
+        self.pin_scope(home, None, "visual-unit-v2", initial)
     }
     fn pin_scope(
         &mut self,
