@@ -2,6 +2,8 @@
 pub mod lineup;
 #[path = "remeasure.rs"]
 pub mod remeasure;
+#[path = "similar.rs"]
+pub mod similar;
 use crate::{
     dataset::Item,
     preview::{self, Label},

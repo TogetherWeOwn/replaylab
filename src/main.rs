@@ -81,6 +81,8 @@ enum Action {
     Lineup(quality::lineup::Lineup),
     /// Redraw whole frames without seeing the approved boxes and compare annotations.
     Remeasure(quality::remeasure::Remeasure),
+    /// Find repeated-looking scenes and box crops across train and validation.
+    Similar(quality::similar::Similar),
     /// Require explicit whole-frame review of verified fly captures.
     Review(review::Review),
     Pairs {
@@ -237,6 +239,7 @@ fn main() -> Result<()> {
         Action::Controls(a) => plan::controls::run(&dir, a)?,
         Action::Lineup(a) => quality::lineup::run(a)?,
         Action::Remeasure(a) => quality::remeasure::run(a)?,
+        Action::Similar(a) => quality::similar::run(a)?,
         Action::Capture(c) => capture::capture(c)?,
         Action::Readout(a) => readout::run(a)?,
         Action::VerifyFrames(a) => proof::run(a)?,

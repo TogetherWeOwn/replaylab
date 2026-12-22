@@ -28,6 +28,15 @@ pub struct Scout {
     /// Vary the actual camera angle so subjects appear away from screen center.
     #[arg(long)]
     pub varied: bool,
+    /// Set field angle above the subject in whole degrees before off-center aiming. Changes the camera location.
+    #[arg(long,allow_negative_numbers=true,value_parser=clap::value_parser!(i32).range(-45..=65))]
+    pub elevation: Option<i32>,
+    /// Lower bound on depth along the final camera axis in metres.
+    #[arg(long, default_value_t = 0.)]
+    pub min_depth_m: f32,
+    /// Optional upper bound on depth. No fallback to a different scale.
+    #[arg(long)]
+    pub max_depth_m: Option<f32>,
     /// Search this many angles for each actor.
     #[arg(long, default_value_t = 8)]
     pub fly: u32,
@@ -146,7 +155,36 @@ fn camera_regions_cover_the_frame_without_padding() {
 fn fresh(used: &[u32], t: u32) -> bool {
     used.iter().all(|v| t.abs_diff(*v) >= 640)
 }
+fn depth_range(min: f32, max: Option<f32>) -> Result<std::ops::RangeInclusive<f32>> {
+    ensure!(
+        min.is_finite() && min >= 0. && max.is_none_or(|v| v.is_finite() && v > 0. && v >= min),
+        "Specify a valid camera depth range"
+    );
+    Ok(min..=max.unwrap_or(f32::MAX))
+}
+#[test]
+fn restrict_camera_depth_before_scheduling() -> Result<()> {
+    for pair in [
+        (f32::NAN, None),
+        (0., Some(f32::INFINITY)),
+        (7., Some(6.)),
+        (-1., Some(1.)),
+        (0., Some(0.)),
+    ] {
+        assert!(depth_range(pair.0, pair.1).is_err());
+    }
+    let test = depth_range(8., Some(32.))?;
+    assert!(
+        !test.contains(&7.9) && test.contains(&8.) && test.contains(&32.) && !test.contains(&32.1)
+    );
+    Ok(())
+}
 pub fn run(home: &Path, a: Scout) -> Result<()> {
+    let depth = depth_range(a.min_depth_m, a.max_depth_m)?;
+    let pattern = Pattern {
+        varied: a.varied,
+        elevation: a.elevation,
+    };
     ensure!(
         !a.out.exists()
             && a.limit > 0
@@ -243,7 +281,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
             })
             .flat_map_iter(|f| {
                 let m = &map;
-                frame(m, &idx, f, hero, a.fly, unit, a.varied)
+                frame(m, &idx, f, hero, a.fly, unit, pattern)
                     .into_iter()
                     .filter(|r| {
                         (r.identity == *key || npc::visual(&r.identity) == key)
@@ -273,7 +311,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         let mut options: Vec<_> = candidates
             .into_par_iter()
             .filter_map(|(f, r)| rank(&map, f, r, a.isolated))
-            .filter(|r| !a.isolated || r.other_candidates == 0)
+            .filter(|r| (!a.isolated || r.other_candidates == 0) && depth.contains(&r.distance_m))
             .collect();
         options.sort_by_key(|r| {
             (
@@ -345,7 +383,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         &a.out,
         &json!({"source":source,"match_id":idx.match_id,"demo":idx.demo,
        "index_sha256":install::sha(&a.index.join("index.json"))?,"status":"pending","rows":rows,
-       "no_view":empty,"requested":keys,"planned_center_grid":grid,"varied":a.varied,"isolated":a.isolated,"require_clock_proof":a.require_clock_proof,"exclude_ticks":used}),
+       "no_view":empty,"requested":keys,"planned_center_grid":grid,"elevation":a.elevation,"min_depth_m":a.min_depth_m,"max_depth_m":a.max_depth_m,"varied":a.varied,"isolated":a.isolated,"require_clock_proof":a.require_clock_proof,"exclude_ticks":used}),
     )
 }
 /// Choose an isolated NPC for a mixed collection round. The caller has
@@ -376,7 +414,18 @@ pub(crate) fn isolated_unit(
     // Bound the traces even for a structure present throughout the round.
     // find_map_first preserves the serial result across thread counts.
     let best = frames.into_par_iter().take(16).find_map_first(|f| {
-        let mut candidates = frame(map, idx, f, None, 12, Some(key), varied);
+        let mut candidates = frame(
+            map,
+            idx,
+            f,
+            None,
+            12,
+            Some(key),
+            Pattern {
+                varied,
+                ..Default::default()
+            },
+        );
         candidates.retain(|c| {
             c.mode == "fly"
                 && c.clear == 15

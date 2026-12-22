@@ -215,6 +215,46 @@ fn submit_allowed(prior: &[Input], cap: &Input, expected: usize, max: usize) -> 
     );
     Ok(())
 }
+// A noisy long step may leave a UI message between the pause and getpos.
+// Offer a second, mutually exclusive route with a short last step. Only
+// start it from the original verified pause. Both routes require the same
+// exact end clocks, position, angles and continuity evidence.
+fn arrival(command: &str, from: u32, ticks: u32) -> Result<Value> {
+    ensure!((128..=5500).contains(&ticks), "Invalid step count");
+    let prefix = command
+        .strip_suffix(&format!("; demo_step_tick {ticks}"))
+        .context("Step disagreement")?;
+    let head = ticks - 4;
+    let first = format!("{prefix}; demo_step_tick {head}");
+    Ok(
+        json!({"stage":"arrived","from":from,"commands":[command,"getpos"],"ticks":ticks,"console":true,
+       "short_finish":{"commands":[first,"demo_step_tick 4","getpos"],"ticks":[head,4]}}),
+    )
+}
+#[test]
+fn short_finish_has_the_same_end_and_never_uses_queue_text() -> Result<()> {
+    for ticks in [128u32, 269, 4555, 5500] {
+        let start = readout::Reading {
+            engine: 5500,
+            tick: 3500,
+            pose: None,
+        };
+        let row = json!({"mode":"fly","position":[8.,10.,20.],"angles":[9.,-21.],"tick":3500+ticks,"engine":5500+ticks,"command":"never copy this","clear":15,"pre_roll":3500+ticks-128});
+        let full = start.step(&row)?;
+        let plan = arrival(&full, start.tick, ticks)?;
+        assert_eq!(plan["commands"][0], full);
+        assert_eq!(
+            plan["short_finish"]["commands"][0],
+            format!(
+                "spec_goto 8.000 10.000 20.000 9.000 -21.000; demo_step_tick {}",
+                ticks - 4
+            )
+        );
+        assert_eq!(plan["short_finish"]["ticks"], json!([ticks - 4, 4]));
+        assert!(arrival(&full, start.tick, ticks - 1).is_err());
+    }
+    Ok(())
+}
 fn phase(row: &Value, chunk: &[Input], reference: &Input) -> Result<Value> {
     let dst: u32 = serde_json::from_value(row["tick"].clone())?;
     if chunk.is_empty() {
@@ -236,9 +276,7 @@ fn phase(row: &Value, chunk: &[Input], reference: &Input) -> Result<Value> {
     let ticks = dst - observed.tick;
     ensure!(ticks <= 5500, "Seek too far back. Retry the pre-roll");
     if chunk.len() == 1 {
-        return Ok(
-            json!({"stage":"arrived","from":observed.tick,"commands":[command,"getpos"],"ticks":ticks,"console":true}),
-        );
+        return arrival(&command, observed.tick, ticks);
     }
     let console = pixels(1)?;
     let end = digits.observe(&console)?;

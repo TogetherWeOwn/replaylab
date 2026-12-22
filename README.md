@@ -123,6 +123,8 @@ The commands below illustrate one shot. Verify the match number against the repl
 
 Each response gives the step, console state and numeric commands for the next local capture. Wait for the seek to settle before pausing and stepping. At the arrival stage let playback run through the requested ticks before entering `getpos`. Use the clean frame only after closing the console without moving. A rejected input does not advance the step. Run `next` without an image to resume. After a successful step do not resend a previous relative step command. If the replay moved independently or a message interrupted the console, use `next round-a --retry-in round-b` during an incomplete shot. It retains all completed steps in a fresh folder, leaves the earlier attempt intact and starts the interrupted shot with a new seek. Confirm the paused match again before sending any command.
 
+If long steps repeatedly produce extra console messages, use `short_finish.commands` in place of `commands` from a new verified pause. Use one route per attempt. Let the first command finish, advance the last four ticks separately, then request the pose. The two subdivisions add up to the exact original count. Never send a second advance from an uncertain position. Discard console observations containing unrelated output after the pause. The clock, camera and continuity requirements are identical for both routes.
+
 For a repeatedly unusable shot, hold just that queue row. First read the current row from `next`. Supply it explicitly, even for the first shot. The reason is one of `timing`, `pose`, `scene`, `obstruction` or `interrupted`. The example assumes row 4 is currently pending.
 
     & $lab next round-a --hold-in round-c --held-row 4 --reason scene
@@ -186,6 +188,10 @@ Use the same `--require-clock-proof` switch with `collect`, `fetch --fill-from` 
 
 A normal export has no preview directory. Use `--preview` to draw copies in `previews/<split>`. The renderer reads the written YOLO text, then draws a class-specific color, readable class name and bounding box. Keep these copies outside every image list. The only image roots in data.yaml are under images. The names in classes.json and data.yaml are the stable keys. The local YAML contains the absolute export path.
 
+Use `--elevation` to change the physical camera position before aiming, in whole degrees from -45 through 65. Positive values look down. Use `--min-depth-m` and `--max-depth-m` to restrict the planned subject depth in metres along the final camera axis. The off-axis angle, occlusion and animation still affect apparent size. An impossible range produces no eligible views. These options are for targeted scout rounds, for example after finding near-identical views.
+
+    & $lab scout index-dir overhead.json --class neutral_barrel_01 --elevation 40 --min-depth-m 5 --varied --isolated --limit 3
+
 Scout prefers less common positions when several camera views meet the same visibility checks with `--varied`. Its `planned_center_grid` counts estimated aim points. The report below uses the observed box centers. Check both because an offset pose can change occlusion or cut off the subject.
 
 Check the nine `center_grid` counts for each class and split. Each box contributes once by the center of the box in the original viewport. The cells run across each row from top left to bottom right. The CSV gives each cell its own column. `touches_edge` counts boxes touching any source edge once. `only_center_third` flags a training class seen exclusively in the middle cell. Counts can look balanced while a camera bias remains. Check the mix of distances, viewpoints, effects, and cover against real player views as well.
@@ -231,6 +237,16 @@ The exported PNGs are shuffled with a seed and sampled across source groups. Thi
     sample3,unclear,,,,
 
 Replace the example IDs with the sample IDs already in the sheet. The grader rechecks the export, selected frames and saved review settings. It matches boxes one to one with an intersection over union of at least 0.90 by default. Choose a different `--min-iou` when creating a review. The stored setting applies when scoring. With class keys, a pair also has to agree on class. Inspect both annotations if there is any unmatched box on either side. An edge disagreement can produce two unmatched boxes. The two versions can both be wrong. Inspect the original at native resolution, especially thin weapons, crowns, flames, motion trails and objects behind walls. If there is still doubt, hold that whole frame for re-export. The grader never edits labels or authorizes automatic acceptance.
+
+### Check for visually repeated scenes and objects
+
+    & $lab similar review640 overlap-check --require-clock-proof --preview
+
+The command verifies the export, including its labels and split assignments, before comparing train and validation images. It omits test images from similarity selection. It compares unpadded scenes with scenes, and actual exported YOLO crops with crops from other images, across and within classes. It includes empty frames. The optional paired images show clean pixels without caption or outline.
+
+The two gates default to a mean absolute difference of at most 9 RGB levels at 16 by 16 and at most 18 changed bits of a 64-bit horizontal difference hash on luminance. Adjust with `--max-mae` and `--max-bits`. Search bounds are conservative. The exact gates still run on candidate pairs. These settings are diagnostics and can miss pose changes, motion, lighting differences, and nearly identical shapes with different backgrounds. Dark or low-detail crops can be false matches.
+
+Read similar.json before deciding which scenes to keep. Counts include all qualifying pairs, even if an image occurs many times. The report retains up to 48 examples per section by default, configurable with `--limit`. Pairs that cross splits come first, then disagreements in class lists, then closest RGB matches. An intentional occupied and empty camera comparison can appear here. A visually static objective can recur even in separate recordings. Keep source groups intact, inspect any conflicting crops at native size, and rerun after excluding or replacing a whole scene. The command never changes assignments or labels.
 
 ## Continue in bounded rounds
 

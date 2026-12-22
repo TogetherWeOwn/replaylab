@@ -398,6 +398,36 @@ fn point_test(map: &Map, f: &Frame, v: &View, a: &Actor, id: &str) -> Option<Can
         pre_roll: f.tick.saturating_sub(128).max(1),
     })
 }
+#[derive(Clone, Copy, Default)]
+struct Pattern {
+    varied: bool,
+    elevation: Option<i32>,
+}
+impl Pattern {
+    fn pitch(self, definition: &str, i: u32) -> f32 {
+        self.elevation
+            .map(|v| v as f32)
+            .unwrap_or_else(|| incline(definition, i))
+    }
+}
+#[test]
+fn elevation_changes_the_eye_without_changing_the_default() {
+    let elevated = Pattern {
+        varied: true,
+        elevation: Some(50),
+    };
+    for i in 0..8 {
+        assert_eq!(
+            Pattern::default().pitch("trooper_normal", i),
+            incline("trooper_normal", i)
+        );
+        let p = elevated.pitch("neutral_barrel_01_weak", i);
+        let eye = -axes([p, 317.]).0 * 5.;
+        assert!(eye.z > 3.8 && eye.z < 3.9);
+        let offset = varied_look([p, 317.], 8, 6280, 3529, i);
+        assert!(offset[0].abs() < 88.);
+    }
+}
 fn frame(
     map: &Map,
     index: &Index,
@@ -405,7 +435,7 @@ fn frame(
     filter: Option<u32>,
     fly: u32,
     unit_filter: Option<&str>,
-    varied: bool,
+    pattern: Pattern,
 ) -> Vec<Candidate> {
     let Some(now) = index.seconds(f) else {
         return vec![];
@@ -480,7 +510,10 @@ fn frame(
             .unwrap_or_else(|| pivot_height(a));
         let pivot = Vec3::from(a.pos) + Vec3::Z * aim * M;
         for i in 0..fly {
-            let angles = [incline(subject(a), i), fly_yaw(f.tick ^ a.entity, i, fly)];
+            let angles = [
+                pattern.pitch(subject(a), i),
+                fly_yaw(f.tick ^ a.entity, i, fly),
+            ];
             let eye = pivot
                 - axes(angles).0
                     * if let Some((_, distance)) = profile {
@@ -495,7 +528,7 @@ fn frame(
             if map.trace(pivot, eye).wall.is_some() {
                 continue;
             }
-            let angles = if varied {
+            let angles = if pattern.varied {
                 varied_look(angles, index.match_id, f.tick, a.entity, i)
             } else {
                 angles
@@ -573,7 +606,7 @@ pub fn run(
     let rows: Vec<_> = idx
         .frames
         .par_iter()
-        .flat_map_iter(|f| frame(&map, &idx, f, hero, fly, unit, false))
+        .flat_map_iter(|f| frame(&map, &idx, f, hero, fly, unit, Pattern::default()))
         .collect();
     let mut rows = rows;
     rows.sort_by_key(|r| (r.tick, r.viewer, r.target, r.angles[1].to_bits()));
@@ -805,7 +838,18 @@ pub(crate) fn isolated(
     if f.tick < 1920 {
         return None;
     }
-    let mut candidates = frame(map, idx, f, Some(hero), views, None, varied);
+    let mut candidates = frame(
+        map,
+        idx,
+        f,
+        Some(hero),
+        views,
+        None,
+        Pattern {
+            varied,
+            ..Default::default()
+        },
+    );
     candidates.retain(|c| {
         c.viewer.is_none() && c.clear == 15 && c.foreground == 0 && c.mask == 0 && c.pre_roll > 1
     });
