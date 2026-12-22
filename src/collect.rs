@@ -84,6 +84,45 @@ struct Library {
     available: Set<u32>,
     units: Set<String>,
     index_dir: PathBuf,
+    index_sha256: String,
+    enriched: bool,
+}
+impl Library {
+    // Older indexes can lack active match boundaries or appearance history.
+    // Bind later checks to the exact data used by the planner. Never replace
+    // the downloaded index or its receipt.
+    fn review_index(
+        &self,
+        stage: &Path,
+        dest: &Path,
+        registry: &npc::Catalog,
+    ) -> Result<(PathBuf, String)> {
+        ensure!(
+            install::sha(&self.index_dir.join("index.json"))? == self.index_sha256,
+            "Index changed during collection"
+        );
+        ensure!(
+            !self.index.needs_hero_models(),
+            "Incomplete hero model history"
+        );
+        self.index.active()?;
+        if !self.enriched {
+            registry.verify(&self.index, &self.index_dir.join("npcs.json"))?;
+            return Ok((
+                std::path::absolute(&self.index_dir)?,
+                self.index_sha256.clone(),
+            ));
+        }
+        let name = format!("review-index-{}", self.index.match_id);
+        let dir = stage.join(&name);
+        fs::create_dir(&dir)?;
+        let p = dir.join("index.json");
+        write(&p, &self.index)?;
+        let npcs = dir.join("npcs.json");
+        fs::copy(self.index_dir.join("npcs.json"), &npcs)?;
+        registry.verify(&self.index, &npcs)?;
+        Ok((std::path::absolute(dest)?.join(name), install::sha(&p)?))
+    }
 }
 fn load(
     path: &Path,
@@ -122,8 +161,10 @@ fn load(
     if let Some(other) = alternate {
         index_dir = other.clone();
     }
+    let index_sha256 = install::sha(&index_dir.join("index.json"))?;
     let mut index: replay::Index = read(&index_dir.join("index.json"))?;
-    if index.play.is_none() || index.needs_hero_models() {
+    let enriched = index.play.is_none() || index.needs_hero_models();
+    if enriched {
         let (play, models) = replay::play::with_models(&rec, meta.match_id, source.client)?;
         index.play = Some(play);
         models.fill(&mut index.frames);
@@ -172,6 +213,8 @@ fn load(
         path: path.to_owned(),
         units,
         index_dir,
+        index_sha256,
+        enriched,
         index,
         available,
     }))
@@ -733,12 +776,18 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
             .unwrap();
         let name = format!("{mid}.json");
         let p = tmp.path().join(&name);
-        write(
-            &p,
-            &json!({"source":source,"match_id":mid,"demo":rec.index.demo,"status":"pending","varied":a.varied,"rows":rows}),
-        )?;
+        let mut queue = json!({"source":source,"match_id":mid,"demo":rec.index.demo,"status":"pending","varied":a.varied,"rows":rows});
+        let mut index = rec.index_dir.clone();
+        if let Some(cat) = &registry {
+            let (path, sha) = rec.review_index(tmp.path(), &a.out, cat)?;
+            index = path;
+            queue["index_sha256"] = json!(sha);
+            queue["isolated"] = json!(true);
+            queue["pair"] = json!(false);
+        }
+        write(&p, &queue)?;
         let file = rec.path.join(format!("{mid}.dem"));
-        queues.push(json!({"queue":name,"queue_sha256":install::sha(&p)?,"rows":rows.len(),"match_id":mid,"replay":file,"index":rec.index_dir}));
+        queues.push(json!({"queue":name,"queue_sha256":install::sha(&p)?,"rows":rows.len(),"match_id":mid,"replay":file,"index":index}));
     }
     ensure!(
         install::identity()?.1 == source,

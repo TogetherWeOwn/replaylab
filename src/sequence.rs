@@ -20,7 +20,7 @@ pub struct Sequence {
     /// Explicit queue offsets, in the order to visit.
     #[arg(long, value_delimiter = ',', required = true)]
     pub rows: Vec<usize>,
-    /// Check selected scout views or reproduce an events queue using its index and the current map.
+    /// Check scout or joint collection views, or reproduce an events queue, using its index and the current map.
     #[arg(long, value_name = "DIR")]
     pub check_index: Option<PathBuf>,
 }

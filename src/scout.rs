@@ -232,6 +232,70 @@ fn pair_requires_a_single_clean_secondary() {
         assert_eq!(second_candidate(&[point(1), second]), None);
     }
 }
+pub(super) fn usable_primary<'a>(
+    projected: &'a [Projected],
+    identity: &str,
+) -> Option<&'a Projected> {
+    // A known partial structure or a possible respawn already needs
+    // a hold at review. Avoid spending a capture on that pose.
+    if projected.iter().any(|p| {
+        p.watch
+            && (p.partial_structure()
+                || p.transitioning
+                || p.hero_model.as_ref().is_some_and(|m| !m.unchanged()))
+    }) {
+        return None;
+    }
+    let target = projected.iter().find(|p| p.primary)?;
+    if target.class != identity
+        || target.clear < 30
+        || target.clear != target.on_screen
+        || target.surface_mask != 0
+    {
+        return None;
+    }
+    Some(target)
+}
+#[test]
+fn same_visibility_bar_on_joint_heroes_and_units() {
+    let normal = example_point(1);
+    assert!(usable_primary(std::slice::from_ref(&normal), "hero_1").is_some());
+    assert!(usable_primary(std::slice::from_ref(&normal), "hero_2").is_none());
+    for bad in [
+        Projected {
+            clear: 34,
+            ..example_point(1)
+        },
+        Projected {
+            clear: 29,
+            on_screen: 29,
+            ..example_point(1)
+        },
+        Projected {
+            surface_mask: 8,
+            ..example_point(1)
+        },
+        Projected {
+            transitioning: true,
+            ..example_point(1)
+        },
+    ] {
+        assert!(usable_primary(&[bad], "hero_1").is_none());
+    }
+    assert!(
+        usable_primary(
+            &[
+                normal,
+                Projected {
+                    tip_only: true,
+                    ..example_point(2)
+                }
+            ],
+            "hero_1"
+        )
+        .is_none()
+    );
+}
 fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool, pair: bool) -> Option<Ranked> {
     if c.mode != "fly"
         || c.mask != 0
@@ -253,24 +317,7 @@ fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool, pair: bool) -> O
         1440,
         isolated,
     );
-    // A known partial structure or a possible respawn already needs
-    // a hold at review. Avoid spending a capture on that pose.
-    if projected.iter().any(|p| {
-        p.watch
-            && (p.partial_structure()
-                || p.transitioning
-                || p.hero_model.as_ref().is_some_and(|m| !m.unchanged()))
-    }) {
-        return None;
-    }
-    let target = projected.iter().find(|p| p.primary)?;
-    if target.class != c.identity
-        || target.clear < 30
-        || target.clear != target.on_screen
-        || target.surface_mask != 0
-    {
-        return None;
-    }
+    let target = usable_primary(&projected, &c.identity)?;
     let companion = if pair {
         if target.clear != 35 || !lens_risks(frame, c.position, c.target).is_empty() {
             return None;
@@ -346,7 +393,7 @@ pub(crate) fn check_queue(
     let bytes = fs::read(path.join("index.json"))?;
     ensure!(
         q["index_sha256"] == format!("{:x}", Sha256::digest(&bytes)),
-        "Provide the exact NPC index used for this scout queue"
+        "Provide the exact NPC index used for this scout or joint collection queue"
     );
     let idx: Index = serde_json::from_slice(&bytes)?;
     ensure!(
@@ -355,7 +402,7 @@ pub(crate) fn check_queue(
     );
     ensure!(
         idx.active()? == play && q["match_id"] == idx.match_id && q["demo"] == idx.demo,
-        "Scout index is for a different recording or time range"
+        "Index is for a different recording or time range"
     );
     let registry = npc::Catalog::current(home)?;
     registry.verify(&idx, &path.join("npcs.json"))?;
@@ -363,7 +410,9 @@ pub(crate) fn check_queue(
         serde_json::to_value(&registry.source)? == q["source"],
         "Game changed"
     );
-    let isolated = q["isolated"].as_bool().context("Expected a scout queue")?;
+    let isolated = q["isolated"]
+        .as_bool()
+        .context("Expected a scout or joint collection queue")?;
     let pair = q
         .get("pair")
         .map(|v| v.as_bool().context("Invalid pair flag"))
@@ -398,7 +447,7 @@ pub(crate) fn check_queue(
             same_subjects(row, updated.companion, &updated.review_candidates)?;
             Ok(())
         };
-        recheck().with_context(|| format!("Scout row {i} needs a new view"))?;
+        recheck().with_context(|| format!("Queue row {i} needs a new view"))?;
     }
     ensure!(
         install::identity()?.1 == registry.source,

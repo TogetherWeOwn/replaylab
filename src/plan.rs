@@ -1169,17 +1169,25 @@ pub(crate) fn isolated(
             f,
             [x as f64, y as f64, z as f64, pitch as f64, yaw as f64, 0.],
             c.target,
-            1600,
-            900,
+            2560,
+            1440,
             true,
         );
+        let Some(primary) = scout::usable_primary(&guard, &c.identity) else {
+            continue;
+        };
         if guard.iter().any(|a| a.watch && !a.primary)
-            || !guard.iter().any(|a| a.primary && a.clear >= 32)
+            || primary.clear < 32
             || scout::near_wall(map, &c)
         {
             continue;
         }
         let mut row = serde_json::to_value(c).ok()?;
+        row["other_candidates"] = serde_json::json!(0);
+        row["review_candidates"] = serde_json::json!([]);
+        row["primary_samples"] = serde_json::json!(primary.on_screen);
+        row["primary_clear"] = serde_json::json!(primary.clear);
+        row["distance_m"] = serde_json::json!(primary.depth_m);
         row["geometry_only"] = serde_json::to_value(&guard).ok()?;
         return Some(row);
     }
