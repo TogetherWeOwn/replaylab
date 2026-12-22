@@ -319,6 +319,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
     let mut hashes = Set::new();
     let mut groups = Map::new();
     let mut frames = Map::new();
+    let mut multiplicity = Map::<String, Map<usize, usize>>::new();
     let mut empty = 0;
     let mut total = 0;
     let mut expected = Set::new();
@@ -461,6 +462,11 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
         if lines.is_empty() {
             empty += 1;
         }
+        *multiplicity
+            .entry(row.split.clone())
+            .or_default()
+            .entry(lines.len())
+            .or_default() += 1;
         total += lines.len();
         *frames.entry(row.split.clone()).or_insert(0usize) += 1;
         let mut found = Set::new();
@@ -648,6 +654,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
         )
     };
     let mut report = json!({"classes":rows,"frames":seen.len(),"instances":total,"empty":empty,"split_frames":frames,"class_count":classes.len(),"size":resolution,"groups":groups.len(),"classes_with_gaps":deficits,"train_image_target":opt.min_train_images,"train_group_target":opt.min_train_groups,"scale_note":"Area in exported pixels. Small below 32 squared, medium below 96 squared.","placement_note":"Box centers in thirds of the unpadded source image, row major from upper left. Edge contact counts boxes, not edges.","coverage_only":true,"source_frames":source_frames,"capture_frames":capture_frames,"match_splits":match_splits,"class_map_sha256":install::sha(&root.join("classes.json"))?,"excluded_families":exclusions,"scope":scope,"held_for_npcs":unit_review.as_ref().map(|r|&r["held_count"]),"unsupported":unsupported,"scale_authorized":false,"roster":roster});
+    report["objects_per_frame"] = json!(multiplicity);
     if opt.require_active_play {
         report["verified_active_play"] =
             json!(windows.iter().map(|(mid,(digest,play))|

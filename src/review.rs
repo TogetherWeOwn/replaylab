@@ -731,6 +731,12 @@ fn cross_check(
             review.tick,
             p.id
         );
+        ensure!(
+            !p.tip_only,
+            "Check the upper edge of actor {} at tick {}. Hold this frame",
+            p.id,
+            review.tick
+        );
         let likely = p.primary || (p.clear >= 15 && p.clear * 2 >= p.on_screen);
         if !likely {
             continue;
@@ -778,6 +784,7 @@ fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result
         surface_mask: 0,
         watch: true,
         edge_check: false,
+        tip_only: false,
         primary: true,
         transitioning: false,
     }];
@@ -794,6 +801,9 @@ fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result
     points[0].clear = 0;
     cross_check(&review, &[], &points, 1280)?;
     points[0].transitioning = false;
+    points[0].tip_only = true;
+    assert!(cross_check(&review, &[], &points, 1280).is_err());
+    points[0].tip_only = false;
     points[0].clear = 1;
     points[0].primary = true;
     review.actors.push(DecisionActor {

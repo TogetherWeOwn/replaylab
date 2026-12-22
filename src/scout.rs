@@ -75,6 +75,9 @@ pub struct Scout {
     /// Select only views with a single potentially visible subject.
     #[arg(long)]
     pub isolated: bool,
+    /// Look for exactly one additional candidate with a clear view. Check both in the image.
+    #[arg(long, conflicts_with = "isolated")]
+    pair: bool,
     #[arg(long)]
     pub tick: Option<u32>,
     #[arg(long)]
@@ -107,11 +110,92 @@ struct Ranked {
     #[serde(skip_serializing_if = "Option::is_none")]
     zipline_lane: Option<u32>,
     other_candidates: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    companion: Option<u32>,
     primary_clear: usize,
     primary_samples: usize,
     distance_m: f32,
 }
-fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool) -> Option<Ranked> {
+// Full ray grids help locate pairs. Actual visibility is still a review
+// decision, including actors at the edges or absent from the projection.
+fn second_candidate(points: &[Projected]) -> Option<u32> {
+    let mut visible = points.iter().filter(|p| !p.primary && p.watch);
+    let p = visible.next()?;
+    (visible.next().is_none()
+        && !p.transitioning
+        && !p.edge_check
+        && !p.tip_only
+        && p.surface_mask == 0
+        && p.clear == 35
+        && p.on_screen == 35
+        && p.depth_m > 0.
+        && p.depth_m.is_finite())
+    .then_some(p.id)
+}
+#[test]
+fn pair_requires_a_single_clean_secondary() {
+    let point = |id| Projected {
+        id,
+        class: "hero_1".into(),
+        clear: 35,
+        on_screen: 35,
+        depth_m: 12.,
+        x: 844.,
+        y: 522.,
+        primary: id == 1,
+        watch: true,
+        edge_check: false,
+        tip_only: false,
+        transitioning: false,
+        surface_mask: 0,
+        zipline_lane: None,
+    };
+    assert_eq!(second_candidate(&[point(1), point(2)]), Some(2));
+    assert_eq!(second_candidate(&[point(1)]), None);
+    assert_eq!(second_candidate(&[point(1), point(2), point(3)]), None);
+    assert_eq!(
+        second_candidate(&[
+            point(1),
+            point(2),
+            Projected {
+                clear: 0,
+                watch: false,
+                ..point(3)
+            }
+        ]),
+        Some(2)
+    );
+    for second in [
+        Projected {
+            clear: 34,
+            ..point(2)
+        },
+        Projected {
+            edge_check: true,
+            ..point(2)
+        },
+        Projected {
+            surface_mask: 1,
+            ..point(2)
+        },
+        Projected {
+            transitioning: true,
+            ..point(2)
+        },
+        Projected {
+            on_screen: 19,
+            clear: 19,
+            ..point(2)
+        },
+        Projected {
+            depth_m: f32::NAN,
+            ..point(2)
+        },
+    ] {
+        assert_eq!(second_candidate(&[point(1), second]), None);
+    }
+}
+fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool, pair: bool) -> Option<Ranked> {
     if c.mode != "fly"
         || c.mask != 0
         || c.foreground != 0
@@ -140,11 +224,25 @@ fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool) -> Option<Ranked
     {
         return None;
     }
+    let companion = if pair {
+        if target.clear != 35 || !lens_risks(frame, c.position, c.target).is_empty() {
+            return None;
+        }
+        let id = second_candidate(&projected)?;
+        let other = frame.actors.iter().find(|a| a.entity == id)?;
+        if id == c.target || !other.review_candidate() || !ready_for_camera(other) {
+            return None;
+        }
+        Some(id)
+    } else {
+        None
+    };
     let other_candidates = projected.iter().filter(|p| !p.primary && p.watch).count();
     Some(Ranked {
         row: c,
         zipline_lane: target.zipline_lane,
         other_candidates,
+        companion,
         primary_clear: target.clear,
         primary_samples: target.on_screen,
         distance_m: target.depth_m,
@@ -440,7 +538,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         candidates.truncate(a.probes);
         let mut options: Vec<_> = candidates
             .into_par_iter()
-            .filter_map(|(f, r)| rank(&map, f, r, a.isolated))
+            .filter_map(|(f, r)| rank(&map, f, r, a.isolated, a.pair))
             .filter(|r| (!a.isolated || r.other_candidates == 0) && depth.contains(&r.distance_m))
             .collect();
         options.sort_by_key(|r| {
@@ -509,7 +607,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         &a.out,
         &json!({"source":source,"match_id":idx.match_id,"demo":idx.demo,
        "index_sha256":install::sha(&a.index.join("index.json"))?,"status":"pending","rows":rows,
-       "zipline_lane":a.zipline_lane,"no_view":empty,"requested":keys,"planned_center_grid":placement.proposed,"reviewed_train_grid":placement.measured,"elevation":a.elevation,"min_depth_m":a.min_depth_m,"max_depth_m":a.max_depth_m,"varied":a.varied,"isolated":a.isolated,"require_clock_proof":a.require_clock_proof,"exclude_ticks":used}),
+       "zipline_lane":a.zipline_lane,"no_view":empty,"requested":keys,"planned_center_grid":placement.proposed,"reviewed_train_grid":placement.measured,"elevation":a.elevation,"min_depth_m":a.min_depth_m,"max_depth_m":a.max_depth_m,"varied":a.varied,"isolated":a.isolated,"pair":a.pair,"require_clock_proof":a.require_clock_proof,"exclude_ticks":used}),
     )
 }
 /// Choose an isolated NPC for a mixed collection round. The caller has
@@ -570,7 +668,7 @@ pub(crate) fn isolated_unit(
             )
         });
         for candidate in candidates {
-            if let Some(v) = rank(map, f, candidate, true)
+            if let Some(v) = rank(map, f, candidate, true, false)
                 && v.other_candidates == 0
             {
                 return Some((f.tick, v));

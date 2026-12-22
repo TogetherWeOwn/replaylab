@@ -67,6 +67,13 @@ fn shoulder(map: &Map, a: &Actor) -> Option<View> {
         clip: dist.is_some(),
     })
 }
+fn ready_for_camera(a: &Actor) -> bool {
+    a.known_form()
+        && (a.kind != "CNPC_Trooper" || a.trooper_history == Some(true))
+        && (a.kind != "CNPC_FamiliarHelper"
+            || a.helper_history.as_ref().is_some_and(|h| h.steady()))
+}
+
 fn visible_actor(a: &Actor) -> bool {
     a.hero.is_some_and(|id| id > 0) && a.in_stream != Some(false) && a.hp.is_some_and(|hp| hp > 0)
 }
@@ -196,6 +203,13 @@ fn framing(definition: &str) -> Option<Framing> {
         // Sapphire's book and Amber's upper speaker both extend well
         // above the monument's visibility probes.
         "destroyable_building" => (5.4, 18.5, -1.0, 12.3),
+        // The Amber halo can lean far past the rays. The Sapphire
+        // effigy wears a taller crown than the shoulders suggest.
+        "npc_barrack_boss_amber" | "npc_barrack_boss_sapphire" => (6.2, 20.0, -1.2, 13.8),
+        "alt_npc_boss_tier3" => (7.5, 23.0, -1.5, 16.8),
+        // Leave the Bookmoth's ribbon and the wide theatre costume in view.
+        "neutral_library_weak" => (1.55, 5.8, -0.35, 3.35),
+        "neutral_theater_strong" => (1.65, 7.0, -0.5, 3.8),
         _ => return None,
     };
     Some(Framing {
@@ -224,6 +238,11 @@ fn keep_flag_and_staff_tips_in_frame() {
         "npc_nurse_leech",
         "npc_super_neutral",
         "destroyable_building",
+        "npc_barrack_boss_amber",
+        "npc_barrack_boss_sapphire",
+        "alt_npc_boss_tier3",
+        "neutral_library_weak",
+        "neutral_theater_strong",
     ] {
         let f = framing(k).unwrap();
         for i in 0..3 {
@@ -296,6 +315,64 @@ fn shrine_top_can_be_cut_off_despite_clear_rays() {
         clip: false,
     };
     assert!(!framing.fits(Vec3::new(2816., 7536., 1000.), &view));
+}
+#[test]
+fn keep_high_camera_views_clear_of_the_upper_border() {
+    // Measured positions from edge cases and an unobstructed view.
+    // The usual 35 probes all passed in each case.
+    for (definition, base, eye, angles, keep) in [
+        (
+            "neutral_library_weak",
+            [-4480., 2240., 256.03125],
+            [-4625.447, 2338.105, 306.278],
+            [26., 294.],
+            false,
+        ),
+        (
+            "neutral_theater_strong",
+            [3861.5312, 3839.1562, 448.03125],
+            [3693.448, 3850.91, 528.369],
+            [18., 28.],
+            false,
+        ),
+        (
+            "npc_barrack_boss_amber",
+            [-1488., -5458.6875, 640.96875],
+            [-1128.419, -5805.931, 1113.033],
+            [35., 168.],
+            false,
+        ),
+        (
+            "alt_npc_boss_tier3",
+            [1280., 8048., 632.],
+            [1396.122, 7221.746, 1468.203],
+            [53., 72.],
+            false,
+        ),
+        (
+            "npc_barrack_boss_sapphire",
+            [-480., 6788., 640.03125],
+            [-839.581, 6440.757, 1112.096],
+            [17., 70.],
+            true,
+        ),
+    ] {
+        let (dir, right, down) = axes(angles);
+        let v = View {
+            eye: Vec3::from(eye),
+            dir,
+            right,
+            down,
+            angles,
+            slot: None,
+            clip: false,
+        };
+        assert_eq!(
+            framing(definition).unwrap().fits(Vec3::from(base), &v),
+            keep,
+            "{definition}"
+        );
+    }
 }
 fn incline(definition: &str, i: u32) -> f32 {
     let n = (i % 3) as usize;
@@ -513,11 +590,7 @@ fn frame(
         }
         // Never aim an automated view at a returning trooper. Keep it in
         // the list of possible secondary subjects for full-frame review.
-        if !a.known_form()
-            || (a.kind == "CNPC_Trooper" && a.trooper_history != Some(true))
-            || (a.kind == "CNPC_FamiliarHelper"
-                && !a.helper_history.as_ref().is_some_and(|h| h.steady()))
-        {
+        if !ready_for_camera(a) {
             continue;
         }
         let id = if visible_actor(a) {
@@ -699,6 +772,7 @@ pub(crate) struct Projected {
     pub surface_mask: u32,
     pub watch: bool,
     pub edge_check: bool,
+    pub tip_only: bool,
     pub primary: bool,
     pub transitioning: bool,
 }
@@ -789,6 +863,56 @@ pub(crate) fn inspect_view(
     inspect_candidates(map, frame, pose, target, width, height, false)
 }
 
+// A second tower can be below the picture with only its crown in view.
+// Sample the measured upper range separately when all 35 body probes
+// miss the viewport. These probes cannot validate a positive label.
+fn tip_probe(
+    definition: &str,
+    scale: f32,
+    base: Vec3,
+    right: Vec3,
+    mut check: impl FnMut(Vec3) -> Option<[f32; 3]>,
+) -> Option<[f32; 3]> {
+    let top = framing(definition)?.top;
+    let start = 2.45 * scale;
+    if top <= start {
+        return None;
+    }
+    for t in [0.25, 0.5, 0.75, 1.] {
+        let z = start + t * (top - start);
+        for dx in [0., -0.33, 0.33, -0.65, 0.65] {
+            let at = base + (Vec3::Z * z + right * dx * scale) * M;
+            if let Some(candidate) = check(at) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+#[test]
+fn second_guardian_can_extend_into_the_view_without_a_body_ray() {
+    let (dir, right, down) = axes([17., 352.]);
+    let eye = Vec3::new(-1832.914, -4815.705, 1580.581);
+    let base = Vec3::new(-1488., -5458.6875, 640.96875);
+    let proj = |p: Vec3| {
+        let q = p - eye;
+        let z = q.dot(dir);
+        let x = 1280. + 960. * q.dot(right) / z;
+        let y = 720. + 960. * q.dot(down) / z;
+        (z > 8. && (0.0..2560.).contains(&x) && (0.0..1440.).contains(&y)).then_some([x, y, z / M])
+    };
+    for dz in [0.08, 0.5, 1.0, 1.5, 1.8, 2.1, 2.45] {
+        for dx in [-0.65, -0.33, 0., 0.33, 0.65] {
+            assert!(proj(base + (Vec3::Z * dz + right * dx) * M * 3.1).is_none());
+        }
+    }
+    let kind = "npc_barrack_boss_amber";
+    let p = tip_probe(kind, 3.1, base, right, proj).unwrap();
+    assert!(p[0] > 2000. && p[1] > 1120.);
+    assert!(tip_probe(kind, 3.1, base, right, |_| None).is_none());
+    assert!(tip_probe("unknown", 1., base, right, proj).is_none());
+}
+
 // Isolation checks may reject a view the instant a secondary ray clears.
 // Keep the full set in every actual review, including edge candidates.
 fn inspect_candidates(
@@ -854,34 +978,46 @@ fn inspect_candidates(
                 }
             }
         }
+        let tip_only = n == 0;
+        if tip_only {
+            if a.entity == target {
+                continue;
+            }
+            center = tip_probe(subject(a), scale, base, right, |p| {
+                let xyz = proj(p)?;
+                ((0.0..width as f32).contains(&xyz[0])
+                    && (0.0..height as f32).contains(&xyz[1])
+                    && map.trace(eye, p).wall.is_none())
+                .then_some(xyz)
+            });
+        }
         let Some([x, y, depth_m]) = center else {
             continue;
         };
-        if n > 0 {
-            let edge_check = edge_check([x, y, depth_m], scale, width, height);
-            if isolated && edge_check && a.entity != target {
-                return Vec::new();
-            }
-            list.push(Projected {
-                zipline_lane: a.zipline_lane,
-                id: a.entity,
-                class: a
-                    .unit
-                    .as_ref()
-                    .and_then(|u| u.class.clone())
-                    .unwrap_or_else(|| format!("hero_{}", a.hero.unwrap())),
-                x,
-                y,
-                depth_m,
-                clear,
-                on_screen: n,
-                surface_mask: mask,
-                watch: clear > 0 || edge_check,
-                edge_check,
-                primary: a.entity == target,
-                transitioning: a.transitioning_hero(),
-            });
+        let edge_check = tip_only || edge_check([x, y, depth_m], scale, width, height);
+        if isolated && edge_check && a.entity != target {
+            return Vec::new();
         }
+        list.push(Projected {
+            zipline_lane: a.zipline_lane,
+            id: a.entity,
+            class: a
+                .unit
+                .as_ref()
+                .and_then(|u| u.class.clone())
+                .unwrap_or_else(|| format!("hero_{}", a.hero.unwrap())),
+            x,
+            y,
+            depth_m,
+            clear,
+            on_screen: n,
+            surface_mask: mask,
+            watch: clear > 0 || edge_check,
+            edge_check,
+            tip_only,
+            primary: a.entity == target,
+            transitioning: a.transitioning_hero(),
+        });
     }
     list
 }
