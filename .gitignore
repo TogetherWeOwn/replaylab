@@ -9,6 +9,10 @@
 !/src/bin/*.rs
 !/tests/
 !/tests/*.rs
+!/driver/
+!/driver/replay.mjs
+!/driver/replay.test.mjs
+!/driver/shared-window.mjs
 
 !/vendor/
 !/vendor/source2-demo/

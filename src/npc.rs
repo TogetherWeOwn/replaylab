@@ -111,7 +111,7 @@ fn side(team: u32) -> Option<&'static str> {
         _ => None,
     }
 }
-fn identification(name: &str, team: u32) -> Option<String> {
+pub(crate) fn identification(name: &str, team: u32) -> Option<String> {
     let class = match name {
         "trooper_normal" => "trooper_ranged",
         "trooper_melee" => "trooper_melee",

@@ -43,6 +43,9 @@ pub struct Collect {
     /// Use up to this many slots from --limit for isolated NPCs on joint exports.
     #[arg(long, default_value_t = 0)]
     pub unit_views: usize,
+    /// Compare installed neutral spawns with training evidence before seeking new recordings.
+    #[arg(long, requires = "unit_views")]
+    pub map_spawns: bool,
     /// Optional additional NPC index for a local library match indexed before --npcs.
     #[arg(long = "unit-index", requires = "unit_views")]
     pub unit_indexes: Vec<PathBuf>,
@@ -276,6 +279,45 @@ fn unit_deficits(report: &Value, images: u64, groups: u64) -> Result<Vec<String>
     keys.sort();
     Ok(keys.into_iter().map(|(_, _, key)| key).collect())
 }
+// Lack of a static site is weak evidence. Any eligible local recording or
+// actual reviewed training observation outweighs it. Never inspect validation
+// or test-only instances to prioritize acquisition.
+fn without_source(
+    missing: &Set<String>,
+    counts: &Map<String, Opportunities>,
+    report: &Value,
+) -> Result<Set<String>> {
+    let mut skipped = Set::new();
+    for row in report["classes"].as_array().context("Missing classes")? {
+        let key = row["class"].as_str().context("Missing name")?;
+        if missing.contains(key)
+            && counts.get(key).is_some_and(|r| r.indexed_matches == 0)
+            && row["split"]["train"]["reviewed_images"]
+                .as_u64()
+                .context("Missing training count")?
+                == 0
+        {
+            skipped.insert(key.into());
+        }
+    }
+    Ok(skipped)
+}
+
+#[test]
+fn no_static_site_does_not_override_real_examples_or_hide_gaps() -> Result<()> {
+    let missing = Set::from(["neutral_a".into(), "neutral_b".into(), "neutral_c".into()]);
+    let rows: Vec<_>=["neutral_a","neutral_b","neutral_c","neutral_d"].into_iter().map(|k|
+        json!({"class":k,"split":{"train":{"reviewed_images":u32::from(k=="neutral_b"),"reviewed_groups":0},"val":{"reviewed_images":20}}})).collect();
+    let report = json!({"classes":rows});
+    let units = unit_deficits(&report, 10, 3)?;
+    let available = Set::from(["neutral_c".into()]);
+    let counts = unit_supply(&units, &Set::new(), [(70, &available)]);
+    let cleared = without_source(&missing, &counts, &report)?;
+    ensure!(cleared == Set::from(["neutral_a".into()]) && units.len() == 4);
+    ensure!(coverage_status(0, cleared.len(), 0) == "npc_coverage_pending");
+    Ok(())
+}
+
 fn coverage_status(heroes: usize, units: usize, queued: usize) -> &'static str {
     if heroes == 0 && units == 0 {
         "count_goals_met"
@@ -323,6 +365,14 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
     let mut units = unit_deficits(&report, a.image_goal, a.group_goal)?;
     let registry = (report["scope"] == "hero identities and NPCs")
         .then(|| npc::Catalog::current(home))
+        .transpose()?;
+    ensure!(
+        !a.map_spawns || a.unit_views > 0,
+        "Enable NPC coverage to inspect the map"
+    );
+    let spawn_sites = a
+        .map_spawns
+        .then(|| spawns::scan(home, registry.as_ref().context("No unit catalog")?))
         .transpose()?;
     let mut supplements = Map::<u32, PathBuf>::new();
     for dir in &a.unit_indexes {
@@ -480,15 +530,22 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
         .map(|(&id, &n)| (id, a.per_hero.saturating_sub(n)))
         .collect();
     let have = before.values().map(|&n| n.min(a.per_hero)).sum();
-    let npc_slots = a.unit_views.min(units.len());
+    let no_source = match spawn_sites.as_ref() {
+        Some(m) => without_source(&m.no_static_spawn, &available_units_before, &report)?,
+        None => Set::new(),
+    };
+    let npc_slots = a
+        .unit_views
+        .min(units.len().saturating_sub(no_source.len()));
     let mut slots = (a.limit - npc_slots)
         .min(a.per_hero * ids.len())
         .saturating_sub(have);
     // A public roster cannot establish which NPCs rendered. If no eligible
     // indexed units remain locally, try just one additional joint recording.
     // Never consume an unbounded download budget chasing an inactive role.
+    let hero_demand = slots;
     if slots == 0
-        && want_units
+        && npc_slots > 0
         && !recordings.iter().any(|rec| {
             units.iter().any(|k| {
                 rec.units.contains(k) && !unit_history.contains(&(rec.index.match_id, k.clone()))
@@ -695,6 +752,8 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
         &json!({"status":status,"client":source.client,"class_map_sha256":hash,
         "varied":a.varied,"reviewed_train_grid":placement.measured,"planned_center_grid":placement.proposed,"open_npc_classes":units, "pending_by_npc":pending_units, "proposed_units":unit_history,
         "proposed":used,"proposed_ticks":times,"reviewed_only":a.reviewed_only || a.require_clock_proof,"require_clock_proof":a.require_clock_proof,"open_training_ids":ids,"unfilled_this_round":uncovered,
+        "map_spawns":spawn_sites, "without_static_or_training_source_before":no_source,
+        "hero_download_slots":hero_demand, "download_slots":slots,
         "available_npcs_before":available_units_before,"available_npcs_after":available_units_after,
         "unfilled_npcs_this_round":missed,"no_indexed_npc_source":absent,
         "eligible_recordings":recordings.len(),

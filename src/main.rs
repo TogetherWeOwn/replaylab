@@ -27,6 +27,7 @@ mod review;
 mod roster;
 mod screen;
 mod sequence;
+mod spawns;
 fn write(p: &Path, v: &impl Serialize) -> Result<()> {
     fs::write(p, serde_json::to_vec_pretty(v)?)?;
     Ok(())

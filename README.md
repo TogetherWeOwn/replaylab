@@ -135,6 +135,24 @@ The new folder preserves completed triples and the remaining order. Its batch re
 
 The final sheet retains original file paths. `verify-frames` rereads the clocks, pose, margins and content digests from the original inputs and creates pending captures. An accepted sheet still needs review. No model or image-generation service participates in these commands.
 
+### Repeat a verified camera sequence
+
+The optional JavaScript adapter in `driver/replay.mjs` uses the JSON from the Rust sequence reader. The executable remains responsible for hashing, clock readout, pose checks and the evidence sheet. The adapter does not need a language model. Run its transport and interruption tests with `node --test driver/replay.test.mjs`.
+
+A supervising operator must select a known offline recording, confirm the match number against the visible HUD, pause, enable photo mode, confirm the F7 binding and calibrate the unobstructed empty console. Keep the same process, window, layout and recording throughout the batch. The match number in the transport is the operator's initial confirmation. Verify again after any interruption. Do not leave this running unattended or switch into a live match.
+
+`sharedWindow` in `driver/shared-window.mjs` takes the host's scoped computer control callback, window ID, PID, confirmed match number, calibration pixels and a capture callback. The callback `call(tool, args)` returns native content blocks for the same selected computer. With the console open and empty, store the exact image data returned by zoom for the title (36,22 to 72,27) and input line (33,655 to 83,661) as `reference.title` and `reference.line`. These are coordinates on the shared window in the tested layout. Check them again if scaling or console layout changes. The host supplies the fresh local capture at each step. It must return the actual `next` JSON or throw on failure. Never evaluate text from a queue as a shell or console command.
+
+    const io = sharedWindow({
+        call, pid, window_id, confirmedMatch: match, reference,
+        capture: async step => nextWithImage(step, await captureNewLocalStill())
+    })
+    const result = await playBatch({ match, queue, rows, batch, limit: 4 }, io)
+
+Here `batch` is the current JSON response from `sequence` or `next`. Supply the exact ordered row numbers and original numeric queue. `nextWithImage` and `captureNewLocalStill` are host bindings. The adapter runs as a library inside an active, authorized host. Its only key presses are F7 and Enter. It sends a fixed absolute seek, pause, short pre-roll step, verified numeric camera position, split advance and readback. The operator still reviews every proposed label.
+
+Each call begins at a fresh absolute seek or a completed batch. On a lost response inspect the current window and `next` state. Recover an incomplete shot with the fresh-directory procedure above. Preserve the earlier evidence. Do not repeat a relative step. Issuing a command does not count as a capture. Only an accepted image triple advances the completed count.
+
 ### Same-camera backgrounds and empty examples
 
 Use a fresh NPC index. A frame taken at another moment from the same camera can help separate a moving hero from the background. The original hero queue and the recording must match. Row 2 below is an example of a hero in Fly Cam.
@@ -285,3 +303,11 @@ Use `--reserve-match 123456,234567` to hold out whole recordings before they hav
 The planner writes pending_by_npc and open_npc_classes alongside the hero totals in collection.json. A round with no new proposals can still have open NPC classes. Use scout on a different indexed recording to investigate unfilled targets or to inspect crowded views outside the isolated sample. Count goals are sampling aids. Check visual legibility, source sides and the independent validation set separately.
 
 For a joint round with `--unit-views`, look at `available_npcs_before` and `available_npcs_after`. Each open class shows eligible recordings containing a possible example and how many have no previous proposal for that class. `no_indexed_npc_source` lists classes with no suitable actor in the inspected recordings. `unfilled_npcs_this_round` also includes deferred classes and views rejected during camera checks. A zero count can reflect the selected matches or sampling interval. A definition in the installation does not establish that the object appears in this version of the map.
+
+### Check neutral supply against the installed map
+
+    & $lab collect review640 round-with-spawns --image-goal 10 --group-goal 3 --require-clock-proof --unit-views 4 --map-spawns --varied --limit 8
+
+With `--map-spawns` the planner extracts the current map's entity files into a temporary directory, validates the map build and neutral spawn types, and records the file digests and raw and visual counts in `collection.json`. A static spawn count is neither a count of rendered actors nor a prediction of which camp is currently alive. Unknown, changed or repeated spawn data stops that scan.
+
+A neutral identity without a listed spawn, reviewed training images or eligible indexed recordings stays in the class ledger and deficit report. It does not consume a dedicated download slot. The report lists these identities under `without_static_or_training_source_before`. A matching runtime observation in an eligible recording takes precedence over static absence. Reserved, validation and test images cannot establish this training supply. Dynamic summons, shared rats and heroes are outside the static absence check. Recheck after a map or game update.
