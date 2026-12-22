@@ -839,7 +839,7 @@ pub(crate) fn isolated(
     f: &Frame,
     hero: u32,
     views: u32,
-    varied: bool,
+    preference: Option<scout::Preference>,
 ) -> Option<serde_json::Value> {
     if f.tick < 1920 {
         return None;
@@ -852,7 +852,7 @@ pub(crate) fn isolated(
         views,
         None,
         Pattern {
-            varied,
+            varied: preference.is_some(),
             ..Default::default()
         },
     );
@@ -863,6 +863,9 @@ pub(crate) fn isolated(
     if !candidates.is_empty() {
         let n = candidates.len();
         candidates.rotate_left((idx.match_id as usize + hero as usize + f.tick as usize / 640) % n);
+    }
+    if let Some(p) = preference {
+        candidates.sort_by_key(|r| p.rank(r.center));
     }
     for c in candidates {
         let [x, y, z] = c.position;

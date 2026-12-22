@@ -139,6 +139,78 @@ fn gap_keys(report: &serde_json::Value, images: usize, groups: usize) -> Result<
     keys.sort();
     Ok(keys.into_iter().map(|(_, _, k)| k).collect())
 }
+// Count measured training placements separately from proposals. No held-out
+// image or synthetic render gets a vote in where to look next.
+#[derive(Default)]
+pub(crate) struct Placement {
+    pub(crate) measured: [usize; 9],
+    pub(crate) proposed: [usize; 9],
+    per_class: Tree<String, [usize; 9]>,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Preference([(usize, usize); 9]);
+impl Preference {
+    pub(super) fn rank(&self, center: [f32; 2]) -> (usize, usize) {
+        self.0[region(center)]
+    }
+}
+impl Placement {
+    pub(crate) fn from_report(report: &serde_json::Value) -> Result<Self> {
+        let mut out = Self::default();
+        for row in report["classes"].as_array().context("Missing classes")? {
+            let name = row["class"].as_str().context("No class name")?;
+            let counts: [usize; 9] =
+                serde_json::from_value(row["split"]["train"]["reviewed_center_grid"].clone())?;
+            ensure!(
+                out.per_class.insert(name.to_string(), counts).is_none(),
+                "Repeated class"
+            );
+            for (dest, n) in out.measured.iter_mut().zip(counts) {
+                *dest += n;
+            }
+        }
+        Ok(out)
+    }
+    pub(crate) fn prefer(&self, class: &str, varied: bool) -> Option<Preference> {
+        varied.then(|| {
+            let per = self
+                .per_class
+                .get(npc::visual(class))
+                .copied()
+                .unwrap_or_default();
+            Preference(std::array::from_fn(|i| {
+                (per[i], self.measured[i] + self.proposed[i])
+            }))
+        })
+    }
+    pub(crate) fn plan(&mut self, class: &str, center: [f32; 2]) {
+        let i = region(center);
+        self.proposed[i] += 1;
+        self.per_class
+            .entry(npc::visual(class).to_string())
+            .or_default()[i] += 1;
+    }
+}
+#[test]
+fn placement_prefers_gaps_in_reviewed_train_only() -> Result<()> {
+    let report = json!({"classes":[
+        {"class":"hero_1","split":{"train":{"reviewed_center_grid":[0,0,0,0,1,0,0,0,0],"center_grid":[50,100,0,0,1,1,1,1,1]},
+            "val":{"reviewed_center_grid":[9,3,7,9,0,2,2,2,2]}}},
+        {"class":"walker","split":{"train":{"reviewed_center_grid":[1,0,0,0,0,0,0,0,0]}}}
+    ]});
+    let mut p = Placement::from_report(&report)?;
+    let (a, b, c) = ([0.1, 0.1], [0.5, 0.5], [0.5, 0.1]);
+    let v = p.prefer("hero_1", true).unwrap();
+    assert!(v.rank(c) < v.rank(a) && v.rank(a) < v.rank(b));
+    assert!(p.prefer("hero_1", false).is_none());
+    let w = p.prefer("walker_sapphire", true).unwrap();
+    assert!(w.rank(b) < w.rank(a));
+    p.plan("walker_amber", c);
+    assert_eq!(p.measured, [1, 0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(p.proposed, [0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(p.prefer("walker", true).unwrap().rank(c), (1, 1));
+    Ok(())
+}
 fn region([x, y]: [f32; 2]) -> usize {
     let third = |c: f32| ((c * 3.) as usize).min(2);
     third(x) + 3 * third(y)
@@ -212,6 +284,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         .chain(registry.visual_classes())
         .chain(roster::Roster::current(home)?.names.into_keys())
         .collect::<Set<_>>();
+    let mut placement = Placement::default();
     let keys = if let Some(path) = &a.gaps {
         let report = quality::coverage_report(path, a.require_clock_proof)?;
         ensure!(
@@ -220,6 +293,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
                 .is_none(),
             "Use a fresh match for coverage collection"
         );
+        placement = Placement::from_report(&report)?;
         let mut v = gap_keys(&report, a.images, a.groups)?;
         if !a.classes.is_empty() {
             v.retain(|n| a.classes.contains(n));
@@ -329,13 +403,13 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         ranked.insert(key.clone(), options);
     }
     let mut rows = vec![];
-    let mut grid = [0usize; 9];
     for _ in 0..a.per_class {
         for k in &keys {
             if rows.len() >= a.limit {
                 break;
             }
             let choices = ranked.get_mut(k).unwrap();
+            let preference = placement.prefer(k, a.varied);
             // The candidates are sorted by safety and then distance. Within
             // equally clear views, sample a less represented area when asked.
             let choice = choices
@@ -346,18 +420,14 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
                     (
                         r.other_candidates,
                         std::cmp::Reverse(r.primary_clear),
-                        if a.varied {
-                            grid[region(r.row.center)]
-                        } else {
-                            0
-                        },
+                        preference.map(|p| p.rank(r.row.center)),
                         *i,
                     )
                 })
                 .map(|(i, _)| i);
             if let Some(i) = choice {
                 let r = choices.remove(i);
-                grid[region(r.row.center)] += 1;
+                placement.plan(k, r.row.center);
                 used.push(r.row.tick);
                 rows.push(r);
             }
@@ -383,7 +453,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         &a.out,
         &json!({"source":source,"match_id":idx.match_id,"demo":idx.demo,
        "index_sha256":install::sha(&a.index.join("index.json"))?,"status":"pending","rows":rows,
-       "no_view":empty,"requested":keys,"planned_center_grid":grid,"elevation":a.elevation,"min_depth_m":a.min_depth_m,"max_depth_m":a.max_depth_m,"varied":a.varied,"isolated":a.isolated,"require_clock_proof":a.require_clock_proof,"exclude_ticks":used}),
+       "no_view":empty,"requested":keys,"planned_center_grid":placement.proposed,"reviewed_train_grid":placement.measured,"elevation":a.elevation,"min_depth_m":a.min_depth_m,"max_depth_m":a.max_depth_m,"varied":a.varied,"isolated":a.isolated,"require_clock_proof":a.require_clock_proof,"exclude_ticks":used}),
     )
 }
 /// Choose an isolated NPC for a mixed collection round. The caller has
@@ -393,7 +463,7 @@ pub(crate) fn isolated_unit(
     idx: &Index,
     key: &str,
     used: &[u32],
-    varied: bool,
+    preference: Option<Preference>,
 ) -> Result<Option<(u32, serde_json::Value)>> {
     let mut frames: Vec<_> = idx
         .frames
@@ -422,7 +492,7 @@ pub(crate) fn isolated_unit(
             12,
             Some(key),
             Pattern {
-                varied,
+                varied: preference.is_some(),
                 ..Default::default()
             },
         );
@@ -435,7 +505,13 @@ pub(crate) fn isolated_unit(
                 && npc::visual(&c.identity) == key
         });
         // Prefer different orientations on independent matches.
-        candidates.sort_by_key(|c| (c.angles[1].to_bits() ^ idx.match_id, c.target));
+        candidates.sort_by_key(|c| {
+            (
+                preference.map(|p| p.rank(c.center)),
+                c.angles[1].to_bits() ^ idx.match_id,
+                c.target,
+            )
+        });
         for candidate in candidates {
             if let Some(v) = rank(map, f, candidate, true)
                 && v.other_candidates == 0

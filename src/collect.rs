@@ -537,6 +537,7 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
     let mut by_match = Map::<u32, Vec<Value>>::new();
 
     let mut by_class = Map::<u32, usize>::new();
+    let mut placement = plan::scout::Placement::from_report(&report)?;
     let mut total = 0;
     let mut pending_units = Map::<String, u32>::new();
     if let Some(view_map) = &map
@@ -562,10 +563,15 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
             for rec in candidates {
                 let mid = rec.index.match_id;
                 let occupied = times.entry(mid).or_default();
-                if let Some((tick, row)) =
-                    plan::scout::isolated_unit(view_map, &rec.index, key, occupied, a.varied)?
-                {
+                if let Some((tick, row)) = plan::scout::isolated_unit(
+                    view_map,
+                    &rec.index,
+                    key,
+                    occupied,
+                    placement.prefer(key, a.varied),
+                )? {
                     occupied.push(tick);
+                    placement.plan(key, serde_json::from_value(row["center"].clone())?);
                     unit_history.insert((mid, key.clone()));
                     pending_units.insert(key.clone(), mid);
                     by_match.entry(mid).or_default().push(row);
@@ -616,11 +622,13 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
                     )
                 });
                 let occupied = times.entry(mid).or_default();
+                let class = format!("hero_{hero}");
+                let preference = placement.prefer(&class, a.varied);
                 if let Some((tick, row)) = frames
                     .into_par_iter()
                     .filter(|f| separated(occupied, f.tick))
                     .find_map_first(|f| {
-                        plan::isolated(map.as_ref()?, idx, f, hero, 4, a.varied).map(|mut v| {
+                        plan::isolated(map.as_ref()?, idx, f, hero, 4, preference).map(|mut v| {
                             let (near_structure, stationary) = sampling_risk(idx, f, hero);
                             v["sampling"] =
                                 json!({"near_structure":near_structure,"stationary":stationary});
@@ -629,6 +637,7 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
                     })
                 {
                     occupied.push(tick);
+                    placement.plan(&class, serde_json::from_value(row["center"].clone())?);
                     used.insert((mid, hero));
                     by_match.entry(mid).or_default().push(row);
                     *by_class.entry(hero).or_default() += 1;
@@ -684,7 +693,7 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
     write(
         &tmp.path().join("collection.json"),
         &json!({"status":status,"client":source.client,"class_map_sha256":hash,
-        "varied":a.varied,"open_npc_classes":units, "pending_by_npc":pending_units, "proposed_units":unit_history,
+        "varied":a.varied,"reviewed_train_grid":placement.measured,"planned_center_grid":placement.proposed,"open_npc_classes":units, "pending_by_npc":pending_units, "proposed_units":unit_history,
         "proposed":used,"proposed_ticks":times,"reviewed_only":a.reviewed_only || a.require_clock_proof,"require_clock_proof":a.require_clock_proof,"open_training_ids":ids,"unfilled_this_round":uncovered,
         "available_npcs_before":available_units_before,"available_npcs_after":available_units_after,
         "unfilled_npcs_this_round":missed,"no_indexed_npc_source":absent,

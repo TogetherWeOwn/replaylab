@@ -57,6 +57,7 @@ pub struct Counts {
     #[serde(skip)]
     verified_groups: Set<String>,
     center_grid: [usize; 9],
+    reviewed_center_grid: [usize; 9],
     touches_edge: usize,
     small: usize,
     medium: usize,
@@ -68,11 +69,15 @@ pub struct Counts {
 impl Counts {
     // Count centers in thirds of the original viewport. Including padding
     // would hide underrepresented top and bottom positions.
-    fn placement(&mut self, [l, t, r, b]: [u32; 4], [w, h]: [u32; 2]) {
+    fn placement(&mut self, [l, t, r, b]: [u32; 4], [w, h]: [u32; 2], reviewed: bool) {
         let third = |a: u32, b: u32, n: u32| {
             ((u64::from(a) + u64::from(b)) * 3 / (2 * u64::from(n))) as usize
         };
-        self.center_grid[third(t, b, h) * 3 + third(l, r, w)] += 1;
+        let slot = third(t, b, h) * 3 + third(l, r, w);
+        self.center_grid[slot] += 1;
+        if reviewed {
+            self.reviewed_center_grid[slot] += 1;
+        }
         self.touches_edge += usize::from(l == 0 || t == 0 || r == w || b == h);
     }
     fn add(&mut self, row: &Row, first: bool, area: f64) {
@@ -131,12 +136,13 @@ fn placement_uses_unpadded_edges_and_handles_thirds() {
     let mut c = Counts::default();
     for y in [0, 99, 199] {
         for x in [0, 159, 319] {
-            c.placement([x, y, x + 2, y + 2], [480, 300]);
+            c.placement([x, y, x + 2, y + 2], [480, 300], true);
         }
     }
     assert_eq!(c.center_grid, [1; 9]);
     assert_eq!(c.touches_edge, 5);
-    c.placement([u32::MAX - 1, 299, u32::MAX, 300], [u32::MAX, 300]);
+    c.placement([u32::MAX - 1, 299, u32::MAX, 300], [u32::MAX, 300], false);
+    assert_eq!(c.reviewed_center_grid, [1; 9]);
     assert_eq!(c.center_grid[8], 2);
     assert_eq!(c.touches_edge, 6);
 }
@@ -453,7 +459,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
                 _ => "unknown",
             };
             *count.by_source_team.entry(team.into()).or_default() += 1;
-            count.placement(obj.bbox, row.source_dimensions);
+            count.placement(obj.bbox, row.source_dimensions, row.evidence == "reviewed");
             count.add(
                 &row,
                 found.insert(l.cls),
