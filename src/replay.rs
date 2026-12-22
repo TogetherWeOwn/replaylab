@@ -1,5 +1,7 @@
 #[path = "appearance.rs"]
 pub(crate) mod appearance;
+#[path = "event_evidence.rs"]
+pub(crate) mod evidence;
 #[path = "play.rs"]
 pub(crate) mod play;
 use source2_demo::prelude::*;
@@ -594,15 +596,6 @@ impl Index {
         clock(f.net, &self.pauses).map(|t| t as f64 / 64.)
     }
 }
-pub fn run(
-    input: &Path,
-    out: &Path,
-    ticks: Vec<u32>,
-    stride: u32,
-    client: u32,
-) -> anyhow::Result<()> {
-    run_with_units(input, out, ticks, stride, client, None)
-}
 pub fn run_with_units(
     input: &Path,
     out: &Path,
@@ -611,11 +604,23 @@ pub fn run_with_units(
     client: u32,
     units: Option<crate::npc::Catalog>,
 ) -> anyhow::Result<()> {
+    build_index(input, out, ticks, stride, client, units, false).map(|_| ())
+}
+pub(crate) fn build_index(
+    input: &Path,
+    out: &Path,
+    ticks: Vec<u32>,
+    stride: u32,
+    client: u32,
+    units: Option<crate::npc::Catalog>,
+    event_evidence: bool,
+) -> anyhow::Result<Option<evidence::Report>> {
     ensure!(!out.exists(), "Choose a new index directory");
     let demo = crate::install::sha(input)?;
     let mut p = Parser::from_reader(BufReader::new(File::open(input)?))?;
     let rules = p.register_observer::<play::Rules>();
     let history = p.register_observer::<appearance::History>();
+    let evidence = event_evidence.then(|| p.register_observer::<evidence::Messages>());
     let r = p.register_observer::<Study>();
     r.borrow_mut().ticks = ticks.into_iter().collect();
     r.borrow_mut().stride = stride;
@@ -709,6 +714,12 @@ pub fn run_with_units(
         );
         crate::write(&stage.path().join("npcs.json"), &registry.report(&index))?;
     }
+    let evidence = evidence
+        .map(|r| std::mem::take(&mut *r.borrow_mut()).finish(&s, &index))
+        .transpose()?;
+    if let Some(report) = &evidence {
+        crate::write(&stage.path().join("event-evidence.json"), report)?;
+    }
     crate::write(&stage.path().join("launches.json"), &launches)?;
     crate::write(&stage.path().join("index.json"), &index)?;
     std::fs::rename(stage.path(), out)?;
@@ -718,7 +729,7 @@ pub fn run_with_units(
         launches.len(),
         s.skulls.len()
     );
-    Ok(())
+    Ok(evidence)
 }
 #[test]
 fn pause_intervals() {

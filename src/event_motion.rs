@@ -13,6 +13,9 @@ pub struct Motion {
     /// Also plan isolated same-pose orb studies this many ticks after the original in-window capture.
     #[arg(long, value_delimiter = ',', num_args = 1)]
     pub later: Vec<u32>,
+    /// Include messages observed for the same launch or skull, even outside the image tick.
+    #[arg(long)]
+    pub event_evidence: bool,
 }
 
 fn same(a: &Actor, b: &Actor) -> bool {
@@ -100,7 +103,12 @@ fn validate(
     Ok(())
 }
 
-fn describe(idx: &Index, data: &Value, launches: &BTreeMap<Key, Launch>) -> Result<Value> {
+fn describe(
+    idx: &Index,
+    data: &Value,
+    launches: &BTreeMap<Key, Launch>,
+    evidence: Option<&replay::evidence::Report>,
+) -> Result<Value> {
     let pose: [f64; 6] = serde_json::from_value(data["reported_pose"].clone())?;
     let row = &data["requested"];
     let f = idx
@@ -126,16 +134,22 @@ fn describe(idx: &Index, data: &Value, launches: &BTreeMap<Key, Launch>) -> Resu
         }
         let points = trace(idx, f, b, pose);
         if points.iter().any(Option::is_some) {
-            others.push(json!({"actor":b.entity,"serial":b.serial,"kind":b.kind,
-                "skull_state":b.skull,"launch":b.orb.map(|l|l.0),"projected":points}));
+            let mut other = json!({"actor":b.entity,"serial":b.serial,"kind":b.kind,
+                "skull_state":b.skull,"launch":b.orb.map(|l|l.0),"projected":points});
+            if let Some(report) = evidence {
+                other["lifetime"] = json!(report.for_actor(b));
+            }
+            others.push(other);
         }
     }
-    Ok(
-        json!({"frame_sha256":data["png_hash"],"row":data["queue_row"],"pose":pose,
+    let mut result = json!({"frame_sha256":data["png_hash"],"row":data["queue_row"],"pose":pose,
         "queue_sha256":data["clock_proof"]["queue_sha256"],"tick":f.tick,"engine":f.net,
         "identity":row["identity"], "actor":a.entity,"serial":a.serial,"event":row["event"],
-        "projected":xy,"other_projections":others}),
-    )
+        "projected":xy,"other_projections":others});
+    if let Some(report) = evidence {
+        result["lifetime"] = json!(report.for_actor(a));
+    }
+    Ok(result)
 }
 
 pub fn run(home: &Path, a: Motion) -> Result<()> {
@@ -198,13 +212,14 @@ pub fn run(home: &Path, a: Motion) -> Result<()> {
     let client = src.client;
     let tmp = tempfile::tempdir_in(home)?;
     let dir = tmp.path().join("ticks");
-    replay::run_with_units(
+    let evidence = replay::build_index(
         &a.replay,
         &dir,
         ticks.into_iter().collect(),
         0,
         client,
         Some(registry),
+        a.event_evidence,
     )?;
     let idx: Index = read(&dir.join("index.json"))?;
     ensure!(
@@ -219,7 +234,7 @@ pub fn run(home: &Path, a: Motion) -> Result<()> {
     let mut rows = vec![];
     for (path, d) in samples.values() {
         ensure!(chain::pending(path)? == *d, "Capture changed");
-        rows.push(describe(&idx, d, &launches)?);
+        rows.push(describe(&idx, d, &launches, evidence.as_ref())?);
     }
     ensure!(install::sha(&receipt)? == digest, "Receipt changed");
     let mut out = json!({"receipt_sha256":digest,"match_id":idx.match_id,"demo_sha256":demo,
@@ -227,6 +242,10 @@ pub fn run(home: &Path, a: Motion) -> Result<()> {
         "research_only":true,"labels_produced":0,"dimensions":[2560,1440],
         "note":"Projected positions only. Occluded objects can appear. Null indicates no comparable point. No fixed latency is assumed.",
         "tick_offsets":[0,-1,-2,-3,-4],"frames":rows});
+    if evidence.is_some() {
+        out["event_evidence"] = json!({"note":replay::evidence::NOTE,
+          "sha256":install::sha(&dir.join("event-evidence.json"))?});
+    }
     if !a.later.is_empty() {
         later::append(home, &idx, &samples, &a.later, &mut out)?;
         ensure!(

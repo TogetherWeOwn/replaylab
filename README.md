@@ -168,6 +168,19 @@ The report doubles as a research queue. Inspect rows and held first. Only the or
 
 The two rows in a pair refer to one launch at one camera pose. The index supplies the actual game clock corrected for pauses. The study avoids the first and last five ticks of a state transition and requires a later observed update at least three ticks after the selected snapshot. A proposed pair can still fail the image check. Stage labels in the study queue describe replay timing only. Use sequence, next and verify-frames for inspection. Verified review and export both reject event and reference images, including studies with a nested research flag. They remain available to diagnostics. Recheck the rendered state even when the clock, identity and camera match. A sky glow, a shadow or a numeric health value cannot prove a visible object.
 
+### Check a launch or Deadhead against replay messages
+
+    & $lab index match.dem messages --event-evidence
+    & $lab event-motion orb-pending match.dem observed.json --event-evidence
+
+The first command writes event-evidence.json next to the index. The second reads the original recording again and adds lifetime records for each matching subject in the verified views. The message may come before or after the picture. Compare its clocks with the frame. A missing lifetime means no linked messages for this subject.
+
+Match an orb by recording, entity slot, serial and launch number. The same slot and serial can launch repeatedly. Damage messages name a slot. The reader resolves the current actor during delivery, records the network clock at delivery and at tick end, and compares the explicit server tick with the pause-adjusted window. The opening is inclusive and the end exclusive. The raw comparison includes the boundary region that camera planning avoids. For skulls the report preserves the observed state and health without assigning a vulnerability interval.
+
+Currency changes can include several recipients. Each linked row needs the full victim handle and the exact last network update of the launch. The report keeps the numeric source and amount without assigning an outcome or identifying recipients. Check held rows and unresolved counts before interpreting the sample. Unresolved slots can belong to unrelated classes.
+
+The damage channel can report zero damage or arrive after the listed interval. Currency changes can occur without a matching damage message. Neither channel establishes visibility, the first or last shootable instant, or a successful shot by a specific player. These reports produce no training labels.
+
 ### Guided camera sequence
 
 The commands below illustrate one shot. Verify the match number against the replay overlay first. Supply a comma-separated row list for a batch. All row numbers are zero-based. Keep the queue, calibration, original images and replay unchanged. The capture folder and paths stay on the local PC.

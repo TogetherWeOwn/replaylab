@@ -146,6 +146,9 @@ enum Action {
         /// Resolve unit roles from this game's installed definitions for NPC views.
         #[arg(long)]
         npcs: bool,
+        /// Match damage and currency messages to recorded orb launches and skulls. No labels.
+        #[arg(long)]
+        event_evidence: bool,
         input: PathBuf,
         out: PathBuf,
         #[arg(long, value_delimiter = ',')]
@@ -188,13 +191,15 @@ fn main() -> Result<()> {
             ticks,
             stride,
             npcs,
+            event_evidence,
         } => {
-            if npcs {
+            let (client, units) = if npcs {
                 let reg = npc::Catalog::current(&dir)?;
-                replay::run_with_units(&input, &out, ticks, stride, reg.source.client, Some(reg))?;
+                (reg.source.client, Some(reg))
             } else {
-                replay::run(&input, &out, ticks, stride, install::identity()?.1.client)?
-            }
+                (install::identity()?.1.client, None)
+            };
+            replay::build_index(&input, &out, ticks, stride, client, units, event_evidence)?;
         }
         Action::Locations(a) => locations::run(&dir, a)?,
         Action::Scout(a) => plan::scout::run(&dir, a)?,
