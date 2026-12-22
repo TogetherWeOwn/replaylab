@@ -150,6 +150,8 @@ To revisit particular in-window rows instead, each can supply a suggested_before
         & $lab events index-b orb-pairs.json --kind orb --isolated --paired --limit 6
     }
 
+For a pair, ReplayLab checks for a matching earlier observation before searching camera angles. It tries other angles when the earlier view fails. The reported camera search count covers candidate events, each with up to 16 angles. With `--isolated`, both views must also clear the nearby effect check for other in-stream soul orbs, pickups and Deadheads. This check can reject a hidden object near a corner. It cannot certify empty pixels.
+
 A separate pickup can move through an orb study. Inspect pickup_candidates and the full scene. Pickup and orb positions can be offset by animation or motion. No pickup or event study writes a training label.
 
 The two rows in a pair refer to one launch at one camera pose. The index supplies the actual game clock corrected for pauses. The study avoids the first and last five ticks of a state transition and requires a later observed update at least three ticks after the selected snapshot. A proposed pair can still fail the image check. Stage labels in the study queue describe replay timing only. Use sequence, next and verify-frames for inspection. Keep these images separate from YOLO exports. Recheck the rendered state even when the clock, identity and camera match. A sky glow, a shadow or a numeric health value cannot prove a visible object.

@@ -30,7 +30,7 @@ pub struct Events {
     pub actor: Option<u32>,
     #[arg(long, default_value_t = 5)]
     pub limit: usize,
-    /// Exclude views with other potentially visible heroes or units.
+    /// Exclude other potential subjects, including nearby orbs, pickups and skulls.
     #[arg(long)]
     pub isolated: bool,
 }
@@ -112,13 +112,59 @@ fn clocks(launch: &Launch, f: &Frame) -> Option<u32> {
     }
     f.tick.checked_sub(ticks).filter(|v| *v > 0)
 }
+// Check timing and stream membership before an expensive camera sweep.
+// A sparse index can have hundreds of in-window samples and no controls.
+fn controls<'a>(
+    idx: &'a Index,
+    l: &'a Launch,
+    tick: u32,
+    engine: u32,
+) -> impl Iterator<Item = (&'a Frame, &'a Actor, f64)> {
+    idx.frames.iter().rev().filter_map(move |f| {
+        if f.tick < 1920
+            || f.tick >= tick
+            || f.net < l.first_net
+            || engine.checked_sub(f.net)? != tick - f.tick
+            || idx
+                .pauses
+                .range(f.net.checked_add(1)?..=engine)
+                .next()
+                .is_some()
+        {
+            return None;
+        }
+        let now = idx.seconds(f)?;
+        if l.stage(f.net, now) != Some(true) {
+            return None;
+        }
+        let actor = f.actors.iter().find(|x| l.consistent(x))?;
+        Some((f, actor, now))
+    })
+}
+
+// The hero and unit projections do not cover the transient objects studied
+// here. A center behind scenery can still cast a visible marker or trail.
+fn other_effect(f: &Frame, target: u32, eye: Vec3, angles: [f32; 2]) -> bool {
+    f.actors.iter().any(|a| {
+        if a.entity == target
+            || a.in_stream != Some(true)
+            || (a.orb.is_none() && a.skull.is_none() && a.pickup.is_none())
+        {
+            return false;
+        }
+        let q = Vec3::from(a.pos) - eye;
+        q.length() < M || nearby_effect(q, angles).is_some()
+    })
+}
+
 fn camera(
     map: &Map,
     f: &Frame,
     a: &Actor,
     identity: &str,
     isolated: bool,
-) -> Option<(Candidate, usize)> {
+    pair: Option<(&Index, &Launch)>,
+) -> Option<(Candidate, usize, Option<Record>)> {
     let pos = Vec3::from(a.pos);
     let mut best = None;
     let mut fewest = usize::MAX;
@@ -129,7 +175,9 @@ fn camera(
         ];
         let (dir, right, down) = axes(angles);
         let eye = pos - dir * [3.7, 4.7, 3.2, 5.1][(i % 4) as usize] * M;
-        if map.trace(pos, eye).wall.is_some() {
+        if (isolated && other_effect(f, a.entity, eye, angles))
+            || map.trace(pos, eye).wall.is_some()
+        {
             continue;
         }
         let v = View {
@@ -164,7 +212,16 @@ fn camera(
         {
             continue;
         }
-        best = Some((row, count));
+        let control = if let Some((idx, l)) = pair {
+            // A good post-opening pose may put the earlier orb behind cover.
+            let Some(r) = comparison(map, idx, l, &row, isolated) else {
+                continue;
+            };
+            Some(r)
+        } else {
+            None
+        };
+        best = Some((row, count, control));
         if count == 0 {
             break;
         }
@@ -202,22 +259,10 @@ fn comparison(
         y as f64,
         0.,
     ];
-    for f in idx
-        .frames
-        .iter()
-        .rev()
-        .filter(|f| f.tick >= 1920 && f.tick < post.tick && f.net >= l.first_net)
-    {
-        if post.engine.checked_sub(f.net) != post.tick.checked_sub(f.tick) {
+    for (f, x, now) in controls(idx, l, post.tick, post.engine) {
+        if isolated && other_effect(f, x.entity, eye, post.angles) {
             continue;
         }
-        let Some(now) = idx.seconds(f) else { continue };
-        if l.stage(f.net, now) != Some(true) {
-            continue;
-        }
-        let Some(x) = f.actors.iter().find(|x| l.consistent(x)) else {
-            continue;
-        };
         let Some(mut shot) = point_test(map, f, &view, x, "orb_closed") else {
             continue;
         };
@@ -319,7 +364,7 @@ pub fn run(home: &Path, a: Events) -> Result<()> {
     let idx: Index = read(&index)?;
     idx.active()?;
     ensure!(
-        a.kind != Kind::Pickup || idx.pickup_scan,
+        (a.kind != Kind::Pickup && !a.isolated) || idx.pickup_scan,
         "Re-index with pickup support and --npcs"
     );
     let registry = npc::Catalog::current(home)?;
@@ -403,16 +448,37 @@ pub fn run(home: &Path, a: Events) -> Result<()> {
     let mut used = BTreeSet::new();
     let mut ticks = Vec::new();
     let mut rows = Vec::new();
-    for (f, x, id, roll, mut event) in candidates.into_iter().take(1024) {
+    let mut probed = 0;
+    for (f, x, id, roll, mut event) in
+        candidates
+            .into_iter()
+            .take(if a.paired { available } else { 1024 })
+    {
         let key = (x.entity, x.serial, x.orb.map(|o| o.0));
         if used.contains(&key) || ticks.iter().any(|t| f.tick.abs_diff(*t) < 128) {
             continue;
         }
-        let Some((mut shot, others)) = camera(&map, f, x, id, a.isolated) else {
+        let pair = if a.paired {
+            let launch = x.orb.context("Missing orb pair")?.0;
+            let l = launches
+                .get(&(x.entity, x.serial, launch))
+                .context("Unknown launch")?;
+            if controls(&idx, l, f.tick, f.net).next().is_none() {
+                continue;
+            }
+            Some((&idx, l))
+        } else {
+            None
+        };
+        if probed == 1024 {
+            break;
+        }
+        probed += 1;
+        let Some((mut shot, others, control)) = camera(&map, f, x, id, a.isolated, pair) else {
             continue;
         };
         shot.pre_roll = roll;
-        if let Some((n, _, open, _, _)) = x.orb {
+        if let Some((_, _, open, _, _)) = x.orb {
             // A hint for re-indexing. Actual ticks must pass the launch tests.
             let now = idx.seconds(f).context("Clock changed")?;
             if !a.before {
@@ -422,12 +488,7 @@ pub fn run(home: &Path, a: Events) -> Result<()> {
                 event["suggested_before_tick"] = json!(prior);
             }
             if a.paired {
-                let l = launches
-                    .get(&(x.entity, x.serial, n))
-                    .context("Unknown launch")?;
-                let Some(control) = comparison(&map, &idx, l, &shot, a.isolated) else {
-                    continue;
-                };
+                let control = control.context("Missing paired control")?;
                 event["paired_tick"] = json!(control.shot.tick);
                 rows.push(control);
             }
@@ -467,14 +528,14 @@ pub fn run(home: &Path, a: Events) -> Result<()> {
         "Source changed during event study"
     );
     println!(
-        "{} proposed views from {available} eligible event snapshots. No labels.",
+        "{} proposed views from {available} eligible event snapshots. {probed} camera searches. No labels.",
         rows.len()
     );
     write(
         &a.out,
         &json!({"source":source,"match_id":idx.match_id,"demo":idx.demo,
             "index_sha256":snap,"launches_sha256":digest,"status":"event_study_only","paired":a.paired,"rows":rows,
-            "pickup_scan":idx.pickup_scan,"known_event_snapshots":available,"labels_produced":0}),
+            "pickup_scan":idx.pickup_scan,"known_event_snapshots":available,"camera_searches":probed,"labels_produced":0}),
     )
 }
 #[cfg(test)]
@@ -509,5 +570,89 @@ mod tests {
         assert_eq!(clocks(&l, &f), None);
         l.first_net = 2340;
         assert_eq!(clocks(&l, &f), Some(1860));
+    }
+}
+
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+    fn orb(n: u32) -> Actor {
+        serde_json::from_value(json!({
+            "kind":"CItemXP","entity":n,"serial":4,"in_stream":true,
+            "orb":[2,32.,32.65,33.35,7],"pos":[150.,0.,0.]
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn only_a_real_control_can_start_a_camera_search() {
+        let l = Launch {
+            entity: 17,
+            serial: 4,
+            launch: 2,
+            subclass: 7,
+            first_net: 2048,
+            last_net: 2136,
+            start: 32.,
+            open: 32.65,
+            close: 33.35,
+        };
+        let mut idx = Index {
+            play: Some(replay::play::Play {
+                start: 2,
+                end_exclusive: 9000,
+                winner: 3,
+            }),
+            match_id: 1,
+            client: 1,
+            pickup_scan: true,
+            demo: "demo".into(),
+            pauses: BTreeMap::from([(1, (0, false))]),
+            frames: vec![Frame {
+                tick: 1978,
+                net: 2078,
+                actors: vec![orb(17)],
+            }],
+        };
+        let count = |i: &Index| controls(i, &l, 2002, 2102).count();
+        assert_eq!(count(&idx), 1);
+        assert!(controls(&idx, &l, 2002, 2103).next().is_none());
+        idx.pauses.insert(2080, (0, true));
+        assert_eq!(count(&idx), 0);
+        idx.pauses.remove(&2080);
+        idx.frames[0].actors[0].in_stream = Some(false);
+        assert_eq!(count(&idx), 0);
+        idx.frames[0].actors[0].in_stream = Some(true);
+        idx.frames[0].actors[0].serial = 5;
+        assert_eq!(count(&idx), 0);
+        idx.frames[0].actors[0].serial = 4;
+        idx.frames[0].actors[0].orb.as_mut().unwrap().0 += 1;
+        assert_eq!(count(&idx), 0);
+    }
+    #[test]
+    fn isolated_study_checks_competing_effects_but_ignores_its_subject() {
+        let mut f = Frame {
+            tick: 1978,
+            net: 2078,
+            actors: vec![orb(17)],
+        };
+        let risk = |f: &Frame| other_effect(f, 17, Vec3::ZERO, [0., 0.]);
+        assert!(!risk(&f));
+        f.actors.push(orb(18));
+        assert!(risk(&f));
+        f.actors[1].orb = None;
+        f.actors[1].skull = Some(0);
+        assert!(risk(&f));
+        f.actors[1].skull = None;
+        f.actors[1].pickup = Some(replay::Pickup {
+            subclass: Some(3),
+            moving_to_recipient: None,
+        });
+        assert!(risk(&f));
+        f.actors[1].pos = [-160., 0., 0.];
+        assert!(!risk(&f));
+        f.actors[1].pos = [-10., 0., 0.];
+        assert!(risk(&f));
+        f.actors[1].in_stream = Some(false);
+        assert!(!risk(&f));
     }
 }
