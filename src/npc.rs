@@ -269,6 +269,10 @@ impl Catalog {
                     "CNPC_BarrackBoss" => n.starts_with("npc_barrack_boss_"),
                     "CNPC_Boss_Tier3" => matches!(n, "npc_boss_tier3" | "alt_npc_boss_tier3"),
                     "CNPC_MidBoss" => n == "npc_super_neutral" && t == 4,
+                    "CNPC_ChessPiece" => {
+                        matches!(n, "citadel_chesspiece_bishop" | "citadel_chesspiece_queen")
+                            && matches!(t, 2 | 3)
+                    }
                     "CNPC_Neutral_Bug" => matches!(
                         n,
                         "npc_neutral_bug" | "npc_neutral_bug_rat" | "npc_neutral_bug_rat_swarm"
@@ -355,6 +359,58 @@ pub fn display(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_chess_models_with_one_class_per_piece() {
+        let cases = [
+            (
+                "citadel_chesspiece_bishop",
+                3894274471,
+                0x341fa539a48f8127,
+                "summon_bishop",
+            ),
+            (
+                "citadel_chesspiece_queen",
+                2040943625,
+                0xacf7afcb9c14c55b,
+                "summon_queen",
+            ),
+        ];
+        let cat = Catalog {
+            definitions: cases
+                .iter()
+                .map(|(name, id, _, _)| {
+                    (
+                        *id,
+                        Def {
+                            name: name.to_string(),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            digest: String::new(),
+            source: install::Source {
+                build: 1,
+                client: 6916,
+                hashes: Map::new(),
+                revision: 0,
+            },
+        };
+        for (name, id, model, vis) in cases {
+            assert_eq!(token(name), id);
+            for (team, actor, handle, accept) in [
+                (2, "CNPC_ChessPiece", model, true),
+                (3, "CNPC_ChessPiece", model, true),
+                (4, "CNPC_ChessPiece", model, false),
+                (2, "CNPC_ChessPiece", 0, false),
+                (3, "CNPC_Neutral_Bug", model, false),
+            ] {
+                let v = cat.observed(Some(id), Some(handle), Some(team), actor, true);
+                assert_eq!(v.class.as_deref().map(visual), accept.then_some(vis));
+                assert_eq!(v.reason.is_none(), accept);
+            }
+        }
+    }
     #[test]
     fn no_carrier_or_unseen_team_inference() {
         assert_eq!(token("trooper_normal"), 1773848083);

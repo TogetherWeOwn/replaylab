@@ -28,6 +28,7 @@ Use `--npcs` at index, review and export for joint hero and NPC coverage. Re-ind
 
 * Ranged, melee and medic troopers have separate Amber and Sapphire classes. The game supplies different models. Guardians use the same model with different team materials. Base Guardians, Shrines and Patrons have different team assets. A separate team annotation needs visible evidence in the actual frame. Index validation rejects a model used by multiple detector classes except for Guardians with their confirmed team materials.
 * Walkers, base sentries and each type of summon have one class per type across both sides. A viewpoint-relative material or a shared mesh alone cannot identify the absolute team. Preserve the side in the audit. Re-evaluate the visual cues after a build or skin change.
+* Bishops and queens have separate appearance classes shared across teams. Re-index old matches containing chess pieces. In client 6916 these two spell objects can have zero health while present in the replay. Neutral insects and rats can lack a health field. For these definitions only, an in-stream entry with a model can prompt visual inspection. See `no_health_signal` in the evidence. Verify the visible object independently. A clock, positive health or a valid model handle alone cannot establish visibility.
 * Jungle creatures use one class per visually distinct type. Neutral and summoned rats share the same model and use `rat`. The audit retains neutral or team origin. The visual-unit-v2 ledger is separate from the earlier pilot, which had two rat labels. Regenerate the reviewed manifests from their original decisions and re-export the dataset. Never carry the old numeric labels into this roster. Weak bookmoths and library watchers are distinct. A neutral has no Amber or Sapphire suffix. Zipline carriers are excluded. Review unresolved definitions separately.
 * A character's visible appearance controls eligibility. Exclude Ivy in clear Stone Form. Keep Metal Skin when the image gives no clear signal. An invisible game rule cannot be learned from the image. Hold the full frame whenever a visible eligible instance might be missing.
 * Orb timing and Deadhead states are research metadata. They are outside this export scope. A timed orb window cannot prove the orb is still on screen. Avoid boundary ticks and verify particle buildup by playing forward. Do not mix earlier exports into a dataset with expanded scope without reviewing them again.
@@ -83,14 +84,31 @@ Paths resolve from the sheet. Use actual captures and correctly matched queue ro
 
 The game operator still has to load the replay and deliver the commands. The binaries do not synthesize user input. For older manual imports, see `capture --help` and `ingest --help`. These imports trust operator-supplied readbacks and lack the screenshot-pair check. Player viewpoints still lack independent pose validation.
 
+### Guided camera sequence
+
+The commands below illustrate one shot. Verify the match number against the replay overlay first. Supply a comma-separated row list for a batch. All row numbers are zero-based. Keep the queue, calibration, original images and replay unchanged. The capture folder and paths stay on the local PC.
+
+    & $lab sequence round-a audit-queue.json match.dem reference.png --match-id 123456 --rows 0
+    & $lab next round-a
+    & $lab next round-a --step 0 --image before.png
+    & $lab next round-a --step 1 --image arrived.png
+    & $lab next round-a --step 2 --image clean.png
+    & $lab verify-frames round-a/sheet.json pending
+
+Each response gives the step, console state and numeric commands for the next local capture. Wait for the seek to settle before pausing and stepping. At the arrival stage let playback run through the requested ticks before entering `getpos`. Use the clean frame only after closing the console without moving. A rejected input does not advance the step. Run `next` without an image to resume. After a successful step do not resend a previous relative step command. If the replay moved independently or a message interrupted the console, use `next round-a --retry-in round-b` during an incomplete shot. It retains all completed steps in a fresh folder, leaves the earlier attempt intact and starts the interrupted shot with a new seek. Confirm the paused match again before sending any command.
+
+The final sheet retains original file paths. `verify-frames` rereads the clocks, pose, margins and content digests from the original inputs and creates pending captures. An accepted sheet still needs review. No model or image-generation service participates in these commands.
+
 ## Review and export
 
     & $lab review index-dir pending draft --npcs --locations sites.json --split val
     Copy-Item draft/template.json draft/decisions.json
     # Inspect the frames and edit the copy before the next command.
-    & $lab review index-dir pending checked --npcs --locations sites.json --split val --decisions draft/decisions.json
+    & $lab review index-dir pending checked --npcs --locations sites.json --split val --decisions draft/decisions.json --cross-check
     & $lab export checked/reviewed.json review640 --npcs --size 640 --preview --stats --min-train-images 10 --min-train-groups 3
     & $lab stats review640 --min-train-images 10 --min-train-groups 3
+
+Use `--cross-check` with decisions for isolated shots. It rejects a missing primary or a strongly projected unaccounted actor, a completely blocked label and boxes far from the actor's projected pivot. The tolerance is one projected metre capped at 18% of the image width. The check is conservative. If projection and pixels disagree, hold the image for investigation. It cannot certify tight edges or find every missing object.
 
 Use the appropriate split and a fresh destination every time. Keep every view of one match in one split. The optional locations reference must be the same at review and approval. To combine multiple manifests, repeat `--add other/reviewed.json`. Omit `--npcs` at each stage for a hero-only experiment. A hero-only review cannot authorize a joint export.
 
@@ -100,6 +118,8 @@ Use the appropriate split and a fresh destination every time. Keep every view of
 * Set `verified_full_frame` and list the actual `reviewed_sizes`, such as [320, 640], only after all objects are resolved. Leave any uncertain frame on hold. The proposal command can compare a later fixed-camera background, but a proposal cannot approve a box. A manual decision records the reviewer’s judgment. Use independent checks for accuracy.
 
 ## Inspection without training
+
+For a replay-only verification set, add `--require-clock-proof` to both `export` and `stats`. Export checks the pending capture receipt against the approved review, source image, replay, clocks and camera. The statistics command validates the stored record. Keep the original files for a full re-export. This mode rejects manually entered clocks and synthetic frames. In mixed diagnostics, review the separate clock counts in the per-class rows and the overall capture sources before interpreting totals.
 
 A normal export has no preview directory. Use `--preview` to draw copies in `previews/<split>`. The renderer reads the written YOLO text, then draws a class-specific color, readable class name and bounding box. Keep these copies outside every image list. The only image roots in data.yaml are under images. The names in classes.json and data.yaml are the stable keys. The local YAML contains the absolute export path.
 

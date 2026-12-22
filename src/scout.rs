@@ -206,7 +206,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
             })
             .filter(|f| {
                 f.actors.iter().any(|o| {
-                    if !o.hp.is_some_and(|h| h > 0) || a.actor.is_some_and(|n| n != o.entity) {
+                    if !o.review_candidate() || a.actor.is_some_and(|n| n != o.entity) {
                         return false;
                     }
                     if let Some(id) = hero {

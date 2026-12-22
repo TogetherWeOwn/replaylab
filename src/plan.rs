@@ -66,10 +66,74 @@ fn shoulder(map: &Map, a: &Actor) -> Option<View> {
 fn visible_actor(a: &Actor) -> bool {
     a.hero.is_some_and(|id| id > 0) && a.hp.is_some_and(|hp| hp > 0)
 }
+// Camera heuristics for unusual pivots. These are never label dimensions.
+// The lantern rig hangs above the spawn point. Its strong variant is scaled
+// to 1.65 on client 6916. A floor-height fly cam clipped everything but a tassel.
+fn custom_view(definition: &str) -> Option<(f32, f32)> {
+    Some(match definition {
+        "neutral_lantern_strong" => (3.4, 6.4),
+        "neutral_lantern_normal" => (1.7, 4.7),
+        "neutral_lantern_weak" => (1., 3.8),
+        "neutral_sinners_sacrifice" => (1.84, 5.9),
+        "npc_neutral_bug" => (0.06, 1.55),
+        "npc_neutral_bug_rat" | "npc_neutral_bug_rat_swarm" => (0.32, 2.4),
+        "neutral_mushroom_strong" => (2.05, 6.3),
+        "neutral_underground_strong" | "neutral_library_strong" => (1.8, 6.2),
+        "neutral_barrel_01_strong" | "neutral_barrel_02_strong" => (1.68, 5.9),
+        "neutral_specimen_strong" | "neutral_plant_strong" | "neutral_drain_creature_strong" => {
+            (1.52, 5.6)
+        }
+        _ => return None,
+    })
+}
+fn subject(a: &Actor) -> &str {
+    a.unit
+        .as_ref()
+        .and_then(|u| u.definition.as_deref())
+        .unwrap_or_default()
+}
+fn incline(definition: &str, i: u32) -> f32 {
+    let n = (i % 3) as usize;
+    match definition {
+        "npc_neutral_bug" => [49., 61., 34.][n],
+        "npc_neutral_bug_rat" | "npc_neutral_bug_rat_swarm" => [22., 33., 42.][n],
+        k if k.starts_with("neutral_lantern_") => [-12., 0., 9.][n],
+        _ => [8., 13., 18.][n],
+    }
+}
+#[test]
+fn subjects_at_different_scales_fit_the_planned_view() {
+    // Same 16:9 vertical FOV as inspect_view. Exercise both ends of a
+    // conservative height range before sending a view for actual pixel review.
+    for (definition, top) in [
+        ("neutral_lantern_strong", 6.75),
+        ("neutral_lantern_normal", 3.21),
+        ("neutral_sinners_sacrifice", 3.68),
+        ("npc_neutral_bug", 0.08),
+        ("neutral_barrel_01_strong", 3.42),
+    ] {
+        let (height, distance) = custom_view(definition).unwrap();
+        for i in 0..3 {
+            let (dir, _, down) = axes([incline(definition, i), 15.]);
+            let eye = Vec3::Z * height - dir * distance;
+            assert!(eye.z > 0.);
+            for point in [0., top] {
+                let q = Vec3::Z * point - eye;
+                let v = 0.5 + (2. / 3.) * q.dot(down) / q.dot(dir);
+                assert!((0.05..0.95).contains(&v), "{definition}: {v}");
+            }
+        }
+    }
+    assert!(custom_view("unknown").is_none());
+}
+
 // Aiming and ray sampling only. This height never defines the edges of a label.
 fn pivot_height(a: &Actor) -> f32 {
     if a.orb.is_some() || a.skull.is_some() {
         return 0.;
+    }
+    if let Some((height, _)) = custom_view(subject(a)) {
+        return height;
     }
     match a.unit.as_ref().and_then(|u| u.class.as_deref()) {
         Some(k) if k.starts_with("walker_") || k.starts_with("patron_") => 3.5,
@@ -126,7 +190,7 @@ fn point_test(map: &Map, f: &Frame, v: &View, a: &Actor, id: &str) -> Option<Can
                     || b.unit
                         .as_ref()
                         .is_some_and(|u| !u.in_stream || u.reason.as_deref() == Some("carrier"))
-                    || !b.hp.is_some_and(|x| x > 0)
+                    || !b.review_candidate()
                     || !(b.hero.is_some() || b.kind.starts_with("CNPC_"))
                 {
                     return false;
@@ -227,7 +291,7 @@ fn frame(
             .as_ref()
             .filter(|v| v.in_stream)
             .and_then(|v| v.class.as_ref())
-            && a.hp.unwrap_or(0) > 0
+            && a.review_candidate()
         {
             key.clone()
         } else {
@@ -245,13 +309,15 @@ fn frame(
         let pivot = Vec3::from(a.pos) + Vec3::Z * pivot_height(a) * M;
         for i in 0..fly {
             let angles = [
-                8. + (i % 3) as f32 * 5.,
+                incline(subject(a), i),
                 (360. * i as f32 / fly as f32 + ((f.tick ^ a.entity) % 360) as f32) % 360.,
             ];
             let (dir, right, down) = axes(angles);
             let eye = pivot
                 - dir
-                    * if a.unit.is_some() {
+                    * if let Some((_, distance)) = custom_view(subject(a)) {
+                        (1. + (i % 4) as f32 * 0.18) * distance * M
+                    } else if a.unit.is_some() {
                         (5. + (i % 4) as f32 * 2.) * M * pivot_height(a).max(0.9)
                     } else if visible_actor(a) {
                         (6. + (i % 4) as f32 * 2.) * M
@@ -417,7 +483,7 @@ pub(crate) fn inspect_view(
         visible_actor(a)
             || a.unit
                 .as_ref()
-                .is_some_and(|u| u.in_stream && u.class.is_some() && a.hp.is_some_and(|hp| hp > 0))
+                .is_some_and(|u| u.in_stream && u.class.is_some() && a.review_candidate())
     }) {
         let scale = pivot_height(a);
         let base = Vec3::from(a.pos);

@@ -18,6 +18,9 @@ pub struct Review {
     /// Filled-in decisions from a prior template. Omit to draft a template.
     #[arg(long)]
     pub decisions: Option<PathBuf>,
+    /// Reject unlikely box positions and omitted high-visibility candidates.
+    #[arg(long, requires = "decisions")]
+    pub cross_check: bool,
     #[arg(long,default_value="test",value_parser=["train","val","test"])]
     pub split: String,
     /// Account for every NPC as well as every hero in this frame.
@@ -132,7 +135,7 @@ fn conclude(
                     "Unit team mismatch"
                 );
                 ensure!(
-                    actor.hp.is_some_and(|x| x > 0),
+                    actor.review_candidate(),
                     "Check dead or transitioning actor separately"
                 );
                 objects.push(Item {
@@ -247,6 +250,7 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
     let mut expected = Vec::new();
     let mut sources = Map::new();
     let mut traces = Vec::new();
+    let mut projections = Vec::new();
     let mut paths = fs::read_dir(a.captures)?.collect::<std::io::Result<Vec<_>>>()?;
     paths.sort_by_key(|x| x.file_name());
     for e in paths {
@@ -331,13 +335,20 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
             disposition: "hold".into(),
             reviewed_sizes: vec![],
         });
+        let no_health_signal: Vec<_> = frame
+            .actors
+            .iter()
+            .filter(|o| o.hp.is_none_or(|v| v <= 0) && o.review_candidate())
+            .map(|o| o.entity)
+            .collect();
         let inactive: Vec<_> = frame
             .actors
             .iter()
             .filter(|o| o.unit.as_ref().is_some_and(|u| !u.in_stream))
             .map(|o| o.entity)
             .collect();
-        traces.push(json!({"out_of_stream":inactive,"frame_sha256":digest,"path":path,"tick":tick,"queue_row":data["queue_row"],"geometry_only":candidates,"dimensions":[w,h],"target":target,"pose":pose,"from":from,"engine":engine}));
+        traces.push(json!({"no_health_signal":no_health_signal,"out_of_stream":inactive,"frame_sha256":digest,"path":path,"tick":tick,"queue_row":data["queue_row"],"geometry_only":candidates,"dimensions":[w,h],"target":target,"pose":pose,"from":from,"engine":engine}));
+        projections.push((w, candidates));
     }
     ensure!(!expected.is_empty(), "No fly captures");
     let parent = a
@@ -367,9 +378,12 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
         }
         current.extend(&mut classes)?;
         let mut samples = vec![];
-        for (review, entry) in d.decisions.iter().zip(&expected) {
+        for ((review, entry), (w, points)) in d.decisions.iter().zip(&expected).zip(&projections) {
             let (f, path) = &sources[&entry.frame_sha256];
             if let Some(s) = conclude(review, entry, f, path, &group, &a.split)? {
+                if a.cross_check {
+                    cross_check(review, &s.objects, points, *w)?;
+                }
                 samples.push(s);
             }
         }
@@ -412,7 +426,7 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
     }
     write(
         &out.join("evidence.json"),
-        &json!({"demo":idx.demo,"match_id":idx.match_id,"source":src,"names":roster.names,"location_sha256":location_sha256,"visual_classes":registry.as_ref().map(|r|r.class_links()),"frames":traces}),
+        &json!({"demo":idx.demo,"match_id":idx.match_id,"source":src,"names":roster.names,"location_sha256":location_sha256,"cross_check":a.cross_check,"visual_classes":registry.as_ref().map(|r|r.class_links()),"frames":traces}),
     )?;
     fs::rename(out, &a.out)?;
     Ok(())
@@ -438,6 +452,36 @@ mod tests {
             skull: None,
             orb: None,
         }
+    }
+    #[test]
+    fn health_exceptions_cannot_promote_dead_heroes_or_mismatched_units() {
+        let mut a = actor(77, 2);
+        a.hp = Some(0);
+        assert!(!a.review_candidate());
+        a.hero = None;
+        a.kind = "CNPC_ChessPiece".into();
+        a.unit = Some(npc::Unit {
+            in_stream: true,
+            token: Some(3894274471),
+            model: Some("341fa539a48f8127".into()),
+            definition: Some("citadel_chesspiece_bishop".into()),
+            class: Some("summon_bishop_amber".into()),
+            reason: None,
+        });
+        assert!(a.review_candidate());
+        a.hp = None;
+        assert!(!a.review_candidate());
+        a.team = Some(4);
+        a.kind = "CNPC_Neutral_Bug".into();
+        assert!(!a.review_candidate());
+        a.unit.as_mut().unwrap().definition = Some("npc_neutral_bug".into());
+        a.unit.as_mut().unwrap().class = Some("neutral_bug".into());
+        assert!(a.review_candidate());
+        a.hp = Some(0);
+        assert!(!a.review_candidate());
+        a.hp = None;
+        a.unit.as_mut().unwrap().in_stream = false;
+        assert!(!a.review_candidate());
     }
     #[test]
     fn verify_every_actor_and_ivy_exception() -> Result<()> {
@@ -492,4 +536,105 @@ mod tests {
         assert!(apply(&r).is_err());
         Ok(())
     }
+}
+
+// A second, independent rejection test. Never derive any box edge or
+// permission to label a frame from these rays. Designed for isolated QA.
+fn cross_check(
+    review: &Decision,
+    objects: &[Item],
+    points: &[plan::Projected],
+    width: u32,
+) -> Result<()> {
+    for o in objects {
+        let p = points
+            .iter()
+            .find(|p| p.id == u32::from(o.id))
+            .with_context(|| format!("No projection for visible actor {}", o.id))?;
+        ensure!(
+            p.clear > 0
+                && p.depth_m.is_finite()
+                && p.depth_m > 0.
+                && npc::visual(&p.class) == o.class,
+            "Check identity or blocked actor {}",
+            o.id
+        );
+        let [l, t, r, b] = o.bbox.map(|n| n as f32);
+        // Allow one projected metre of origin uncertainty, capped at 18% of
+        // width. Floating and jumping bodies can move relative to their pivot.
+        let margin = (0.375 * width as f32 / p.depth_m).min(width as f32 * 0.18);
+        let separation = (l - p.x).max(p.x - r).max(t - p.y).max(p.y - b);
+        ensure!(
+            p.x.is_finite() && p.y.is_finite() && separation <= margin,
+            "Box far from actor {} at tick {}",
+            o.id,
+            review.tick
+        );
+    }
+    for p in points {
+        let likely = p.primary || (p.clear >= 15 && p.clear * 2 >= p.on_screen);
+        if !likely {
+            continue;
+        }
+        let stone = review
+            .actors
+            .iter()
+            .any(|a| a.id == p.id && a.class == "hero_20" && a.disposition == "stone_form");
+        ensure!(
+            stone || objects.iter().any(|o| u32::from(o.id) == p.id),
+            "Check unlabelled actor {} at tick {} or hold this frame",
+            p.id,
+            review.tick
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result<()> {
+    let mut review = Decision {
+        frame_sha256: String::new(),
+        tick: 900,
+        disposition: "verified_full_frame".into(),
+        reviewed_sizes: vec![640],
+        actors: vec![],
+    };
+    let mut item = Item {
+        id: 1,
+        class: "hero_20".into(),
+        bbox: [550, 300, 630, 500],
+        pixels: 0,
+        team: Some(2),
+        relation: None,
+    };
+    let mut points = [plan::Projected {
+        id: 1,
+        class: "hero_20".into(),
+        x: 595.,
+        y: 390.,
+        depth_m: 4.,
+        clear: 35,
+        on_screen: 35,
+        surface_mask: 0,
+        watch: true,
+        edge_check: false,
+        primary: true,
+    }];
+    cross_check(&review, std::slice::from_ref(&item), &points, 1280)?;
+    item.bbox = [20, 300, 100, 500];
+    assert!(cross_check(&review, &[item], &points, 1280).is_err());
+    assert!(cross_check(&review, &[], &points, 1280).is_err());
+    points[0].primary = false;
+    assert!(cross_check(&review, &[], &points, 1280).is_err());
+    points[0].clear = 1;
+    cross_check(&review, &[], &points, 1280)?;
+    points[0].primary = true;
+    review.actors.push(DecisionActor {
+        id: 1,
+        class: "hero_20".into(),
+        bbox: None,
+        disposition: "stone_form".into(),
+    });
+    cross_check(&review, &[], &points, 1280)?;
+    Ok(())
 }

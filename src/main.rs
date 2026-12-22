@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 mod capture;
+mod chain;
 mod collect;
 mod dataset;
 mod fetch;
@@ -25,6 +26,7 @@ mod replay;
 mod review;
 mod roster;
 mod screen;
+mod sequence;
 fn write(p: &Path, v: &impl Serialize) -> Result<()> {
     fs::write(p, serde_json::to_vec_pretty(v)?)?;
     Ok(())
@@ -65,6 +67,10 @@ enum Action {
     Readout(readout::Readout),
     /// Verify a local sheet of raw console pairs, scene margins and photographs.
     VerifyFrames(proof::VerifyFrames),
+    /// Create a resumable plan for a confirmed, paused replay. Never sends input.
+    Sequence(sequence::Sequence),
+    /// Request the next capture or submit a local image for the specified step.
+    Next(sequence::Next),
     /// Import observations from a collection into separate pending folders.
     Ingest(ingest::Ingest),
     /// Suggest a hero box for review from a matching later background.
@@ -83,6 +89,9 @@ enum Action {
         min_train_images: usize,
         #[arg(long, default_value_t = 0)]
         min_train_groups: usize,
+        /// Reject anything other than a reviewed, clock-verified replay.
+        #[arg(long)]
+        require_clock_proof: bool,
     },
     Export {
         manifest: PathBuf,
@@ -146,6 +155,8 @@ fn main() -> Result<()> {
     let dir = home()?;
     match cmd {
         Action::Screen(a) => screen::run(a)?,
+        Action::Sequence(a) => sequence::start(a)?,
+        Action::Next(a) => sequence::next(a)?,
         Action::Collect(a) => collect::run(&dir, a)?,
         Action::Fetch(a) => fetch::run(&dir, a)?,
         Action::Index {
@@ -197,6 +208,7 @@ fn main() -> Result<()> {
             dataset,
             min_train_images,
             min_train_groups,
+            require_clock_proof,
         } => quality::inspect(
             &dataset,
             &quality::Options {
@@ -207,6 +219,7 @@ fn main() -> Result<()> {
                 roster: None,
                 npcs: false,
                 add: vec![],
+                require_clock_proof,
             },
             false,
         )?,

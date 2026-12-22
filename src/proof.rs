@@ -37,7 +37,7 @@ struct Shot {
 // open, its right and bottom margins show the scene. Require those pixels to
 // survive closing the console, including both bright and dark scenes.
 #[derive(Serialize, Debug)]
-struct Change {
+pub(super) struct Change {
     mean: f64,
     changed_fraction: f64,
     pixels: u64,
@@ -65,7 +65,7 @@ fn change(a: &RgbImage, b: &RgbImage, rect: [u32; 4]) -> Change {
         pixels: count,
     }
 }
-fn continuity(console: &RgbImage, frame: &RgbImage) -> Result<[Change; 2]> {
+pub(super) fn continuity(console: &RgbImage, frame: &RgbImage) -> Result<[Change; 2]> {
     ensure!(
         console.dimensions() == (2560, 1440) && frame.dimensions() == console.dimensions(),
         "Uncalibrated window or changed dimensions"
@@ -86,7 +86,7 @@ fn continuity(console: &RgbImage, frame: &RgbImage) -> Result<[Change; 2]> {
     );
     Ok([right, bottom])
 }
-fn picture(path: &Path) -> Result<(RgbImage, String)> {
+pub(super) fn picture(path: &Path) -> Result<(RgbImage, String)> {
     ensure!(
         image::image_dimensions(path)? == (2560, 1440),
         "Expected original 2560x1440 capture"

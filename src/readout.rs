@@ -285,7 +285,7 @@ fn fits(l: &[Option<Glyph>], from: usize, text: &str) -> bool {
             .all(|(g, c)| g.is_none() == (c == b' '))
     })
 }
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Reading {
     pub engine: u32,
     pub tick: u32,

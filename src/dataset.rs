@@ -360,6 +360,11 @@ pub fn export(
             }
             validate(s, (w, h), size)?;
         }
+        let clock = chain::load(s).with_context(|| format!("Clock evidence for frame {i}"))?;
+        ensure!(
+            !options.require_clock_proof || clock.is_some(),
+            "Frame {i} lacks verified replay clock images"
+        );
         let mut labels = String::new();
         for o in &s.objects {
             ensure!(
@@ -400,7 +405,7 @@ pub fn export(
         writeln!(
             manifest,
             "{}",
-            serde_json::json!({"id":name,"source_dimensions":[w,h],"size":size,"label_sha256":label_sha256,"group":s.group,"split":split,"view":s.view,"input":s.hash,"origin_sha256":s.origin.as_ref().map(|o|&o.sha256),"output":digest,"objects":s.objects,"evidence":s.evidence,"excluded_mask_ids":s.mask_excludes,"pooled":pool,"mask_sha256":s.mask_hash})
+            serde_json::json!({"id":name,"source_dimensions":[w,h],"size":size,"label_sha256":label_sha256,"group":s.group,"split":split,"view":s.view,"input":s.hash,"origin_sha256":s.origin.as_ref().map(|o|&o.sha256),"output":digest,"objects":s.objects,"evidence":s.evidence,"excluded_mask_ids":s.mask_excludes,"pooled":pool,"clock":clock,"mask_sha256":s.mask_hash})
         )?;
     }
     drop(manifest);

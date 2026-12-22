@@ -13,6 +13,9 @@ pub struct Options {
     /// Require complete hero + unit labels. Incompatible with hero-only reviews.
     #[arg(long)]
     pub npcs: bool,
+    /// Reject renders and manual imports without original capture receipts.
+    #[arg(long)]
+    pub require_clock_proof: bool,
     #[arg(skip)]
     pub roster: Option<roster::Roster>,
     /// Additional manifests, reconciled by class name. Reject duplicate images and split leaks.
@@ -40,6 +43,11 @@ pub struct Counts {
     distinct_groups: usize,
     reviewed_images: usize,
     reviewed_groups: usize,
+    clock_images: usize,
+    clock_instances: usize,
+    clock_groups: usize,
+    #[serde(skip)]
+    proved_matches: Set<String>,
     #[serde(skip)]
     verified_groups: Set<String>,
     small: usize,
@@ -52,6 +60,14 @@ pub struct Counts {
 impl Counts {
     fn add(&mut self, row: &Row, first: bool, area: f64) {
         self.instances += 1;
+        if row.clock.is_some() {
+            self.clock_instances += 1;
+            if first {
+                self.clock_images += 1;
+                self.proved_matches.insert(row.group.clone());
+                self.clock_groups = self.proved_matches.len();
+            }
+        }
         if first {
             self.images += 1;
             if row.evidence == "reviewed" {
@@ -80,6 +96,9 @@ struct Row {
     split: String,
     view: String,
     evidence: String,
+    input: String,
+    #[serde(default)]
+    clock: Option<chain::Clock>,
     output: String,
     objects: Vec<Item>,
     pooled: bool,
@@ -227,6 +246,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
     let mut families = inventory::Inventory::default();
     let mut source_frames: Map<String, Map<String, usize>> = Map::new();
     let mut match_splits = Map::new();
+    let mut capture_frames: Map<String, Map<String, usize>> = Map::new();
     let titles = classes
         .iter()
         .map(|n| {
@@ -282,6 +302,32 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             !npcs || (!row.pooled && row.excluded_mask_ids.values().all(|v| v == "orb")),
             "Unsupported NPC exclusion"
         );
+        let proof = if let Some(clock) = &row.clock {
+            ensure!(
+                row.evidence == "reviewed"
+                    && row.view == "fly"
+                    && row.source_dimensions == [2560, 1440],
+                "Impossible clock source"
+            );
+            clock.check(&row.group, &row.input)?;
+            "verified_replay"
+        } else {
+            ensure!(
+                !opt.require_clock_proof,
+                "{} lacks a replay clock receipt",
+                row.id
+            );
+            if row.evidence == "reviewed" {
+                "manual_review"
+            } else {
+                "synthetic_mask"
+            }
+        };
+        *capture_frames
+            .entry(row.split.clone())
+            .or_default()
+            .entry(proof.to_owned())
+            .or_default() += 1;
         families.add(&row.group, &row.split, &row.excluded_mask_ids)?;
         if let Some(id) = row
             .group
@@ -401,7 +447,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
     let mut rows = Vec::new();
     let mut deficits = 0;
     let mut csv = String::from(
-        "id,class,display_name,split,instances,images,distinct_groups,small,medium,large,train_image_gap,train_group_gap,reviewed_images,reviewed_groups,reviewed_instances,synthetic_instances,source_amber,source_sapphire,source_neutral,source_unknown,reviewed_train_image_gap,reviewed_train_group_gap\n",
+        "id,class,display_name,split,instances,images,distinct_groups,small,medium,large,train_image_gap,train_group_gap,reviewed_images,reviewed_groups,reviewed_instances,synthetic_instances,source_amber,source_sapphire,source_neutral,source_unknown,reviewed_train_image_gap,reviewed_train_group_gap,clock_images,clock_groups,clock_instances\n",
     );
     for (i, (name, c)) in classes.iter().zip(&counts).enumerate() {
         ensure!(
@@ -454,7 +500,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             let a = &c[split];
             writeln!(
                 csv,
-                "{i},{name},\"{}\",{split},{},{},{},{},{},{},{need},{groups},{},{},{},{},{},{},{},{},{need_real},{groups_real}",
+                "{i},{name},\"{}\",{split},{},{},{},{},{},{},{need},{groups},{},{},{},{},{},{},{},{},{need_real},{groups_real},{},{},{}",
                 titles[i].replace('"', "\"\""),
                 a.instances,
                 a.images,
@@ -475,7 +521,10 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
                     .copied()
                     .unwrap_or_default(),
                 a.by_source_team.get("neutral").copied().unwrap_or_default(),
-                a.by_source_team.get("unknown").copied().unwrap_or_default()
+                a.by_source_team.get("unknown").copied().unwrap_or_default(),
+                a.clock_images,
+                a.clock_groups,
+                a.clock_instances
             )?;
         }
         rows.push(json!({"id":i,"class":name,"display_name":titles[i],"color_rgb":preview::color(name),"split":c,"instances":c.values().map(|x|x.instances).sum::<usize>(),"images":c.values().map(|x|x.images).sum::<usize>(),"flags":flags,"train_image_gap":need,"train_group_gap":groups,"reviewed_train_image_gap":need_real,"reviewed_train_group_gap":groups_real}));
@@ -506,7 +555,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             vec!["trooper", "neutral", "orb_open", "orb_closed", "deadhead"],
         )
     };
-    let report = json!({"classes":rows,"frames":seen.len(),"instances":total,"empty":empty,"split_frames":frames,"class_count":classes.len(),"size":resolution,"groups":groups.len(),"classes_with_gaps":deficits,"train_image_target":opt.min_train_images,"train_group_target":opt.min_train_groups,"scale_note":"Area in exported pixels. Small below 32 squared, medium below 96 squared.","coverage_only":true,"source_frames":source_frames,"match_splits":match_splits,"class_map_sha256":install::sha(&root.join("classes.json"))?,"excluded_families":exclusions,"scope":scope,"held_for_npcs":unit_review.as_ref().map(|r|&r["held_count"]),"unsupported":unsupported,"scale_authorized":false,"roster":roster});
+    let report = json!({"classes":rows,"frames":seen.len(),"instances":total,"empty":empty,"split_frames":frames,"class_count":classes.len(),"size":resolution,"groups":groups.len(),"classes_with_gaps":deficits,"train_image_target":opt.min_train_images,"train_group_target":opt.min_train_groups,"scale_note":"Area in exported pixels. Small below 32 squared, medium below 96 squared.","coverage_only":true,"source_frames":source_frames,"capture_frames":capture_frames,"match_splits":match_splits,"class_map_sha256":install::sha(&root.join("classes.json"))?,"excluded_families":exclusions,"scope":scope,"held_for_npcs":unit_review.as_ref().map(|r|&r["held_count"]),"unsupported":unsupported,"scale_authorized":false,"roster":roster});
     if create && (opt.stats || opt.min_train_images > 0 || opt.min_train_groups > 0) {
         write(&root.join("stats.json"), &report)?;
         fs::write(root.join("stats.csv"), csv)?;

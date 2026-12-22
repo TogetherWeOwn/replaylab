@@ -309,6 +309,49 @@ pub struct Actor {
     pub skull: Option<i32>,
     pub orb: Option<(i32, f32, f32, f32, u32)>,
 }
+impl Actor {
+    // Review eligibility only. Network health is absent on two critter
+    // definitions and is always zero on these spell pieces on client 6916.
+    // Unknown, dead or stale actors must not get a general exemption.
+    pub fn review_candidate(&self) -> bool {
+        if self.hp.is_some_and(|h| h > 0) {
+            return true;
+        }
+        let Some(u) = &self.unit else {
+            return false;
+        };
+        if !u.in_stream
+            || u.reason.is_some()
+            || u.class.is_none()
+            || u.token.is_none()
+            || u.model
+                .as_deref()
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+                .is_none_or(|m| m == 0 || m == u64::MAX)
+        {
+            return false;
+        }
+        matches!(
+            (
+                self.kind.as_str(),
+                self.team,
+                self.hp,
+                u.definition.as_deref()
+            ),
+            (
+                "CNPC_Neutral_Bug",
+                Some(4),
+                None,
+                Some("npc_neutral_bug" | "npc_neutral_bug_rat")
+            ) | (
+                "CNPC_ChessPiece",
+                Some(2 | 3),
+                Some(0),
+                Some("citadel_chesspiece_bishop" | "citadel_chesspiece_queen")
+            )
+        )
+    }
+}
 #[derive(Serialize, Deserialize)]
 pub struct Frame {
     pub tick: u32,
