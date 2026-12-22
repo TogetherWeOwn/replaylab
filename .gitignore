@@ -5,6 +5,7 @@
 !/README.md
 !/src/
 !/src/*.rs
+!/src/targets.txt
 !/src/bin/
 !/src/bin/*.rs
 !/tests/

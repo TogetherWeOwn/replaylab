@@ -17,6 +17,7 @@ pub struct Unit {
 #[derive(Default, Debug)]
 struct Def {
     name: String,
+    blocks_bullets: bool,
     models: Map<String, String>,
 }
 pub struct Catalog {
@@ -73,6 +74,14 @@ fn parse(raw: &str) -> Result<Map<u32, Def>> {
             }
         }
         if let Some(k) = current
+            && matches!(
+                line.strip_prefix("\t\t").map(str::trim_end),
+                Some("m_bDamagedByBullets = false" | "m_bShouldTakeDamage = false")
+            )
+        {
+            all.get_mut(&k).unwrap().blocks_bullets = true;
+        }
+        if let Some(k) = current
             && let Some(s) = line.strip_prefix("\t\tm_s")
             && let Some((kind, value)) = s.split_once("ModelName = resource_name:\"")
             && let Some(path) = value.strip_suffix(".vmdl\"")
@@ -103,6 +112,46 @@ fn parse(raw: &str) -> Result<Map<u32, Def>> {
         );
     }
     Ok(all)
+}
+fn check_damage_policy(definitions: &Map<u32, Def>) -> Result<()> {
+    for def in definitions.values().filter(|d| d.blocks_bullets) {
+        for team in [2, 3, 4] {
+            if let Some(key) = identification(&def.name, team) {
+                ensure!(
+                    !target(&key),
+                    "{} now blocks bullet damage. Recheck training class {key} before exporting",
+                    def.name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn patch_disabling_bullets_conflicts_only_with_selected_classes() -> Result<()> {
+    let source = [
+        "trooper_normal",
+        "trooper_melee",
+        "trooper_medic",
+        "npc_boss_tier1",
+        "npc_super_neutral",
+    ]
+    .map(|n| {
+        format!("\t{n} =\n\t{{\n\t\tm_sModelName = resource_name:\"models/test.vmdl\"\n\t}}\n")
+    })
+    .join("");
+    for flag in ["m_bShouldTakeDamage", "m_bDamagedByBullets"] {
+        let patch = |n: &str| {
+            source.replace(
+                &format!("\t{n} =\n\t{{"),
+                &format!("\t{n} =\n\t{{\n\t\t{flag} = false"),
+            )
+        };
+        check_damage_policy(&parse(&patch("npc_super_neutral"))?)?;
+        let defs = parse(&patch("trooper_normal"))?;
+        assert!(check_damage_policy(&defs).is_err());
+    }
+    Ok(())
 }
 fn side(team: u32) -> Option<&'static str> {
     match team {
@@ -173,9 +222,36 @@ pub(crate) fn identification(name: &str, team: u32) -> Option<String> {
 }
 
 impl Catalog {
+    /// A patch can disable bullet damage without changing a unit's model.
+    /// Keep the raw catalog usable for inspection and preserve existing label IDs.
+    pub(crate) fn training(home: &Path) -> Result<Self> {
+        let catalog = Self::current(home)?;
+        check_damage_policy(&catalog.definitions)?;
+        Ok(catalog)
+    }
     pub fn current(home: &Path) -> Result<Self> {
         let (game, source) = install::identity()?;
         install::active(home, &source)?;
+        Self::prepare(home, &game, &source)
+    }
+
+    fn load(dir: &Path, source: &install::Source) -> Result<Self> {
+        let path = dir.join("scripts/npc_units.vdata");
+        let digest = install::sha(&path)?;
+        ensure!(
+            &read::<install::Source>(&dir.join("game.json"))? == source
+                && read::<String>(&dir.join("definition-sha256.json"))? == digest,
+            "Unit cache changed"
+        );
+        let definitions = parse(&fs::read_to_string(path)?)?;
+        Ok(Self {
+            definitions,
+            digest,
+            source: source.clone(),
+        })
+    }
+
+    pub(crate) fn prepare(home: &Path, game: &Path, source: &install::Source) -> Result<Self> {
         let root = home.join("units");
         fs::create_dir_all(&root)?;
         let lock = fs::OpenOptions::new()
@@ -184,44 +260,51 @@ impl Catalog {
             .truncate(false)
             .open(root.join("catalog.lock"))?;
         fs2::FileExt::try_lock_exclusive(&lock).context("NPC cache is in use")?;
-        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&source)?));
+        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(source)?));
         let cached = root.join(key);
         let file = Path::new("scripts/npc_units.vdata");
-        if !cached.exists() {
-            let tmp = tempfile::tempdir_in(&root)?;
-            install::extract(
-                &install::vrf()?,
-                &game,
-                "pak01_dir.vpk",
-                "scripts/npc_units.vdata_c",
-                tmp.path(),
-                false,
-            )?;
-            ensure!(
-                install::identity()?.1 == source,
-                "Game changed while reading NPCs"
-            );
-            let path = tmp.path().join(file);
-            parse(&fs::read_to_string(&path)?)?;
-            write(
-                &tmp.path().join("definition-sha256.json"),
-                &install::sha(&path)?,
-            )?;
-            write(&tmp.path().join("game.json"), &source)?;
-            fs::rename(tmp.path(), &cached)?;
+        if let Ok(catalog) = Self::load(&cached, source) {
+            return Ok(catalog);
         }
-        let digest = install::sha(&cached.join(file))?;
+        let tmp = tempfile::tempdir_in(&root)?;
+        install::extract(
+            &install::vrf()?,
+            game,
+            "pak01_dir.vpk",
+            "scripts/npc_units.vdata_c",
+            tmp.path(),
+            false,
+        )?;
         ensure!(
-            read::<install::Source>(&cached.join("game.json"))? == source
-                && read::<String>(&cached.join("definition-sha256.json"))? == digest,
-            "Unit cache changed"
+            &install::identity()?.1 == source,
+            "Game changed while reading NPCs"
         );
-        let definitions = parse(&fs::read_to_string(cached.join(file))?)?;
-        Ok(Self {
-            definitions,
-            digest,
-            source,
-        })
+        let path = tmp.path().join(file);
+
+        write(
+            &tmp.path().join("definition-sha256.json"),
+            &install::sha(&path)?,
+        )?;
+        write(&tmp.path().join("game.json"), source)?;
+
+        let catalog = Self::load(tmp.path(), source)?;
+        let backup = root.join(format!(
+            "quarantine-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let repairing = cached.exists();
+        if repairing {
+            fs::rename(&cached, &backup)?;
+        }
+        if let Err(e) = fs::rename(tmp.path(), &cached) {
+            if repairing {
+                fs::rename(&backup, &cached)?;
+            }
+            return Err(e.into());
+        }
+        Ok(catalog)
     }
     pub fn classes(&self) -> Set<String> {
         self.definitions
@@ -730,6 +813,51 @@ pub fn visual(source: &str) -> &str {
     match source.rsplit_once('_') {
         Some((role, "amber" | "sapphire")) if shared(role) => role,
         _ => source,
+    }
+}
+/// Source actors still participate in visibility and full-frame review.
+pub(crate) fn target(key: &str) -> bool {
+    key.strip_prefix("hero_")
+        .is_some_and(|id| id.parse::<u32>().is_ok_and(|n| n != 0))
+        || include_str!("targets.txt")
+            .lines()
+            .any(|name| name == visual(key))
+}
+#[test]
+fn targets_require_evidence_and_exclude_objectives() {
+    let names = include_str!("targets.txt").lines().collect::<Set<_>>();
+    assert_eq!(names.len(), 19);
+    for key in [
+        "hero_12",
+        "trooper_medic_amber",
+        "trooper_ranged_sapphire",
+        "summon_turret_amber",
+        "summon_skeleton_sapphire",
+        "neutral_plant",
+    ] {
+        assert!(target(key), "{key}");
+    }
+    for key in [
+        "guardian_amber",
+        "guardian_sapphire",
+        "base_guardian_sapphire",
+        "neutral_midboss",
+        "walker",
+        "walker_amber",
+        "walker_sapphire",
+        "patron_amber",
+        "shrine_sapphire",
+        "base_sentry_sapphire",
+        "base_sentry",
+        "neutral_sinners_sacrifice",
+        "summon_bishop",
+        "summon_queen_sapphire",
+        "unknown",
+        "neutral_bug",
+        "hero_",
+        "hero_0",
+    ] {
+        assert!(!target(key), "{key}");
     }
 }
 pub fn source_matches(source: &str, team: Option<u32>) -> bool {

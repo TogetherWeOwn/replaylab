@@ -415,8 +415,9 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
     );
     let source = install::identity()?.1;
     let mut units = unit_deficits(&report, a.image_goal, a.group_goal)?;
+    units.retain(|key| npc::target(key));
     let registry = (report["scope"] == "hero identities and NPCs")
-        .then(|| npc::Catalog::current(home))
+        .then(|| npc::Catalog::training(home))
         .transpose()?;
     ensure!(
         !a.map_spawns || a.unit_views > 0,

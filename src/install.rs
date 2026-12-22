@@ -47,14 +47,14 @@ pub fn locate() -> Result<PathBuf> {
     bail!("Deadlock not installed in a registered Steam library")
 }
 pub fn vrf() -> Result<PathBuf> {
-    let v = std::env::var_os("REPLAYLAB_VRF")
-        .map(PathBuf::from)
+    let v = replaylab::extractor()?
         .or_else(|| {
             std::env::split_paths(&std::env::var_os("PATH")?)
                 .map(|p| p.join("Source2Viewer-CLI.exe"))
                 .find(|p| p.is_file())
         })
         .context("Install Source2Viewer-CLI and set REPLAYLAB_VRF")?;
+    ensure!(v.is_file(), "Missing extractor at {}", v.display());
     Ok(v.canonicalize()?)
 }
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
@@ -143,7 +143,7 @@ pub fn valid(dir: &Path, s: &Source) -> Result<Manifest> {
     );
     Ok(m)
 }
-pub fn active(home: &Path, s: &Source) -> Result<PathBuf> {
+fn selected(home: &Path, s: &Source) -> Result<PathBuf> {
     let name = fs::read_to_string(home.join("current"))?;
     ensure!(
         name.starts_with("build-") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
@@ -152,6 +152,42 @@ pub fn active(home: &Path, s: &Source) -> Result<PathBuf> {
     let p = home.join(name);
     valid(&p, s)?;
     Ok(p)
+}
+fn published(home: &Path, s: &Source) -> Result<(PathBuf, serde_json::Value)> {
+    let dir = selected(home, s)?;
+    let recipe: serde_json::Value = read(&dir.join("recipe.json"))?;
+    ensure!(
+        &read::<Source>(&dir.join("complete.json"))? == s
+            && recipe["unit_definition_sha256"]
+                .as_str()
+                .is_some_and(|v| v.len() == 64)
+            && recipe["spawns"]["map_sha256"] == s.hashes["maps/dl_midtown.vpk"]
+            && recipe["source_geometry"] == read::<serde_json::Value>(&dir.join("digests.json"))?,
+        "Stale extraction or incomplete recipe"
+    );
+    Ok((dir, recipe))
+}
+
+/// A normal read checks the BVH hashes and linked files. Explicit preparation
+/// also compares every linked texture and mesh byte with the sealed export.
+pub fn active(home: &Path, s: &Source) -> Result<PathBuf> {
+    if let Ok((dir, _)) = published(home, s)
+        && scene_files(&dir).is_ok()
+    {
+        return Ok(dir);
+    }
+    ensure!(&identity()?.1 == s, "Game changed before cache refresh");
+    build(home, false, false)?;
+    Ok(published(home, s)?.0)
+}
+fn reusable(home: &Path, s: &Source) -> Result<(PathBuf, serde_json::Value)> {
+    let (dir, recipe) = published(home, s)?;
+    verify_stage(&dir)?;
+    Ok((dir, recipe))
+}
+fn check_catalogs(home: &Path, game: &Path, s: &Source, d: &Path) -> Result<npc::Catalog> {
+    roster::Roster::from_cache(game, s, d)?;
+    npc::Catalog::prepare(home, game, s)
 }
 pub(crate) fn extract(
     tool: &Path,
@@ -188,20 +224,39 @@ pub(crate) fn extract(
     ensure!(status.success(), "Extraction failed for {filter}");
     Ok(())
 }
+fn report_warnings<'a>(warnings: impl Iterator<Item = &'a str>) {
+    for (index, warning) in warnings.enumerate() {
+        if index == 3 {
+            eprintln!("See recipe.json for additional extractor warnings.");
+            break;
+        }
+        eprintln!("Extractor warning: {warning}");
+    }
+}
 pub fn build(home: &Path, force: bool, extract_only: bool) -> Result<()> {
     use fs2::FileExt;
     fs::create_dir_all(home)?;
     let lock = fs::File::create(home.join("build.lock"))?;
     lock.try_lock_exclusive()?;
     let (game, s) = identity()?;
-    if !force && let Ok(p) = active(home, &s) {
-        println!("Reused {}", p.display());
+    if !force && let Ok((p, receipt)) = reusable(home, &s) {
+        let catalog = check_catalogs(home, &game, &s, &p)?;
+        ensure!(
+            receipt["unit_definition_sha256"] == catalog.digest && identity()?.1 == s,
+            "Unit definitions or game changed during preparation"
+        );
+        if let Some(warnings) = receipt["warnings"].as_array() {
+            report_warnings(warnings.iter().filter_map(serde_json::Value::as_str));
+        }
+        eprintln!("Reused {}", p.display());
         return Ok(());
     }
     let v = vrf()?;
     let stage = home.join(format!("pending-{}", s.build));
     let old = read::<Source>(&stage.join("complete.json")).ok();
-    let prior = old.as_ref() == Some(&s) && verify_stage(&stage).is_ok();
+    let prior = old.as_ref() == Some(&s)
+        && stage.join("extract.log").is_file()
+        && verify_stage(&stage).is_ok();
     if !prior || force {
         let tmp = tempfile::Builder::new().prefix("stage-").tempdir_in(home)?;
         let d = tmp.path();
@@ -249,6 +304,8 @@ pub fn build(home: &Path, force: bool, extract_only: bool) -> Result<()> {
         return Ok(());
     }
     let d = &stage;
+    let catalog = check_catalogs(home, &game, &s, d)?;
+    let spawns = spawns::scan(home, &catalog)?;
     let roster = heroes(d)?;
     let layers = crate::geo::build(d)?;
     let warnings = fs::read_to_string(d.join("extract.log"))?
@@ -258,19 +315,15 @@ pub fn build(home: &Path, force: bool, extract_only: bool) -> Result<()> {
         })
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    if !warnings.is_empty() {
-        eprintln!(
-            "{} extractor warnings. Review recipe.json before using visual assets.",
-            warnings.len()
-        );
-    }
+    report_warnings(warnings.iter().map(String::as_str));
     write(
         &d.join("recipe.json"),
         &serde_json::json!({
             "replaylab":env!("CARGO_PKG_VERSION"),"parser":"source2-demo 0.6.2","index_format":1,"geometry_version":geo::GEOMETRY_VERSION,
             "extractor_sha256":s.hashes["extractor"],"extractor_options":["gltf","materials","textures_adapt"],
             "capture":{"aspect":[16,9],"tick_hz":64,"preroll_ticks":128,"orb_margin_s":0.05,"pixel_review":true},
-            "warnings":warnings, "definitions":roster,"source_geometry":stage_hashes(d)?
+            "unit_definition_sha256":catalog.digest, "spawns":spawns,
+            "warnings":warnings, "definitions":roster,"source_geometry":verify_stage(d)?
         }),
     )?;
     let mut artifacts = BTreeMap::new();
@@ -308,8 +361,9 @@ pub fn build(home: &Path, force: bool, extract_only: bool) -> Result<()> {
     let mut new = tempfile::NamedTempFile::new_in(home)?;
     new.write_all(tag.as_bytes())?;
     new.as_file().sync_all()?;
+    ensure!(identity()?.1 == s, "Game changed before publication");
     new.persist(home.join("current"))?;
-    println!("Activated {} {layers:?}", dest.display());
+    eprintln!("Activated {} {layers:?}", dest.display());
     Ok(())
 }
 #[test]
@@ -322,34 +376,77 @@ fn libraries() {
     );
 }
 
-fn stage_hashes(d: &Path) -> Result<BTreeMap<String, String>> {
-    let mut files = BTreeMap::new();
-    for n in [
-        "heroes.vdata",
-        "misc.vdata",
-        "abilities.vdata",
-        "maps/dl_midtown.gltf",
-    ] {
-        files.insert(n.to_string(), sha(&d.join(n))?);
-    }
-    for e in fs::read_dir(d.join("maps"))? {
-        let p = e?.path();
-        if p.extension().is_some_and(|e| e == "bin") {
-            files.insert(
-                p.file_name().unwrap().to_string_lossy().to_string(),
-                sha(&p)?,
+/// Follow only local files referenced by the two scene exports. Texture
+/// inputs belong to the visual export, even though ray tracing never uses them.
+#[derive(Deserialize)]
+struct Scene {
+    buffers: Vec<Buffer>,
+    #[serde(default)]
+    images: Vec<ImageLink>,
+}
+#[derive(Deserialize)]
+struct Buffer {
+    uri: String,
+    #[serde(rename = "byteLength")]
+    bytes: u64,
+}
+#[derive(Deserialize)]
+struct ImageLink {
+    uri: String,
+}
+fn scene_files(d: &Path) -> Result<std::collections::BTreeSet<String>> {
+    let mut files = std::collections::BTreeSet::new();
+    for scene in ["maps/dl_midtown.gltf", "maps/dl_midtown_physics.gltf"] {
+        let doc: Scene = read(&d.join(scene))?;
+        ensure!(
+            !doc.buffers.is_empty() && !doc.images.is_empty(),
+            "Missing buffers or materials in {scene}"
+        );
+        files.insert(scene.to_owned());
+        let mut asset = |uri: &str, expected: Option<u64>| -> Result<()> {
+            ensure!(
+                !uri.is_empty() && !uri.contains(['/', '\\', ':']) && uri != "." && uri != "..",
+                "Expected a local map asset"
             );
+            let name = format!("maps/{uri}");
+            let meta = fs::symlink_metadata(d.join(&name)).with_context(|| name.clone())?;
+            ensure!(
+                meta.is_file() && meta.len() > 0 && expected.is_none_or(|n| n == meta.len()),
+                "Missing or incomplete map asset {name}"
+            );
+            files.insert(name);
+            Ok(())
+        };
+        for b in doc.buffers {
+            asset(&b.uri, Some(b.bytes))?;
+        }
+        for image in doc.images {
+            asset(&image.uri, None)?;
         }
     }
-    ensure!(files.len() > 4, "Missing scene buffers");
     Ok(files)
 }
-fn verify_stage(d: &Path) -> Result<()> {
-    ensure!(
-        stage_hashes(d)? == read::<BTreeMap<String, String>>(&d.join("digests.json"))?,
-        "Staged export changed"
-    );
-    Ok(())
+fn stage_hashes(d: &Path) -> Result<BTreeMap<String, String>> {
+    let mut names = scene_files(d)?;
+    for n in ["heroes.vdata", "misc.vdata", "abilities.vdata"] {
+        names.insert(n.to_string());
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            let path = d.join(&name);
+            if name.ends_with(".png") {
+                // A failed conversion can leave a nonempty but unreadable texture.
+                image::open(&path).with_context(|| format!("Cannot decode {name}"))?;
+            }
+            Ok((name, sha(&path)?))
+        })
+        .collect()
+}
+fn verify_stage(d: &Path) -> Result<BTreeMap<String, String>> {
+    let expected = read::<BTreeMap<String, String>>(&d.join("digests.json"))?;
+    ensure!(stage_hashes(d)? == expected, "Staged export changed");
+    Ok(expected)
 }
 
 pub fn heroes(d: &Path) -> Result<BTreeMap<u32, String>> {
@@ -387,6 +484,62 @@ mod tests {
         }
     }
     #[test]
+    fn verify_images_physics_and_buffers_on_resume() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let m = root.join("maps");
+        fs::create_dir(&m)?;
+        for name in ["heroes.vdata", "misc.vdata", "abilities.vdata"] {
+            fs::write(root.join(name), name)?;
+        }
+        for name in ["dl_midtown", "dl_midtown_physics"] {
+            fs::write(m.join(format!("{name}.bin")), b"AAAA")?;
+            image::RgbImage::new(1, 1).save(m.join(format!("{name}.png")))?;
+            write(
+                &m.join(format!("{name}.gltf")),
+                &serde_json::json!({
+                    "buffers":[{"uri":format!("{name}.bin"),"byteLength":4}],
+                    "images":[{"uri":format!("{name}.png")}]
+                }),
+            )?;
+        }
+        let image = m.join("dl_midtown.png");
+        let bytes = fs::read(&image)?;
+        fs::write(&image, &bytes[..bytes.len() / 2])?;
+        assert!(stage_hashes(root).is_err());
+        fs::write(&image, bytes)?;
+        let hashes = stage_hashes(root)?;
+        assert_eq!(hashes.len(), 9);
+        write(&root.join("digests.json"), &hashes)?;
+        assert_eq!(verify_stage(root)?, hashes);
+        for name in [
+            "dl_midtown.png",
+            "dl_midtown_physics.png",
+            "dl_midtown.bin",
+            "dl_midtown_physics.bin",
+        ] {
+            let p = m.join(name);
+            let original = fs::read(&p)?;
+            fs::remove_file(&p)?;
+            assert!(verify_stage(root).is_err());
+            fs::write(&p, b"ZZZZ")?;
+            assert!(verify_stage(root).is_err());
+            fs::write(&p, original)?;
+        }
+        fs::write(m.join("dl_midtown.bin"), b"BB")?;
+        assert!(scene_files(root).is_err());
+        fs::write(m.join("dl_midtown.bin"), b"AAAA")?;
+        write(
+            &m.join("dl_midtown.gltf"),
+            &serde_json::json!({
+                "buffers":[{"uri":"dl_midtown.bin","byteLength":4}],
+                "images":[{"uri":"../heroes.vdata"}]
+            }),
+        )?;
+        assert!(scene_files(root).is_err());
+        Ok(())
+    }
+    #[test]
     fn invalidation_and_recovery() -> Result<()> {
         let h = tempfile::tempdir()?;
         let d = h.path().join("build-1");
@@ -415,30 +568,30 @@ mod tests {
             },
         )?;
         fs::write(h.path().join("current"), "build-1")?;
-        ensure!(active(h.path(), &original)? == d);
+        ensure!(selected(h.path(), &original)? == d);
         let manifest = d.join("manifest.json");
         let current: serde_json::Value = read(&manifest)?;
         let mut old = current.clone();
         old.as_object_mut().unwrap().remove("geometry_version");
         write(&manifest, &old)?;
-        assert!(active(h.path(), &original).is_err());
+        assert!(selected(h.path(), &original).is_err());
         write(&manifest, &current)?;
-        assert_eq!(active(h.path(), &original)?, d);
+        assert_eq!(selected(h.path(), &original)?, d);
         for key in ["map", "material", "season"] {
             let mut next = original.clone();
             next.hashes.insert(key.to_string(), "changed".to_string());
-            assert!(active(h.path(), &next).is_err());
+            assert!(selected(h.path(), &next).is_err());
         }
         let mut unknown = original.clone();
         unknown.revision += 1;
-        assert!(active(h.path(), &unknown).is_err());
+        assert!(selected(h.path(), &unknown).is_err());
         fs::create_dir(h.path().join("pending-2"))?;
         assert!(verify_stage(&h.path().join("pending-2")).is_err());
-        assert_eq!(active(h.path(), &original)?, d);
+        assert_eq!(selected(h.path(), &original)?, d);
         fs::write(d.join("nodes"), "bad")?;
-        assert!(active(h.path(), &original).is_err());
+        assert!(selected(h.path(), &original).is_err());
         fs::write(h.path().join("current"), "../other")?;
-        assert!(active(h.path(), &original).is_err());
+        assert!(selected(h.path(), &original).is_err());
         Ok(())
     }
 }

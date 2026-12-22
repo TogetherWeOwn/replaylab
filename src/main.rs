@@ -59,11 +59,16 @@ enum Action {
         pairs: PathBuf,
         out: PathBuf,
     },
+    /// Display the installed game, data directory and extractor.
     Doctor,
     /// Hold complete low-support training scenes and preserve fixed evaluation.
     Screen(screen::Screen),
     /// Print the currently released hero IDs and display names.
-    Roster,
+    Roster {
+        /// Include small units and print the stable joint training order.
+        #[arg(long)]
+        targets: bool,
+    },
     /// Initialize the local hero order using a previous classes.json. Never renumber.
     PinClasses {
         seed: PathBuf,
@@ -170,6 +175,7 @@ enum Action {
         #[arg(long, default_value_t = 640)]
         stride: u32,
     },
+    /// Check all required files. Refresh changed or damaged game data.
     Prepare {
         #[arg(long)]
         force: bool,
@@ -181,15 +187,7 @@ enum Action {
         xyz: Vec<f32>,
     },
 }
-fn home() -> Result<PathBuf> {
-    if let Some(h) = std::env::var_os("REPLAYLAB_HOME") {
-        return Ok(h.into());
-    }
-    Ok(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Set REPLAYLAB_HOME")?)
-            .join("ReplayLab"),
-    )
-}
+use replaylab::home;
 fn main() -> Result<()> {
     let cmd = Args::parse().command;
     let dir = home()?;
@@ -251,10 +249,15 @@ fn main() -> Result<()> {
             roster.pin(&dir, Some(&seed))?;
             println!("Pinned {} hero identities", roster.order.len());
         }
-        Action::Roster => println!(
-            "{}",
-            serde_json::to_string_pretty(&roster::Roster::current(&dir)?)?
-        ),
+        Action::Roster { targets } => {
+            let mut r = roster::Roster::current(&dir)?;
+            if targets {
+                let catalog = npc::Catalog::training(&dir)?;
+                r.units(&dir, &catalog)?;
+                r.pin_targets(&dir)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&r)?);
+        }
         Action::Stats {
             dataset,
             min_train_images,
@@ -315,9 +318,10 @@ fn main() -> Result<()> {
         Action::Doctor => {
             let (g, s) = install::identity()?;
             println!(
-                "Game {}\nCache {}\n{}",
+                "Game {}\nCache {}\nExtractor {}\n{}",
                 g.display(),
                 dir.display(),
+                install::vrf()?.display(),
                 serde_json::to_string_pretty(&s)?
             );
         }

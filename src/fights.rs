@@ -76,7 +76,7 @@ pub fn run(
     let idx: Index = read(&source)?;
     let (source_build, cache) = match reference {
         None => {
-            let s = npc::Catalog::current(home)?.source;
+            let s = npc::Catalog::training(home)?.source;
             let cache = install::active(home, &s)?;
             (s, cache)
         }
@@ -118,7 +118,10 @@ pub fn run(
     let exchange: Vec<Exchange> = read(pairs)?;
     let mut views = vec![];
     let mut eligible = 0;
-    for pair in exchange.iter().filter(|x| x.mid == idx.match_id) {
+    for pair in exchange
+        .iter()
+        .filter(|x| x.mid == idx.match_id && npc::target(&x.kind))
+    {
         let Some(start) = idx.frames.iter().find(|f| f.tick == pair.shot) else {
             continue;
         };

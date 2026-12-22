@@ -73,24 +73,6 @@ fn fly_view(position: [f32; 3], angles: [f32; 2]) -> View {
 fn fits_subject(a: &Actor, v: &View) -> bool {
     framing(subject(a)).is_none_or(|profile| profile.fits(Vec3::from(a.pos), v))
 }
-fn shoulder(map: &Map, a: &Actor) -> Option<View> {
-    let slot = a.controller.filter(|v| (1..=12).contains(v))?;
-    let angles = a.angles?;
-    let (dir, right, down) = axes(angles);
-    let pivot = Vec3::from(a.pos) + Vec3::Z * 2.28 * M;
-    let arm = (right * 1.06 - dir * 2.73) * M;
-    let dist = map.trace(pivot, pivot + arm).wall;
-    let eye = pivot + arm.normalize() * dist.map_or(arm.length(), |d| (d - 0.12 * M).max(0.));
-    Some(View {
-        eye,
-        dir,
-        right,
-        down,
-        slot: Some(slot),
-        angles,
-        clip: dist.is_some(),
-    })
-}
 fn ready_for_camera(a: &Actor) -> bool {
     a.known_form()
         && (a.kind != "CNPC_Trooper" || a.trooper_history == Some(true))
@@ -603,12 +585,6 @@ fn frame(
         return vec![];
     };
     let mut out = vec![];
-    let views: Vec<_> = f
-        .actors
-        .iter()
-        .filter(|a| visible_actor(a))
-        .filter_map(|a| shoulder(map, a))
-        .collect();
     for a in &f.actors {
         if filter.is_some() && filter != a.hero {
             continue;
@@ -649,20 +625,12 @@ fn frame(
             .filter(|v| v.in_stream)
             .and_then(|v| v.class.as_ref())
             && a.review_candidate()
+            && npc::target(key)
         {
             key.clone()
         } else {
             continue;
         };
-        for v in &views {
-            if a.controller.is_some() && v.slot == a.controller {
-                continue;
-            }
-            if let Some(row) = point_test(map, f, v, a, &id) {
-                out.push(row)
-            }
-        }
-
         let framing = framing(subject(a));
         let profile = framing
             .map(|s| (s.aim, s.distance))
@@ -713,7 +681,10 @@ pub fn run(
     fly: u32,
     unit: Option<&str>,
 ) -> Result<()> {
-    ensure!(fly <= 360, "Use up to one view per degree");
+    ensure!(
+        (1..=360).contains(&fly),
+        "Choose 1 to 360 free-camera views"
+    );
     let s = install::identity()?.1;
     let idx: Index = read(&path.join("index.json"))?;
     idx.active()?;
@@ -729,25 +700,20 @@ pub fn run(
             .flat_map(|f| &f.actors)
             .any(|a| a.unit.is_some())
     {
-        let registry = npc::Catalog::current(home)?;
+        let registry = npc::Catalog::training(home)?;
         registry.verify(&idx, &path.join("npcs.json"))?;
         if let Some(key) = unit {
             ensure!(
                 hero.is_none()
+                    && npc::target(key)
                     && (registry.classes().contains(key)
                         || registry.visual_classes().contains(key)),
-                "Choose one known unit class and omit --hero"
+                "Choose one eligible unit target and omit --hero"
             );
         }
     }
     ensure!(!out.exists(), "Choose a new queue path");
-    let dir = match install::active(home, &s) {
-        Ok(dir) => dir,
-        Err(_) => {
-            install::build(home, false, false)?;
-            install::active(home, &s)?
-        }
-    };
+    let dir = install::active(home, &s)?;
     let roster = install::heroes(&dir)?;
     for a in idx
         .frames

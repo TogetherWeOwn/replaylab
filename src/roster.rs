@@ -40,6 +40,9 @@ impl Roster {
     pub fn current(home: &Path) -> Result<Self> {
         let (game, src) = install::identity()?;
         let dir = install::active(home, &src)?;
+        Self::from_cache(&game, &src, &dir)
+    }
+    pub(crate) fn from_cache(game: &Path, src: &install::Source, dir: &Path) -> Result<Self> {
         let raw = fs::read_to_string(dir.join("heroes.vdata"))?;
         let local = fs::read_to_string(game.join(
             "resource/localization/citadel_gc_hero_names/citadel_gc_hero_names_english.txt",
@@ -153,6 +156,10 @@ impl Roster {
         self.pin_scope(home, seed, "hero", vec![])
     }
     pub fn units(&mut self, home: &Path, catalog: &npc::Catalog) -> Result<()> {
+        ensure!(
+            self.build == catalog.source.build && self.client == catalog.source.client,
+            "Hero and NPC rosters come from different releases"
+        );
         self.pin(home, None)?;
         let mut initial = self.order.clone();
         let keys = catalog.visual_classes();
@@ -161,6 +168,13 @@ impl Roster {
         }
         initial.extend(keys);
         self.pin_scope(home, None, "visual-unit-v2", initial)
+    }
+    /// Preserve the source roster for replay review. Training has its own stable IDs.
+    pub fn pin_targets(&mut self, home: &Path) -> Result<()> {
+        self.names.retain(|k, _| npc::target(k));
+        self.order.retain(|k| npc::target(k));
+        self.added.retain(|k| npc::target(k));
+        self.pin_scope(home, None, "small-target-v1", self.order.clone())
     }
     fn pin_scope(
         &mut self,
@@ -228,5 +242,30 @@ fn pin_survives_new_releases_and_batch_permutations() -> Result<()> {
     assert!(r.pin(temp.path(), Some(&seed)).is_err());
     r.names.remove("hero_88");
     assert!(r.pin(temp.path(), None).is_err());
+    Ok(())
+}
+
+#[test]
+fn separate_training_order_survives_additions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let make = |keys: &[&str]| Roster {
+        build: 10,
+        client: 1,
+        names: keys
+            .iter()
+            .map(|n| (n.to_string(), n.to_string()))
+            .collect(),
+        order: keys.iter().map(|n| n.to_string()).collect(),
+        added: keys.iter().map(|n| n.to_string()).collect(),
+    };
+    let mut r = make(&["hero_2", "walker", "neutral_plant", "guardian_amber"]);
+    r.pin_targets(dir.path())?;
+    assert_eq!(r.order, ["hero_2", "neutral_plant"]);
+    assert_eq!(r.order, r.added);
+    assert_eq!(r.names.len(), 2);
+    let mut next = make(&["hero_3", "hero_2", "neutral_plant", "neutral_midboss"]);
+    next.pin_targets(dir.path())?;
+    assert_eq!(next.order, ["hero_2", "neutral_plant", "hero_3"]);
+    assert!(!dir.path().join("visual-unit-v2-class-order.json").exists());
     Ok(())
 }

@@ -382,7 +382,7 @@ pub fn export(
     let registry = if options.npcs {
         ensure!(!pool, "Cannot pool heroes in an NPC export");
         let dir = home()?;
-        let registry = npc::Catalog::current(&dir)?;
+        let registry = npc::Catalog::training(&dir)?;
         let r = roster
             .as_mut()
             .context("Current roster required for NPCs")?;
@@ -393,6 +393,10 @@ pub fn export(
     };
     if let Some(ref mut r) = roster {
         r.extend(&mut b.classes)?;
+        if options.npcs {
+            r.pin_targets(&home()?)?;
+            b.classes.clone_from(&r.order);
+        }
     }
     let ids = mapping(&b.classes)?;
     groups(&b)?;
@@ -431,6 +435,21 @@ pub fn export(
                 continue;
             }
             validate(s, (w, h), size)?;
+        }
+        if options.npcs {
+            let omitted: Set<_> = s
+                .objects
+                .iter()
+                .map(|o| &o.class)
+                .filter(|k| !npc::target(k))
+                .collect();
+            if !omitted.is_empty() || s.view != "fly" {
+                held.push(
+                    serde_json::json!({"index":i,"input":s.hash,"group":s.group,"split":s.split,
+                    "reason":"outside_training_scope","view":s.view,"classes":omitted}),
+                );
+                continue;
+            }
         }
         let clock = chain::load(s).with_context(|| format!("Clock evidence for frame {i}"))?;
         ensure!(
@@ -480,9 +499,11 @@ pub fn export(
             reg.source == install::identity()?.1,
             "Game changed during export"
         );
+        let mut links = reg.class_links();
+        links.retain(|_, name| npc::target(name));
         write(
             &root.join("npc-review.json"),
-            &serde_json::json!({"game":reg.source,"definition_sha256":reg.digest,"visual_classes":reg.class_links(),"held":held,"held_count":held.len(),"eligible":seen.len(),"scope":"heroes_and_npcs","coverage_only":true}),
+            &serde_json::json!({"game":reg.source,"definition_sha256":reg.digest,"visual_classes":links,"held":held,"held_count":held.len(),"eligible":seen.len(),"scope":"heroes_and_npcs","coverage_only":true}),
         )?;
         println!("{} complete frames held for NPC evidence", held.len());
     }

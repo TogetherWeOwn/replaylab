@@ -404,7 +404,7 @@ pub(crate) fn check_queue(
         idx.active()? == play && q["match_id"] == idx.match_id && q["demo"] == idx.demo,
         "Index is for a different recording or time range"
     );
-    let registry = npc::Catalog::current(home)?;
+    let registry = npc::Catalog::training(home)?;
     registry.verify(&idx, &path.join("npcs.json"))?;
     ensure!(
         serde_json::to_value(&registry.source)? == q["source"],
@@ -424,6 +424,10 @@ pub(crate) fn check_queue(
         let row = &q["rows"][i];
         let recheck = || -> Result<()> {
             let c: Candidate = serde_json::from_value(row.clone())?;
+            ensure!(
+                npc::target(&c.identity),
+                "This target is outside the training scope"
+            );
             let frame = idx
                 .frames
                 .iter()
@@ -614,7 +618,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         !idx.needs_hero_models(),
         "Re-index with hero model evidence into a fresh directory"
     );
-    let registry = npc::Catalog::current(home)?;
+    let registry = npc::Catalog::training(home)?;
     registry.verify(&idx, &a.index.join("npcs.json"))?;
     let source = &registry.source;
     let dir = install::active(home, source)?;
@@ -623,6 +627,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         .into_iter()
         .chain(registry.visual_classes())
         .chain(roster::Roster::current(home)?.names.into_keys())
+        .filter(|key| npc::target(key))
         .collect::<Set<_>>();
     let mut placement = Placement::default();
     let keys = if let Some(path) = &a.gaps {
@@ -635,6 +640,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         );
         placement = Placement::from_report(&report)?;
         let mut v = gap_keys(&report, a.images, a.groups)?;
+        v.retain(|key| allowed.contains(key));
         if !a.classes.is_empty() {
             v.retain(|n| a.classes.contains(n));
         }
@@ -645,7 +651,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
     let selected = keys.iter().collect::<Set<_>>();
     ensure!(
         selected.len() == keys.len() && keys.iter().chain(&a.classes).all(|s| allowed.contains(s)),
-        "Unknown or repeated class"
+        "Unknown, excluded or repeated class"
     );
     if a.zipline_lane.is_some() {
         ensure!(

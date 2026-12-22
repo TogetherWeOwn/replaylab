@@ -20,6 +20,17 @@ def visual(key):
         return key.removesuffix('_amber').removesuffix('_sapphire')
     return key
 
+def select_classes(names,counts):
+    targets=set((Path(__file__).parent/'src'/'targets.txt').read_text().splitlines())
+    blocked={'neutral_sinners_sacrifice','summon_bishop','summon_queen'}
+    large={k for k in names if visual(k) in {'walker','base_sentry','neutral_midboss'}
+           or k.startswith(('guardian_','base_guardian_','patron_','shrine_'))}
+    require(not blocked.intersection(counts),'definition and replay conflict')
+    require(not targets.intersection(large|blocked),'conflicting NPC targets')
+    keep=[k for k in names if k.startswith('hero_') or (k in targets and counts.get(k,0)>0)]
+    pending=set(names)-set(keep)-blocked-large
+    return keep,sorted(pending),sorted(blocked),sorted(large)
+
 def grid(box,w,h):
     l,t,r,b=box
     require(0<=l<r<=w and 0<=t<b<=h,'invalid box')
@@ -68,11 +79,12 @@ def study(a,src,manifest,out):
         for h in v['hits']:
             require(v['play']['start']<=h['tick']<v['play']['end_exclusive'] and h['lost']>0 and h['bullet']==(h['hero_attacks'] and h['kind']==1),'bad damage record')
     hits=[(m,h) for m,v in reports.items() for h in v['hits']]
-    counts=collections.Counter(h['class'] for m,h in hits if h['bullet'])
-    blocked={'neutral_sinners_sacrifice','summon_bishop','summon_queen'}
-    require(not blocked.intersection(counts),'definition and replay conflict')
-    keep=[k for k in names if k.startswith('hero_') or k in counts]
-    pending=sorted(set(names)-set(keep)-blocked)
+    source_counts=collections.Counter(h['class'] for m,h in hits if h['bullet'])
+    counts=collections.Counter()
+    for key,n in source_counts.items():
+        counts[visual(key)]+=n
+    keep,pending,blocked,large=select_classes(names,counts)
+    ids={k:i for i,k in enumerate(keep)}
     traces={}
     for name in load(manifest):
         for x in load(manifest.parent/name)['samples']:
@@ -96,24 +108,30 @@ def study(a,src,manifest,out):
         objects={x['id']:x for x in r['objects']}
         candidates={p['id']:p for p in f['geometry_only']}
         require(len(objects)==len(r['objects']) and len(candidates)==len(f['geometry_only']),'repeated entity')
-        for k,bins in ray.items():
-            found={i for i,p in candidates.items() if p['clear']>=k}
-            bins[0]+=len(found&objects.keys())
-            bins[1]+=len(found-objects.keys())
-            bins[2]+=len(objects.keys()-found)
+        reasons=sorted({x['class'] for x in objects.values() if x['class'] not in ids})
+        scenes.append((r,reasons))
         for i,x in objects.items():
-            placement[r['split']][grid(x['bbox'],w,h)]+=1
+            zone=grid(x['bbox'],w,h)
+            if not reasons:
+                placement[r['split']][zone]+=1
             if i in candidates and candidates[i]['clear']>=15:
                 p=candidates[i]
                 require(visual(p['class'])==x['class'] and p['depth_m']>0,'actor conflict')
-                matches.append((r,x,p))
-        reasons=sorted({x['class'] for x in objects.values() if x['class'] not in keep})
-        scenes.append((r,reasons))
+                if not reasons:
+                    matches.append((r,x,p))
+        if reasons:
+            continue
+        eligible={i:p['clear'] for i,p in candidates.items() if visual(p.get('class') or '') in ids}
+        for k,bins in ray.items():
+            found={i for i,clear in eligible.items() if clear>=k}
+            bins[0]+=len(found&objects.keys())
+            bins[1]+=len(found-objects.keys())
+            bins[2]+=len(objects.keys()-found)
     # Learn a rough size and offset only from training. Never use a validation
     # rectangle to predict another. This measures placement given known identity.
     train=collections.defaultdict(list)
     for r,x,p in matches:
-        if r['split']=='train' and x['class'] in keep:
+        if r['split']=='train':
             train[x['class']].append(relatives(p,x['bbox']))
     templates={k:list(map(median,zip(*values))) for k,values in train.items()}
     predictions=[]
@@ -121,8 +139,12 @@ def study(a,src,manifest,out):
         if r['split']=='val' and x['class'] in templates:
             b=predict(p,templates[x['class']],*r['source_dimensions'])
             predictions.append(dict(frame=r['id'],key=x['class'],bbox=b,iou=iou(b,x['bbox'])))
-    pairs=list(encounters(hits))
-    summary=dict(placement=placement,ray_matches_extra_missed=ray,classes=keep,hold=pending,excluded=sorted(blocked),bullet_messages=dict(counts),pairs_by_class=dict(collections.Counter(p['kind'] for p in pairs)),templates=templates,validation=predictions)
+    pairs=[p for p in encounters(hits) if p['kind'] in ids]
+    summary=dict(placement=placement,ray_matches_extra_missed=ray,classes=keep,
+                 hold=pending,excluded=blocked,out_of_scope=large,
+                 source_bullet_messages=dict(source_counts),bullet_messages={k:n for k,n in counts.items() if k in ids},
+                 pairs_by_class=dict(collections.Counter(p['kind'] for p in pairs)),
+                 templates=templates,validation=predictions)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         base=Path(tmp)/'pilot'
         base.mkdir()
@@ -149,7 +171,7 @@ def study(a,src,manifest,out):
                 ref=[(l+rr)/5120,(t+bb+1120)/5120,(rr-l)/2560,(bb-t)/2560]
                 values=list(map(float,coords.split()))
                 require(len(values)==4 and all(abs(v-y)<1e-6 for v,y in zip(values,ref)),'coordinate mismatch')
-                new.append(str(keep.index(x['class']))+' '+coords+'\n')
+                new.append(str(ids[x['class']])+' '+coords+'\n')
             for path in (image,label):
                 (base/path).parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(src/image,base/image)

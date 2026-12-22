@@ -1,7 +1,7 @@
-#[path = "combat.rs"]
-pub(crate) mod combat;
 #[path = "appearance.rs"]
 pub(crate) mod appearance;
+#[path = "combat.rs"]
+pub(crate) mod combat;
 #[path = "event_evidence.rs"]
 pub(crate) mod evidence;
 #[path = "play.rs"]

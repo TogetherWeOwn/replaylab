@@ -328,6 +328,7 @@ pub fn build(d: &Path) -> Result<[usize; 8]> {
     let mut nodes = Vec::new();
     split(&mut mesh.tri, 0, &mut nodes);
     let map = Map::new(mesh.tri, nodes);
+    map.audit_tree()?;
     map.audit()?;
     save(&d.join("nodes"), &map.nodes)?;
     save(&d.join("triangles"), &map.tri)?;
@@ -368,6 +369,57 @@ impl Map {
         let m = Self::new(load(&d.join("triangles"))?, load(&d.join("nodes"))?);
         m.audit()?;
         Ok(m)
+    }
+    /// The builder writes nodes in preorder and each leaf owns one
+    /// contiguous range. Verify that traversal can reach every triangle.
+    fn audit_tree(&self) -> Result<()> {
+        let mut stack = vec![0_usize];
+        let (mut visited, mut cursor) = (0, 0_usize);
+        while let Some(i) = stack.pop() {
+            ensure!(i == visited, "Repeated or skipped BVH node {i}");
+            let node = self.nodes.get(i).context("Missing BVH node")?;
+            visited += 1;
+            let (lo, hi) = (Vec3::from(node.lo), Vec3::from(node.hi));
+            ensure!(
+                lo.is_finite() && hi.is_finite() && lo.cmple(hi).all(),
+                "Invalid BVH bounds at {i}"
+            );
+            let contains = |p: Vec3| lo.cmple(p).all() && p.cmple(hi).all();
+            if node.b & LEAF == 0 {
+                for index in [node.b as usize, node.a as usize] {
+                    let child = self.nodes.get(index).context("Missing BVH child")?;
+                    ensure!(
+                        contains(child.lo.into()) && contains(child.hi.into()),
+                        "BVH child outside parent at {i}"
+                    );
+                    stack.push(index);
+                }
+            } else {
+                let count = (node.b & !LEAF) as usize;
+                ensure!(
+                    count > 0 && node.a as usize == cursor,
+                    "Gap or overlap at BVH leaf {i}"
+                );
+                let end = cursor.checked_add(count).context("BVH count overflow")?;
+                let faces = self
+                    .tri
+                    .get(cursor..end)
+                    .context("BVH range outside mesh")?;
+                ensure!(
+                    faces
+                        .iter()
+                        .all(|t| t.layer & !SHRINE_MESH < 8
+                            && t.p.iter().all(|p| contains((*p).into()))),
+                    "Surface outside BVH leaf {i}"
+                );
+                cursor = end;
+            }
+        }
+        ensure!(
+            visited == self.nodes.len() && cursor == self.tri.len(),
+            "Unreachable BVH data"
+        );
+        Ok(())
     }
     pub fn audit(&self) -> Result<()> {
         let mut tested = [0; 2];
@@ -527,11 +579,67 @@ fn reverse_and_clip() {
     assert!(m.trace(Vec3::Z, 2. * Vec3::Z).wall.is_none());
 }
 #[test]
+fn no_hidden_or_repeated_bvh_ranges() -> Result<()> {
+    let t = Tri {
+        p: [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+        layer: 0,
+    };
+    let mut tri = vec![t; 16];
+    let mut nodes = vec![];
+    split(&mut tri, 0, &mut nodes);
+    let mut map = Map::new(tri, nodes);
+    map.audit_tree()?;
+    let original = map.nodes.clone();
+    map.nodes[0].b = 1;
+    assert!(map.audit_tree().is_err());
+    map.nodes.clone_from(&original);
+    map.nodes[2].a = 7;
+    assert!(map.audit_tree().is_err());
+    map.nodes.clone_from(&original);
+    map.nodes[0].hi[0] = 0.5;
+    assert!(map.audit_tree().is_err());
+    map.nodes.clone_from(&original);
+    map.tri[4].p[0][1] = f32::NAN;
+    assert!(map.audit_tree().is_err());
+    Ok(())
+}
+#[test]
 #[ignore = "Requires a local VRF export"]
 fn local_mesh() -> Result<()> {
     let path = PathBuf::from(std::env::var("REPLAYLAB_FIXTURE")?);
     let counts = build(&path)?;
-    eprintln!("{counts:?}");
+    let map = Map::open(&path)?;
+    map.audit_tree()?;
+    assert_eq!(map.tri.len(), counts.iter().sum::<usize>());
+    // Bypass the BVH for the reference. Sample across the exported map.
+    for i in 0..8 {
+        let t = map.tri[i * map.tri.len() / 8..]
+            .iter()
+            .find(|t| t.layer == 0)
+            .context("No solid wall")?;
+        let [a, b, c] = t.p.map(Vec3::from);
+        let point = (a + b + c) / 3.;
+        let normal = (b - a).cross(c - a).normalize();
+        let start = point + normal * 128.;
+        let end = point - normal * 128.;
+        let distance = start.distance(end);
+        let dir = (end - start) / distance;
+        let reference = map
+            .tri
+            .iter()
+            .filter(|t| t.layer & !SHRINE_MESH == 0)
+            .filter_map(|t| intersect(t, start, dir).map(|p| p.0))
+            .filter(|&v| v > 0.001 && v < distance - 0.001)
+            .min_by(f32::total_cmp);
+        ensure!(
+            reference.is_some() && reference == map.trace(start, end).wall,
+            "Direct scan disagrees on ray {i}"
+        );
+    }
+    eprintln!(
+        "Verified {} nodes and eight full-mesh ray scans. Layers {counts:?}",
+        map.nodes.len()
+    );
     Ok(())
 }
 
