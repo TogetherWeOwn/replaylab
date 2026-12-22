@@ -110,6 +110,8 @@ struct Ranked {
     #[serde(skip_serializing_if = "Option::is_none")]
     zipline_lane: Option<u32>,
     other_candidates: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    review_candidates: Vec<Projected>,
     #[serde(skip_serializing_if = "Option::is_none")]
     companion: Option<u32>,
     primary_clear: usize,
@@ -125,6 +127,7 @@ fn second_candidate(points: &[Projected]) -> Option<u32> {
         && !p.transitioning
         && !p.edge_check
         && !p.tip_only
+        && !p.hand_only
         && p.surface_mask == 0
         && p.clear == 35
         && p.on_screen == 35
@@ -132,9 +135,9 @@ fn second_candidate(points: &[Projected]) -> Option<u32> {
         && p.depth_m.is_finite())
     .then_some(p.id)
 }
-#[test]
-fn pair_requires_a_single_clean_secondary() {
-    let point = |id| Projected {
+#[cfg(test)]
+fn example_point(id: u32) -> Projected {
+    Projected {
         id,
         class: "hero_1".into(),
         clear: 35,
@@ -146,10 +149,35 @@ fn pair_requires_a_single_clean_secondary() {
         watch: true,
         edge_check: false,
         tip_only: false,
+        hand_only: false,
         transitioning: false,
         surface_mask: 0,
         zipline_lane: None,
+    }
+}
+#[test]
+fn old_scout_rows_must_still_match() {
+    let old = json!({"other_candidates":1, "companion":2});
+    assert!(same_subjects(&old, Some(2), &[example_point(2)]).is_ok());
+    assert!(same_subjects(&old, None, &[example_point(2)]).is_err());
+    assert!(same_subjects(&old, Some(2), &[]).is_err());
+    let partial = Projected {
+        hand_only: true,
+        ..example_point(2)
     };
+    assert!(same_subjects(&old, Some(2), &[partial]).is_err());
+    let new = json!({"other_candidates":1,"review_candidates":[example_point(2)]});
+    assert!(same_subjects(&new, None, &[example_point(2)]).is_ok());
+    assert!(same_subjects(&new, None, &[example_point(9)]).is_err());
+    let other = Projected {
+        class: "hero_37".into(),
+        ..example_point(2)
+    };
+    assert!(same_subjects(&new, None, &[other]).is_err());
+}
+#[test]
+fn pair_requires_a_single_clean_secondary() {
+    let point = example_point;
     assert_eq!(second_candidate(&[point(1), point(2)]), Some(2));
     assert_eq!(second_candidate(&[point(1)]), None);
     assert_eq!(second_candidate(&[point(1), point(2), point(3)]), None);
@@ -166,6 +194,10 @@ fn pair_requires_a_single_clean_secondary() {
         Some(2)
     );
     for second in [
+        Projected {
+            hand_only: true,
+            ..point(2)
+        },
         Projected {
             clear: 34,
             ..point(2)
@@ -230,7 +262,11 @@ fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool, pair: bool) -> O
         }
         let id = second_candidate(&projected)?;
         let other = frame.actors.iter().find(|a| a.entity == id)?;
-        if id == c.target || !other.review_candidate() || !ready_for_camera(other) {
+        if id == c.target
+            || !other.review_candidate()
+            || !ready_for_camera(other)
+            || !fits_subject(other, &fly_view(c.position, c.angles))
+        {
             return None;
         }
         Some(id)
@@ -246,8 +282,112 @@ fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool, pair: bool) -> O
         primary_clear: target.clear,
         primary_samples: target.on_screen,
         distance_m: target.depth_m,
+        review_candidates: projected
+            .into_iter()
+            .filter(|p| !p.primary && p.watch)
+            .collect(),
     })
 }
+fn same_subjects(
+    row: &serde_json::Value,
+    companion: Option<u32>,
+    watching: &[Projected],
+) -> Result<()> {
+    let expected: Option<u32> = serde_json::from_value(row["companion"].clone())?;
+    ensure!(
+        expected == companion && row["other_candidates"] == watching.len(),
+        "Secondary subject count or companion changed"
+    );
+    ensure!(
+        !watching
+            .iter()
+            .any(|p| p.hand_only || p.tip_only || p.transitioning),
+        "Inspect a partial structure or possible respawn before scheduling"
+    );
+    // Older scout files have counts only. New queues can also detect a
+    // change of subject with an unchanged count.
+    if let Some(old) = row.get("review_candidates") {
+        let old = old.as_array().context("Malformed review candidates")?;
+        ensure!(
+            old.len() == watching.len()
+                && old
+                    .iter()
+                    .zip(watching)
+                    .all(|(a, b)| a["id"] == b.id && a["class"] == b.class),
+            "Secondary subject identity changed"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn check_queue(
+    home: &Path,
+    path: &Path,
+    q: &serde_json::Value,
+    rows: &[usize],
+    play: replay::play::Play,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(path.join("index.json"))?;
+    ensure!(
+        q["index_sha256"] == format!("{:x}", Sha256::digest(&bytes)),
+        "Provide the exact NPC index used for this scout queue"
+    );
+    let idx: Index = serde_json::from_slice(&bytes)?;
+    ensure!(
+        idx.active()? == play && q["match_id"] == idx.match_id && q["demo"] == idx.demo,
+        "Scout index is for a different recording or time range"
+    );
+    let registry = npc::Catalog::current(home)?;
+    registry.verify(&idx, &path.join("npcs.json"))?;
+    ensure!(
+        serde_json::to_value(&registry.source)? == q["source"],
+        "Game changed"
+    );
+    let isolated = q["isolated"].as_bool().context("Expected a scout queue")?;
+    let pair = q
+        .get("pair")
+        .map(|v| v.as_bool().context("Invalid pair flag"))
+        .transpose()?
+        .unwrap_or(false);
+    ensure!(!(isolated && pair), "Invalid scout mode");
+    let map = Map::open(&install::active(home, &registry.source)?)?;
+    for &i in rows {
+        let row = &q["rows"][i];
+        let recheck = || -> Result<()> {
+            let c: Candidate = serde_json::from_value(row.clone())?;
+            let frame = idx
+                .frames
+                .iter()
+                .find(|f| f.tick == c.tick && f.net == c.engine)
+                .context("Missing or changed replay clocks")?;
+            ensure!(idx.seconds(frame).is_some(), "Unplayable tick");
+            let actor = frame
+                .actors
+                .iter()
+                .find(|a| a.entity == c.target && a.serial == c.serial)
+                .context("Missing or reused actor")?;
+            ensure!(
+                actor.review_candidate() && ready_for_camera(actor),
+                "Actor is unstable"
+            );
+            let v = fly_view(c.position, c.angles);
+            ensure!(fits_subject(actor, &v), "Subject may be clipped");
+            let updated = point_test(&map, frame, &v, actor, &c.identity)
+                .and_then(|r| rank(&map, frame, r, isolated, pair))
+                .context("Pose no longer passes visibility, isolation or pairing checks")?;
+            same_subjects(row, updated.companion, &updated.review_candidates)?;
+            Ok(())
+        };
+        recheck().with_context(|| format!("Scout row {i} needs a new view"))?;
+    }
+    ensure!(
+        install::identity()?.1 == registry.source,
+        "Game changed during preflight"
+    );
+    Ok(())
+}
+
 fn gap_keys(report: &serde_json::Value, images: usize, groups: usize) -> Result<Vec<String>> {
     let mut keys = vec![];
     for c in report["classes"].as_array().context("Missing classes")? {

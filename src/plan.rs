@@ -49,6 +49,24 @@ fn axes(angles: [f32; 2]) -> (Vec3, Vec3, Vec3) {
     let right = Vec3::new(s, -c, 0.);
     (dir, right, dir.cross(right))
 }
+// Recompute the numeric pose from a scout row. Never accept its recorded
+// clear counts as evidence, and never pass a stored command to the game.
+fn fly_view(position: [f32; 3], angles: [f32; 2]) -> View {
+    let (dir, right, down) = axes(angles);
+    View {
+        eye: Vec3::from(position),
+        dir,
+        right,
+        down,
+        angles,
+        slot: None,
+        clip: false,
+    }
+}
+
+fn fits_subject(a: &Actor, v: &View) -> bool {
+    framing(subject(a)).is_none_or(|profile| profile.fits(Vec3::from(a.pos), v))
+}
 fn shoulder(map: &Map, a: &Actor) -> Option<View> {
     let slot = a.controller.filter(|v| (1..=12).contains(v))?;
     let angles = a.angles?;
@@ -663,7 +681,7 @@ fn frame(
                     } else {
                         210.
                     };
-            if map.trace(pivot, eye).wall.is_some() {
+            if map.trace_to(eye, pivot, shrine_origin(a)).wall.is_some() {
                 continue;
             }
             let angles = if pattern.varied {
@@ -671,17 +689,8 @@ fn frame(
             } else {
                 angles
             };
-            let (dir, right, down) = axes(angles);
-            let v = View {
-                eye,
-                dir,
-                right,
-                down,
-                angles,
-                slot: None,
-                clip: false,
-            };
-            if framing.is_none_or(|s| s.fits(Vec3::from(a.pos), &v))
+            let v = fly_view(eye.to_array(), angles);
+            if fits_subject(a, &v)
                 && let Some(row) = point_test(map, f, &v, a, &id)
             {
                 out.push(row)
@@ -783,6 +792,7 @@ pub(crate) struct Projected {
     pub watch: bool,
     pub edge_check: bool,
     pub tip_only: bool,
+    pub hand_only: bool,
     pub primary: bool,
     pub transitioning: bool,
 }
@@ -923,6 +933,57 @@ fn second_guardian_can_extend_into_the_view_without_a_body_ray() {
     assert!(tip_probe("unknown", 1., base, right, proj).is_none());
 }
 
+// At a side angle an Amber Base Guardian's fingers can project beyond
+// its halo and beyond the column shielding its body. The replay has no
+// facing angle for these actors. Sample the four lane directions, and
+// treat any such ray as a reason to inspect, never a positive label.
+fn hand_probe(
+    definition: &str,
+    base: Vec3,
+    mut check: impl FnMut(Vec3) -> Option<[f32; 3]>,
+) -> Option<[f32; 3]> {
+    if definition != "npc_barrack_boss_amber" {
+        return None;
+    }
+    for dir in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y] {
+        let side = Vec3::Z.cross(dir);
+        for z in [4.5, 5.4, 6.2] {
+            for dx in [-1.25, 1.25] {
+                let p = base + (2.5 * dir + dx * side + Vec3::Z * z) * M;
+                if let Some(point) = check(p) {
+                    return Some(point);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn hands_can_enter_when_the_neighbouring_tower_is_offscreen() {
+    let (dir, right, down) = axes([18., 200.]);
+    let eye = Vec3::new(-1026.9375, -4_868.593_8, 1128.375);
+    let base = Vec3::new(-1072., -5454.1875, 640.96875);
+    let project = |p: Vec3| {
+        let v = p - eye;
+        let z = v.dot(dir);
+        let x = 1280. + 960. * v.dot(right) / z;
+        let y = 720. + 960. * v.dot(down) / z;
+        (z > 8. && (0.0..2560.).contains(&x) && (0.0..1440.).contains(&y)).then_some([x, y, z / M])
+    };
+    for dz in [0.08, 0.5, 1.0, 1.5, 1.8, 2.1, 2.45] {
+        for dx in [-0.65, -0.33, 0., 0.33, 0.65] {
+            assert!(project(base + (Vec3::Z * dz + right * dx) * M * 3.1).is_none());
+        }
+    }
+    let kind = "npc_barrack_boss_amber";
+    assert!(tip_probe(kind, 3.1, base, right, project).is_none());
+    let p = hand_probe(kind, base, project).unwrap();
+    assert!(p[0] < 240. && p[1] > 980.);
+    assert!(hand_probe(kind, base, |_| None).is_none());
+    assert!(hand_probe("unknown", base, project).is_none());
+}
+
 // Isolation checks may reject a view the instant a secondary ray clears.
 // Keep the full set in every actual review, including edge candidates.
 fn inspect_candidates(
@@ -988,23 +1049,32 @@ fn inspect_candidates(
                 }
             }
         }
-        let tip_only = n == 0;
-        if tip_only {
-            if a.entity == target {
-                continue;
-            }
-            center = tip_probe(subject(a), scale, base, right, |p| {
+        let mut tip_only = false;
+        let mut hand_only = false;
+        if clear == 0 && a.entity != target {
+            let check = |p| {
                 let xyz = proj(p)?;
                 ((0.0..width as f32).contains(&xyz[0])
                     && (0.0..height as f32).contains(&xyz[1])
-                    && map.trace(eye, p).wall.is_none())
+                    && map.trace_to(eye, p, shrine_origin(a)).wall.is_none())
                 .then_some(xyz)
-            });
+            };
+            if n == 0 {
+                center = tip_probe(subject(a), scale, base, right, check);
+                tip_only = center.is_some();
+            }
+            if !tip_only && let Some(point) = hand_probe(subject(a), base, check) {
+                center = Some(point);
+                hand_only = true;
+            }
+        }
+        if n == 0 && !tip_only && !hand_only {
+            continue;
         }
         let Some([x, y, depth_m]) = center else {
             continue;
         };
-        let edge_check = tip_only || edge_check([x, y, depth_m], scale, width, height);
+        let edge_check = tip_only || hand_only || edge_check([x, y, depth_m], scale, width, height);
         if isolated && edge_check && a.entity != target {
             return Vec::new();
         }
@@ -1025,6 +1095,7 @@ fn inspect_candidates(
             watch: clear > 0 || edge_check,
             edge_check,
             tip_only,
+            hand_only,
             primary: a.entity == target,
             transitioning: a.transitioning_hero(),
         });

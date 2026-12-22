@@ -151,7 +151,7 @@ The two rows in a pair refer to one launch at one camera pose. The index supplie
 
 The commands below illustrate one shot. Verify the match number against the replay overlay first. Supply a comma-separated row list for a batch. All row numbers are zero-based. Keep the queue, calibration, original images and replay unchanged. The capture folder and paths stay on the local PC.
 
-    & $lab sequence round-a audit-queue.json match.dem reference.png --match-id 123456 --rows 0
+    & $lab sequence round-a audit-queue.json match.dem reference.png --match-id 123456 --rows 0 --check-index index-dir
     & $lab next round-a
     & $lab next round-a --step 0 --image before.png
     & $lab next round-a --step 1 --image arrived.png
@@ -171,6 +171,10 @@ The new folder preserves completed triples and the remaining order. Its batch re
 The final sheet retains original file paths. `verify-frames` rereads the clocks, pose, margins and content digests from the original inputs and creates pending captures. An accepted sheet still needs review. No model or image-generation service participates in these commands.
 
 ### Repeat a verified camera sequence
+
+For scout queues, pass the same NPC index directory to `sequence --check-index` before the first seek. ReplayLab verifies the index digest and the match against the original recording. It recomputes the selected actors, poses, sightlines, framing and isolation or pairing on the current map. A stale selection stops before a batch is created. Generate a new queue if a row fails. This optional check runs when a sequence starts. Existing batches, control views and raw plans retain their normal checks.
+
+Scout rows list other subjects that need inspection in `review_candidates` when present. A pose with a possible respawn, an exposed crown or fingers reaching past a hidden Base Guardian is unsuitable for a checked sequence. An older queue may only have a count and a companion ID. The older data cannot establish the identities of every secondary actor. Always review the actual image at both sizes. A partial structure can be visible even when all 35 body rays are blocked or offscreen.
 
 The optional JavaScript adapter in `driver/replay.mjs` uses the JSON from the Rust sequence reader. The executable remains responsible for hashing, clock readout, pose checks and the evidence sheet. The adapter does not need a language model. Run its transport and interruption tests with `node --test driver/replay.test.mjs`.
 

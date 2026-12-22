@@ -743,6 +743,12 @@ fn cross_check(
             p.id,
             review.tick
         );
+        ensure!(
+            !p.hand_only,
+            "Check the hands of Base Guardian {} at tick {}. Hold this frame",
+            p.id,
+            review.tick
+        );
         let likely = p.primary || (p.clear >= 15 && p.clear * 2 >= p.on_screen);
         if !likely {
             continue;
@@ -791,6 +797,7 @@ fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result
         watch: true,
         edge_check: false,
         tip_only: false,
+        hand_only: false,
         primary: true,
         transitioning: false,
     }];
@@ -810,6 +817,9 @@ fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result
     points[0].tip_only = true;
     assert!(cross_check(&review, &[], &points, 1280).is_err());
     points[0].tip_only = false;
+    points[0].hand_only = true;
+    assert!(cross_check(&review, &[], &points, 1280).is_err());
+    points[0].hand_only = false;
     points[0].clear = 1;
     points[0].primary = true;
     review.actors.push(DecisionActor {

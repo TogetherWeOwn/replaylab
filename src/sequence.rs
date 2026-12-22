@@ -20,6 +20,9 @@ pub struct Sequence {
     /// Explicit queue offsets, in the order to visit.
     #[arg(long, value_delimiter = ',', required = true)]
     pub rows: Vec<usize>,
+    /// Re-evaluate selected scout rows against their NPC index and current geometry.
+    #[arg(long, value_name = "DIR")]
+    pub check_index: Option<PathBuf>,
 }
 #[derive(clap::Args)]
 pub struct Next {
@@ -192,7 +195,7 @@ fn check_only_selected_rows_before_first_seek() {
         assert!(check_targets(&q, &[0, i], play).is_err());
     }
 }
-pub fn start(a: Sequence) -> Result<()> {
+pub fn start(home: &Path, a: Sequence) -> Result<()> {
     let mut batch = Batch {
         play: None,
         queue: Input::new(&a.queue)?,
@@ -216,6 +219,10 @@ pub fn start(a: Sequence) -> Result<()> {
     let play = replay::play::scan(&batch.replay.path, batch.match_id, source.client)?;
     batch.replay.check()?;
     check_targets(&q, &batch.rows, play)?;
+    if let Some(path) = &a.check_index {
+        plan::scout::check_queue(home, path, &q, &batch.rows, play)?;
+        batch.queue.check()?;
+    }
     batch.play = Some(play);
     folder(&a.out)?;
     save(&a.out.join("batch.json"), &batch)?;

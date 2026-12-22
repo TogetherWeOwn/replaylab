@@ -174,7 +174,7 @@ fn main() -> Result<()> {
     let dir = home()?;
     match cmd {
         Action::Screen(a) => screen::run(a)?,
-        Action::Sequence(a) => sequence::start(a)?,
+        Action::Sequence(a) => sequence::start(&dir, a)?,
         Action::Next(a) => sequence::next(a)?,
         Action::Collect(a) => collect::run(&dir, a)?,
         Action::Fetch(a) => fetch::run(&dir, a)?,
