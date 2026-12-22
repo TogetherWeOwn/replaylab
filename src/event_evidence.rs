@@ -2,7 +2,7 @@
 //! A currency change may have no corresponding damage message or vice versa.
 use super::{Index, Study, clock, integer, window};
 use anyhow::{Context as _, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use source2_demo::{
     prelude::*,
     proto::{CCitadelUserMessageDamage as Damage, CCitadelUserMsgCurrencyChanged as Currency},
@@ -11,14 +11,14 @@ use std::collections::BTreeMap;
 
 pub(crate) const NOTE: &str = "Research only. Messages refer to a launch or skull lifetime. They do not prove a shot, who received a particular orb, which pixels are visible, or when the subject is vulnerable. Missing messages do not establish a negative.";
 
-#[derive(Debug, Copy, Clone, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
 struct Subject {
     entity: u32,
     serial: u32,
     // Required for CItemXP because a single handle can serve many launches.
     launch: Option<i32>,
 }
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Deserialize)]
 #[serde(tag = "channel", rename_all = "snake_case")]
 enum Signal {
     Damage {
@@ -41,7 +41,7 @@ enum Signal {
         delta: Option<i32>,
     },
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Record {
     tick: u32,
     // The parser can advance the network clock after these messages.
@@ -54,9 +54,9 @@ struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<Window>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Window {
-    stage: &'static str,
+    stage: String,
     from_open_ms: f64,
     from_close_ms: f64,
 }
@@ -70,7 +70,8 @@ impl Window {
                 "inside"
             } else {
                 "at_or_after_close"
-            },
+            }
+            .into(),
             from_open_ms: (t - a) * 1000.,
             from_close_ms: (t - b) * 1000.,
         }
@@ -258,7 +259,7 @@ impl Record {
         Ok(())
     }
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Lifetime {
     #[serde(flatten)]
     subject: Subject,
@@ -267,18 +268,18 @@ pub(crate) struct Lifetime {
     last_net: Option<u32>,
     messages: Vec<Record>,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Held {
     subject: Subject,
     record: Record,
-    reason: &'static str,
+    reason: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Report {
     research_only: bool,
     labels_produced: usize,
-    note: &'static str,
+    note: String,
     match_id: u32,
     client: u32,
     demo_sha256: String,
@@ -330,7 +331,7 @@ impl Messages {
                 Err(reason) => held.push(Held {
                     subject,
                     record,
-                    reason,
+                    reason: reason.into(),
                 }),
             }
         }
@@ -358,7 +359,7 @@ impl Messages {
         Ok(Report {
             research_only: true,
             labels_produced: 0,
-            note: NOTE,
+            note: NOTE.into(),
             match_id: idx.match_id,
             client: idx.client,
             demo_sha256: idx.demo.clone(),
@@ -369,6 +370,71 @@ impl Messages {
             subjects,
             held,
         })
+    }
+}
+
+type MessageTimes = BTreeMap<(u32, u32, i32), u32>;
+
+impl Lifetime {
+    // A single, in-window player message and at least one later or simultaneous
+    // currency row. Multiple recipients are allowed. Never choose between
+    // conflicting players or assign a payment to the attacker.
+    fn isolated(&self) -> Option<u32> {
+        let mut signal = None;
+        let mut credit = false;
+        for r in &self.messages {
+            match &r.message {
+                Signal::Damage {
+                    server_net: Some(t),
+                    attacker: Some(_),
+                    attacker_kind: Some(kind),
+                    ..
+                } if kind == "CCitadelPlayerPawn"
+                    && signal.is_none()
+                    && r.window.as_ref()?.stage == "inside" =>
+                {
+                    signal = Some(*t)
+                }
+                Signal::Currency {
+                    delta: Some(amount),
+                    handle_matches: true,
+                    ..
+                } if *amount > 0 && self.last_net == Some(r.callback_net) => credit = true,
+                _ => return None,
+            }
+        }
+        let t = signal?;
+        (credit && (self.first_net?..=self.last_net?).contains(&t)).then_some(t)
+    }
+}
+impl Report {
+    pub(crate) fn isolated_messages(&self, idx: &Index) -> Result<MessageTimes> {
+        ensure!(
+            self.research_only
+                && self.labels_produced == 0
+                && self.match_id == idx.match_id
+                && self.demo_sha256 == idx.demo
+                && self.client == idx.client
+                && idx
+                    .frames
+                    .first()
+                    .is_some_and(|f| f.net.checked_sub(f.tick) == Some(self.network_offset)),
+            "Message report and recording do not agree"
+        );
+        let held: std::collections::BTreeSet<_> = self.held.iter().map(|h| h.subject).collect();
+        let mut times = MessageTimes::new();
+        for group in &self.subjects {
+            let s = group.subject;
+            if !held.contains(&s)
+                && let (Some(id), Some(net)) = (s.launch, group.isolated())
+            {
+                ensure!(
+                    times.insert((s.entity, s.serial, id), net).is_none(),
+                    "Duplicate message group"
+                );
+            }
+        }
+        Ok(times)
     }
 }
 
@@ -575,5 +641,51 @@ mod tests {
         study.skulls.insert((12, 25));
         r.associate(skull, &study, &idx, 64).unwrap();
         assert!(r.window.is_none());
+    }
+
+    #[test]
+    fn choose_a_single_in_window_message_and_require_a_matching_award() {
+        let (study, idx, s) = fixture();
+        let wanted = (s.entity, s.serial, s.launch.unwrap());
+        let check = |rows: Vec<Record>| {
+            let m = Messages {
+                rows: rows.into_iter().map(|r| (s, r)).collect(),
+                ..Default::default()
+            };
+            let report = m.finish(&study, &idx).unwrap();
+            let bytes = serde_json::to_vec(&report).unwrap();
+            let restored: Report = serde_json::from_slice(&bytes).unwrap();
+            let hit = restored
+                .isolated_messages(&idx)
+                .unwrap()
+                .get(&wanted)
+                .copied();
+            let (_, mut other, _) = fixture();
+            other.demo.push('x');
+            assert!(restored.isolated_messages(&other).is_err());
+            hit
+        };
+        let player = |n| {
+            let mut r = damage(n);
+            if let Signal::Damage { attacker_kind, .. } = &mut r.message {
+                *attacker_kind = Some("CCitadelPlayerPawn".into());
+            }
+            r
+        };
+        assert_eq!(
+            check(vec![player(175), award(228, true), award(228, true)]),
+            Some(175)
+        );
+        for messages in [
+            vec![player(175)],
+            vec![award(228, true)],
+            vec![player(175), award(228, true), award(229, true)],
+            vec![player(175), player(176), award(228, true)],
+            vec![player(192), award(228, true)],
+            vec![player(159), award(228, true)],
+            vec![damage(175), award(228, true)],
+        ] {
+            assert_eq!(check(messages), None);
+        }
     }
 }

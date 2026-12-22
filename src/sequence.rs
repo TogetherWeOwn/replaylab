@@ -20,7 +20,7 @@ pub struct Sequence {
     /// Explicit queue offsets, in the order to visit.
     #[arg(long, value_delimiter = ',', required = true)]
     pub rows: Vec<usize>,
-    /// Re-evaluate selected scout rows against their NPC index and current geometry.
+    /// Check selected scout views or reproduce an events queue using its index and the current map.
     #[arg(long, value_name = "DIR")]
     pub check_index: Option<PathBuf>,
 }
@@ -220,7 +220,11 @@ pub fn start(home: &Path, a: Sequence) -> Result<()> {
     batch.replay.check()?;
     check_targets(&q, &batch.rows, play)?;
     if let Some(path) = &a.check_index {
-        plan::scout::check_queue(home, path, &q, &batch.rows, play)?;
+        if q["status"] == "event_study_only" {
+            plan::events::check_queue(home, path, &q, play)?;
+        } else {
+            plan::scout::check_queue(home, path, &q, &batch.rows, play)?;
+        }
         batch.queue.check()?;
     }
     batch.play = Some(play);

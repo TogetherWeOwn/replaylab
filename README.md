@@ -181,6 +181,18 @@ Currency changes can include several recipients. Each linked row needs the full 
 
 The damage channel can report zero damage or arrive after the listed interval. Currency changes can occur without a matching damage message. Neither channel establishes visibility, the first or last shootable instant, or a successful shot by a specific player. These reports produce no training labels.
 
+To inspect the orb before a recorded interaction, specify a lead in ticks.
+
+    & $lab index match.dem messages-with-units --npcs --event-evidence
+    & $lab orb-index messages-with-units match.dem message-pairs --before-message 4 --limit 24
+    & $lab events message-pairs selected.json --kind orb --paired --from-study --isolated --limit 4
+
+Here four ticks means 62.5 ms on the 64 Hz replay clock. It is an experiment setting. It does not estimate render delay or extend the attackability window. Each candidate has one player damage message inside the recorded interval and one or more exact positive currency changes. A held message for the same launch disqualifies it. The first view precedes the opening. The second must be exactly the requested number of ticks before the server message and meet the existing visibility and time margins. If that timing fails, the pair is skipped. The reparse must reproduce the message report, including unlinked rows.
+
+Use `--from-study` with `--paired` to restrict the queue to verified pairs in orb-study.json. This also works for ordinary pairs. Another launch at the same tick cannot replace the requested subject. Inspect the final captures with `event-motion --event-evidence`. Missing or ambiguous pixels still get no label.
+
+Before seeking, pass the resulting index to `sequence --check-index`. For queues created by `events`, the preflight rebuilds the entire queue from its recorded options, the explicit index directory and the installed map. It checks both halves of a pair even if you only select one row. The sequence also checks the recording and active interval. Older event queues without saved options and follow-up queues made by `event-motion --later` cannot be reproduced by this particular check. Regenerate the primary queue with `events` to use it.
+
 ### Guided camera sequence
 
 The commands below illustrate one shot. Verify the match number against the replay overlay first. Supply a comma-separated row list for a batch. All row numbers are zero-based. Keep the queue, calibration, original images and replay unchanged. The capture folder and paths stay on the local PC.

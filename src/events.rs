@@ -10,10 +10,13 @@ pub mod orb_index;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Events {
     /// Fresh NPC-aware index with stream membership.
+    #[serde(skip)]
     pub index: PathBuf,
+    #[serde(skip)]
     pub out: PathBuf,
     /// Queue an airborne orb, pickup or Deadhead study.
     #[arg(long, value_enum)]
@@ -24,6 +27,9 @@ pub struct Events {
     /// Require both sides of the same orb opening from one pose. Limit counts pairs.
     #[arg(long, conflicts_with = "before")]
     pub paired: bool,
+    /// Only use the exact launch and two ticks selected by orb-index.
+    #[arg(long, requires = "paired")]
+    pub from_study: bool,
     #[arg(long)]
     pub subclass: Option<u32>,
     #[arg(long)]
@@ -38,7 +44,8 @@ pub struct Events {
     #[arg(long)]
     pub isolated: bool,
 }
-#[derive(clap::ValueEnum, Copy, Clone, PartialEq, Eq)]
+#[derive(clap::ValueEnum, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     Orb,
     Pickup,
@@ -167,7 +174,7 @@ fn camera(
     a: &Actor,
     identity: &str,
     isolated: bool,
-    pair: Option<(&Index, &Launch)>,
+    pair: Option<(&Index, &Launch, Option<u32>)>,
 ) -> Option<(Candidate, usize, Option<Record>)> {
     let pos = Vec3::from(a.pos);
     let mut best = None;
@@ -216,9 +223,9 @@ fn camera(
         {
             continue;
         }
-        let control = if let Some((idx, l)) = pair {
+        let control = if let Some((idx, l, prior)) = pair {
             // A good post-opening pose may put the earlier orb behind cover.
-            let Some(r) = comparison(map, idx, l, &row, isolated) else {
+            let Some(r) = comparison(map, idx, l, &row, isolated, prior) else {
                 continue;
             };
             Some(r)
@@ -282,9 +289,13 @@ fn comparison(
     l: &Launch,
     post: &Candidate,
     isolated: bool,
+    prior: Option<u32>,
 ) -> Option<Record> {
     let view = fly_view(post.position, post.angles);
     for (f, x, now) in controls(idx, l, post.tick, post.engine) {
+        if prior.is_some_and(|t| t != f.tick) {
+            continue;
+        }
         let Ok((mut shot, count)) = fixed_shot(map, f, x, &view, "orb_closed", isolated) else {
             continue;
         };
@@ -355,9 +366,45 @@ fn pickup_at_partially_occluded_corner_needs_review() {
 }
 
 pub fn run(home: &Path, a: Events) -> Result<()> {
+    ensure!(!a.out.exists(), "Use a fresh destination");
+    let queue = sample(home, &a, None)?;
+    let count = queue["rows"].as_array().context("Missing rows")?.len();
+    println!(
+        "{count} proposed views from {} eligible event snapshots. {} camera searches. No labels.",
+        queue["known_event_snapshots"], queue["camera_searches"]
+    );
+    write(&a.out, &queue)
+}
+
+pub(crate) fn check_queue(
+    home: &Path,
+    index: &Path,
+    q: &Value,
+    play: replay::play::Play,
+) -> Result<()> {
+    // Use only the explicit directory argument. A recorded option cannot
+    // redirect reads or publish a new file.
+    let mut args: Events = serde_json::from_value(q["options"].clone())
+        .context("Regenerate this queue with events before checking it")?;
+    args.index = index.to_path_buf();
+    let expected = sample(home, &args, Some(play))?;
+    check_reproduction(q, &expected)
+}
+
+fn check_reproduction(q: &Value, expected: &Value) -> Result<()> {
+    // Round-trip planner floats through the same encoding as the on-disk queue.
+    let saved: Value = serde_json::from_slice(&serde_json::to_vec(expected)?)?;
     ensure!(
-        !a.out.exists() && (1..=128).contains(&a.limit),
-        "Use a fresh destination and 1 to 128 events"
+        *q == saved,
+        "Event study no longer matches the recording, options or visibility checks"
+    );
+    Ok(())
+}
+
+fn sample(home: &Path, a: &Events, play: Option<replay::play::Play>) -> Result<Value> {
+    ensure!(
+        (1..=128).contains(&a.limit) && !(a.before && a.paired),
+        "Invalid event count or mode"
     );
     ensure!(
         match a.kind {
@@ -370,7 +417,11 @@ pub fn run(home: &Path, a: Events) -> Result<()> {
     let index = a.index.join("index.json");
     let snap = install::sha(&index)?;
     let idx: Index = read(&index)?;
-    idx.active()?;
+    let actual = idx.active()?;
+    ensure!(
+        play.is_none_or(|p| p == actual),
+        "Event index has a different active interval"
+    );
     ensure!(
         (a.kind != Kind::Pickup && !a.isolated) || idx.pickup_scan,
         "Re-index with pickup support and --npcs"
@@ -392,6 +443,17 @@ pub fn run(home: &Path, a: Events) -> Result<()> {
     for l in read::<Vec<Launch>>(&path)? {
         ensure!(launches.insert(l.key(), l).is_none(), "Duplicate launch");
     }
+    let study = if a.from_study {
+        ensure!(
+            a.kind == Kind::Orb && a.paired && !a.before,
+            "Use a paired orb study"
+        );
+        Some(orb_index::Requested::read_from(
+            &a.index, &idx, &snap, &digest, &launches,
+        )?)
+    } else {
+        None
+    };
     let mut candidates = Vec::new();
     for f in &idx.frames {
         if f.tick < 1920 || a.tick.is_some_and(|t| f.tick != t) {
@@ -412,7 +474,12 @@ pub fn run(home: &Path, a: Events) -> Result<()> {
                 let Some(l) = launches.get(&(x.entity, x.serial, id)) else {
                     continue;
                 };
-                if !l.consistent(x) || l.stage(f.net, now) != Some(a.before) {
+                if study
+                    .as_ref()
+                    .is_some_and(|v| v.before(l.key(), f.tick).is_none())
+                    || !l.consistent(x)
+                    || l.stage(f.net, now) != Some(a.before)
+                {
                     continue;
                 }
                 let Some(roll) = clocks(l, f) else { continue };
@@ -474,7 +541,8 @@ pub fn run(home: &Path, a: Events) -> Result<()> {
             if controls(&idx, l, f.tick, f.net).next().is_none() {
                 continue;
             }
-            Some((&idx, l))
+            let prior = study.as_ref().and_then(|v| v.before(l.key(), f.tick));
+            Some((&idx, l, prior))
         } else {
             None
         };
@@ -529,26 +597,55 @@ pub fn run(home: &Path, a: Events) -> Result<()> {
             ));
         }
     }
+    if let Some(v) = &study {
+        v.check(&a.index)?
+    }
     ensure!(
         install::identity()?.1 == *source
             && install::sha(&index)? == snap
             && install::sha(&path)? == digest,
         "Source changed during event study"
     );
-    println!(
-        "{} proposed views from {available} eligible event snapshots. {probed} camera searches. No labels.",
-        rows.len()
-    );
-    write(
-        &a.out,
-        &json!({"source":source,"match_id":idx.match_id,"demo":idx.demo,
+    Ok(
+        json!({"source":source,"match_id":idx.match_id,"demo":idx.demo,"options":a,
             "index_sha256":snap,"launches_sha256":digest,"status":"event_study_only","paired":a.paired,"rows":rows,
+            "paired_study":study.as_ref().map(|s|s.source()),
             "pickup_scan":idx.pickup_scan,"known_event_snapshots":available,"camera_searches":probed,"labels_produced":0}),
     )
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reproduce_every_pair_without_deserializing_paths() {
+        let mut sample = json!({"status":"event_study_only","rows":[
+            {"tick":1300,"target":2,"angles":[1.2f32,2.4],"event":{"research_only":true}},
+            {"tick":1310,"target":2,"angles":[1.2f32,2.4],"event":{"research_only":true}}
+        ],"options":{"kind":"orb","limit":2,"from_study":true,"isolated":true,"before":false,"paired":true}});
+        let mut a: Events = serde_json::from_value(sample["options"].clone()).unwrap();
+        a.out = PathBuf::from("do-not-write");
+        a.index = PathBuf::from("do-not-read");
+        let mut opts = serde_json::to_value(&a).unwrap();
+        assert!(opts.get("index").is_none() && opts.get("out").is_none());
+        opts["out"] = json!("arbitrary");
+        assert!(serde_json::from_value::<Events>(opts).is_err());
+        let original: Value =
+            serde_json::from_slice(&serde_json::to_vec(&sample).unwrap()).unwrap();
+        check_reproduction(&original, &sample).unwrap();
+        for field in [
+            "/rows/0/target",
+            "/rows/1/tick",
+            "/rows/0/angles/1",
+            "/rows/1/event/research_only",
+            "/options/isolated",
+        ] {
+            let mut changed = original.clone();
+            *changed.pointer_mut(field).unwrap() = Value::Null;
+            assert!(check_reproduction(&changed, &sample).is_err());
+        }
+        sample["rows"].as_array_mut().unwrap().reverse();
+        assert!(check_reproduction(&original, &sample).is_err());
+    }
     #[test]
     fn ignore_missing_updates_phase_edges_and_paused_clocks() {
         let mut l = Launch {
