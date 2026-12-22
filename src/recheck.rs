@@ -14,6 +14,95 @@ pub struct Recheck {
     pub out: PathBuf,
 }
 
+// A blocked border ray, a few rays through glass or a nearby actor can
+// deserve a closer look even though none justifies an automatic label.
+// Include one warning per unboxed entity along with the prior decision.
+fn unboxed(
+    decision: &Decision,
+    objects: &[Item],
+    points: &[plan::Projected],
+    close: &[u32],
+) -> Vec<Value> {
+    let ids: Set<_> = points
+        .iter()
+        .filter(|p| p.watch)
+        .map(|p| p.id)
+        .chain(close.iter().copied())
+        .filter(|&id| !objects.iter().any(|o| u32::from(o.id) == id))
+        .collect();
+    ids.into_iter()
+        .map(|id| {
+            let p = points.iter().find(|p| p.id == id);
+            let a = decision.actors.iter().find(|a| a.id == id);
+            json!({
+                "id":id,
+                "class":a.map(|a| &a.class).or_else(|| p.map(|p| &p.class)),
+                "disposition":a.map(|a| &a.disposition),
+                "near_camera":close.contains(&id),
+                "projection":p
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn report_unboxed_risks_once_and_leave_the_label_alone() {
+    let d = Decision {
+        frame_sha256: String::new(),
+        tick: 900,
+        disposition: "verified_full_frame".into(),
+        reviewed_sizes: vec![320, 640],
+        actors: vec![DecisionActor {
+            patron_phase: None,
+            id: 2,
+            class: "hero_20".into(),
+            disposition: "stone_form".into(),
+            bbox: None,
+        }],
+    };
+    let item = Item {
+        id: 1,
+        class: "hero_1".into(),
+        bbox: [300, 200, 600, 700],
+        pixels: 0,
+        relation: None,
+        team: None,
+    };
+    let probe = |id, watch| plan::Projected {
+        zipline_lane: None,
+        id,
+        class: format!("hero_{id}"),
+        x: 11.,
+        y: 50.,
+        depth_m: 18.,
+        clear: 0,
+        on_screen: 6,
+        surface_mask: 0,
+        watch,
+        edge_check: watch,
+        tip_only: false,
+        hand_only: false,
+        shrine_only: false,
+        primary: id == 1,
+        transitioning: false,
+    };
+    let mut second = probe(2, true);
+    second.class = "hero_20".into();
+    let pts = [probe(1, true), second, probe(3, false), probe(4, true)];
+    let got = unboxed(&d, std::slice::from_ref(&item), &pts, &[1, 2, 7]);
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0]["id"], 2);
+    assert_eq!(got[0]["near_camera"], true);
+    assert_eq!(got[0]["disposition"], "stone_form");
+    assert_eq!(got[1]["id"], 4);
+    assert_eq!(got[1]["projection"]["edge_check"], true);
+    assert_eq!(got[1]["class"], "hero_4");
+    assert_eq!(got[2]["id"], 7);
+    assert!(got[2]["projection"].is_null());
+    assert_eq!(got[2]["near_camera"], true);
+    assert!(unboxed(&d, &[item], &pts[..1], &[]).is_empty());
+}
+
 fn compare(
     sample: &Sample,
     decision: &Decision,
@@ -21,7 +110,7 @@ fn compare(
     target: u32,
     map: &geo::Map,
     pose: [f64; 6],
-) -> Result<()> {
+) -> Result<Vec<Value>> {
     let (width, height) = image::image_dimensions(&sample.image)?;
     ensure!((width, height) == (2560, 1440), "Changed view dimensions");
     let expected = template(frame, sample.hash.clone(), true);
@@ -41,11 +130,10 @@ fn compare(
     let eye = [pose[0] as f32, pose[1] as f32, pose[2] as f32];
     ensure!(!map.enclosure(eye).suspect, "Camera may be inside scenery");
     let points = plan::inspect_view(map, frame, pose, target, width, height);
+    let close = plan::lens_risks(frame, eye, target);
     if sample.objects.is_empty() {
         ensure!(
-            target == 0
-                && !points.iter().any(|a| a.watch)
-                && plan::lens_risks(frame, eye, 0).is_empty(),
+            target == 0 && !points.iter().any(|a| a.watch) && close.is_empty(),
             "Inspect empty frame for a possible actor"
         );
     } else {
@@ -54,7 +142,8 @@ fn compare(
             "Unconfirmed primary actor"
         );
     }
-    cross_check(decision, &sample.objects, &points, width)
+    cross_check(decision, &sample.objects, &points, width)?;
+    Ok(unboxed(decision, &sample.objects, &points, &close))
 }
 
 fn publish(out: &Path, report: &Value, held: usize) -> Result<()> {
@@ -112,6 +201,7 @@ pub fn run(home: &Path, args: Recheck) -> Result<()> {
         .transpose()?;
     let mut results = vec![];
     let mut held = 0;
+    let mut flagged = 0;
     for (mid, rows) in &matches {
         let path = home
             .join("library")
@@ -188,12 +278,19 @@ pub fn run(home: &Path, args: Recheck) -> Result<()> {
                 }
                 compare(s, d, f, target, &map, pose)
             });
-            if result.is_err() {
-                held += 1;
-            }
+            let (hold, unboxed) = match result {
+                Ok(warnings) => {
+                    flagged += usize::from(!warnings.is_empty());
+                    (None, Some(warnings))
+                }
+                Err(e) => {
+                    held += 1;
+                    (Some(e.to_string()), None)
+                }
+            };
             results.push(
                 json!({"index":i,"input":s.hash,"decision_sha256":origin.sha256,"match_id":mid,
-                "tick":tick,"split":s.split,"hold":result.err().map(|e|e.to_string())}),
+                "tick":tick,"split":s.split,"hold":hold,"unboxed_candidates":unboxed}),
             );
         }
         ensure!(install::sha(&path)? == digest, "Recording changed");
@@ -206,12 +303,12 @@ pub fn run(home: &Path, args: Recheck) -> Result<()> {
     for (path, hash) in &files {
         ensure!(install::sha(path)? == *hash, "Manifest changed");
     }
-    let report = json!({"checked":results.len(),"held":held,"matches":matches.len(),
+    let report = json!({"checked":results.len(),"held":held,"frames_with_unboxed_candidates":flagged,"matches":matches.len(),
         "geometry_version":geo::GEOMETRY_VERSION,"client":source.client,"locations_sha256":locations,"sources_sha256":source_hash,"manifest_sha256":files.iter().map(|(_,h)|h).collect::<Vec<_>>(),
         "frames":results,"note":"Replay, source and geometry checks only. Inspect the pixels independently."});
     publish(&args.out, &report, held)?;
     println!(
-        "Rechecked {} frames against {} recordings",
+        "Rechecked {} frames against {} recordings. {flagged} frames have possible unboxed actors to inspect.",
         payload.samples.len(),
         matches.len()
     );

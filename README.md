@@ -174,7 +174,7 @@ The final sheet retains original file paths. `verify-frames` rereads the clocks,
 
 For scout queues, pass the same NPC index directory to `sequence --check-index` before the first seek. ReplayLab verifies the index digest and the match against the original recording. It recomputes the selected actors, poses, sightlines, framing and isolation or pairing on the current map. A stale selection stops before a batch is created. Generate a new queue if a row fails. This optional check runs when a sequence starts. Existing batches, control views and raw plans retain their normal checks.
 
-Scout rows list other subjects that need inspection in `review_candidates` when present. Scout skips a possible respawn, an exposed crown, the outer edge of a Shrine or fingers reaching past a hidden Base Guardian. For Shrines it samples the outermost mesh vertices at different heights. A speaker or book can protrude past the actor?s central rays. The mesh is a guide to inspection and may differ from the animated silhouette. An older queue may only have a count and a companion ID. The older data cannot establish the identities of every secondary actor. Always review the actual image at both sizes. A partial structure can be visible even when all 35 body rays are blocked or offscreen.
+Scout rows list other subjects that need inspection in `review_candidates` when present. Scout skips a possible respawn, an exposed crown, the outer edge of a Shrine or fingers reaching past a hidden Base Guardian. For Shrines it samples the outermost mesh vertices at different heights. A speaker or book can protrude beyond the central rays for that actor. The mesh is a guide to inspection and may differ from the animated silhouette. An older queue may only have a count and a companion ID. The older data cannot establish the identities of every secondary actor. Always review the actual image at both sizes. A partial structure can be visible even when all 35 body rays are blocked or offscreen.
 
 The optional JavaScript adapter in `driver/replay.mjs` uses the JSON from the Rust sequence reader. The executable remains responsible for hashing, clock readout, pose checks and the evidence sheet. The adapter does not need a language model. Run its transport and interruption tests with `node --test driver/replay.test.mjs`.
 
@@ -291,6 +291,13 @@ each recording again at the requested ticks, verifies the source and build,
 and checks the decisions against current actor identities, match timing,
 camera geometry and projections. Omit `--locations` to skip the additional
 comparison with a fixed objective survey.
+
+Inspect `unboxed_candidates` for nearby actors, blocked edge probes and partial
+sightlines below the automatic hold threshold. Each entry gives the actor ID,
+previous decision and any projected location in the original image. Check
+the actual pixels before deciding if a label is missing. A held frame has
+a separate reason and a null candidate list. The report counts other frames
+with at least one candidate in `frames_with_unboxed_candidates`.
 
 After a complete pass the new report lists the frames in source order. A hold
 gives a nonzero exit and a reason. Missing or inconsistent source evidence can
