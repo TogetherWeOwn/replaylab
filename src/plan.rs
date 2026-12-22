@@ -190,6 +190,12 @@ fn framing(definition: &str) -> Option<Framing> {
         "trooper_medic" => (1.5, 5.6, -0.35, 3.55),
         "npc_base_defense_sentry" => (1.7, 7.8, -0.75, 4.2),
         "npc_nurse_leech" => (0.25, 2.25, -0.15, 0.68),
+        // The tall coiled body extends below the origin in some views.
+        // Leave room for the tip of the tail and the crown when panning.
+        "npc_super_neutral" => (4.4, 17.5, -1.7, 11.0),
+        // Sapphire's book and Amber's upper speaker both extend well
+        // above the monument's visibility probes.
+        "destroyable_building" => (5.4, 18.5, -1.0, 12.3),
         _ => return None,
     };
     Some(Framing {
@@ -216,6 +222,8 @@ fn keep_flag_and_staff_tips_in_frame() {
         "trooper_medic",
         "npc_base_defense_sentry",
         "npc_nurse_leech",
+        "npc_super_neutral",
+        "destroyable_building",
     ] {
         let f = framing(k).unwrap();
         for i in 0..3 {
@@ -246,6 +254,48 @@ fn keep_flag_and_staff_tips_in_frame() {
     };
     assert!(!framing("npc_boss_tier1").unwrap().fits(Vec3::ZERO, &v));
     assert!(framing("unknown").is_none());
+}
+#[test]
+fn allow_room_above_and_below_the_midboss() {
+    // At 16:9 this low framing left about three pixels below the tail.
+    // The corresponding high framing cuts the top of the head off.
+    let f = framing("npc_super_neutral").unwrap();
+    let fits = |eye: Vec3, angles: [f32; 2]| {
+        let (dir, right, down) = axes(angles);
+        f.fits(
+            Vec3::ZERO,
+            &View {
+                eye,
+                dir,
+                right,
+                down,
+                angles,
+                slot: None,
+                clip: false,
+            },
+        )
+    };
+    assert!(!fits(Vec3::new(427.7, -398.84, 200.3), [-10., 105.]));
+    assert!(!fits(Vec3::new(482.58, -313.39, 250.96), [31., 115.]));
+    let eye = (Vec3::Z * f.aim - axes([8., 105.]).0 * f.distance) * M;
+    assert!(fits(eye, [8., 105.]));
+    assert!(fits(eye, [8., 123.]));
+}
+#[test]
+fn shrine_top_can_be_cut_off_despite_clear_rays() {
+    let framing = framing("destroyable_building").unwrap();
+    let angles = [26., 13.];
+    let (dir, right, down) = axes(angles);
+    let view = View {
+        eye: Vec3::new(2244.625, 7732.75, 1207.),
+        dir,
+        right,
+        down,
+        angles,
+        slot: None,
+        clip: false,
+    };
+    assert!(!framing.fits(Vec3::new(2816., 7536., 1000.), &view));
 }
 fn incline(definition: &str, i: u32) -> f32 {
     let n = (i % 3) as usize;

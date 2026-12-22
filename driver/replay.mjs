@@ -1,6 +1,16 @@
 // Deterministic, bounded offline replay driver. Host callbacks own the shared
 // computer, the chosen window and the already-open recording. No direct input,
 // network, clipboard, process launch, model, credentials or file access here.
+// A host may signal either of two explicit first-image rejections from
+// the sequence reader. Always supply a fresh read of the same batch.
+// Delivery failures and missing replies must remain ordinary errors.
+export class RejectedSeek extends Error {
+  constructor(reason, current) {
+    super(reason)
+    this.current = current
+  }
+}
+
 export async function playBatch({ match, queue, rows, batch, limit = 16 }, io) {
   function check(condition, message) {
     if (!condition) throw new Error(message)
@@ -49,25 +59,39 @@ export async function playBatch({ match, queue, rows, batch, limit = 16 }, io) {
     await io.command(line)
     await io.delay(delay)
   }
-  async function capture(open) {
+  async function capture(open, allowFreshSeek = false) {
     check(await inspect() === open, 'Capture visibility changed')
     // io.capture returns the actual JSON after "next --image ... --step ...".
     // Never retry a relative move on a lost response. Re-inspect the batch.
-    state = await io.capture(state.step)
+    try {
+      state = await io.capture(state.step)
+    } catch (error) {
+      if (!allowFreshSeek || !(error instanceof RejectedSeek) ||
+          !['Different engine clocks', 'Console activity after pause. Read again'].includes(error.message)) throw error
+      // Only a rejected initial read can restart from the absolute seek.
+      // Never replay an advance, even if the same error occurs later.
+      state = error.current
+      confirm('before')
+      return false
+    }
+    return true
   }
   const begin = completed
   while (completed < stop) {
     const p = confirm('before')
     const seek = 'demo_gototick ' + (p.tick - 275)
-    check(exact(state.commands, [seek, 'demo_pause', 'demo_step_tick 6']), 'Unexpected seek')
-    const opened = await inspect()
-    if (!opened) {
-      await io.toggle()
-      await io.delay(420)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      check(exact(state.commands, [seek, 'demo_pause', 'demo_step_tick 6']), 'Unexpected seek')
+      const opened = await inspect()
+      if (!opened) {
+        check(attempt === 0, 'Console closed after rejected seek')
+        await io.toggle()
+        await io.delay(420)
+      }
+      await command(seek, 2640, opened)
+      await command('demo_pause; demo_step_tick 6', 1140)
+      if (await capture(true, attempt === 0)) break
     }
-    await command(seek, 2640, opened)
-    await command('demo_pause; demo_step_tick 6', 1140)
-    await capture(true)
     confirm('arrived')
     const count = state.ticks
     check(whole(count, 128, 5500) && whole(state.from, 0, p.tick) &&

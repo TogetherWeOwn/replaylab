@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { playBatch } from './replay.mjs'
+import { playBatch, RejectedSeek } from './replay.mjs'
 import { sharedWindow } from './shared-window.mjs'
 
 const title = 't'.repeat(64), line = 'l'.repeat(64)
@@ -23,7 +23,7 @@ function status(step) {
   }
 }
 
-function harness({ open = false, change = () => {}, pause = 0, cap = 10, fail = -1 } = {}) {
+function harness({ open = false, change = () => {}, pause = 0, cap = 10, fail = -1, rejectOnce = '' } = {}) {
   const log = [], keys = [], steps = [], progress = []
   const queue = { match_id: 11, rows: [] }
   ids.forEach((i,k) => {
@@ -57,6 +57,11 @@ function harness({ open = false, change = () => {}, pause = 0, cap = 10, fail = 
       assert.equal(step,current)
       steps.push(step)
       assert.equal(open, step % 3 !== 2)
+      if (step === 3 && rejectOnce) {
+        const reason = rejectOnce
+        rejectOnce = ''
+        throw new RejectedSeek(reason, status(step))
+      }
       if (step === fail) throw new Error('Dropped receipt')
       return next(++current)
     },
@@ -88,6 +93,56 @@ test('budget, fresh seek on resume, terminal state does nothing', async () => {
   const c = harness({pause:6})
   assert.equal((await c.run()).added,0)
   assert.deepEqual(c.keys,[])
+})
+test('a rejected initial read can restart once from an independently checked absolute seek', async () => {
+  for (const reason of ['Different engine clocks','Console activity after pause. Read again']) {
+    const h = harness({ rejectOnce: reason })
+    assert.equal((await h.run()).added, 2)
+    assert.deepEqual(h.log.slice(5,9), [
+      'demo_gototick 2826','demo_pause; demo_step_tick 6',
+      'demo_gototick 2826','demo_pause; demo_step_tick 6'
+    ])
+    assert.equal(h.log.filter(x => x.startsWith('spec_goto')).length,2)
+    assert.deepEqual(h.steps,[0,1,2,3,3,4,5])
+  }
+})
+test('repeat rejection, lost response, changed state or late rejection stops safely', async () => {
+  const rejection = 'Different engine clocks'
+  for (const [fail, error, seeks] of [
+    [0,new RejectedSeek(rejection,status(0)),2],
+    [0,new Error(rejection),1],
+    [0,new RejectedSeek('Wrong replay or clock offset',status(0)),1],
+    [0,new RejectedSeek(rejection,status(1)),1],
+    [0,new RejectedSeek(rejection,{...status(0),match_id:12}),1],
+    [0,new RejectedSeek(rejection,{...status(0),directory:'other'}),1],
+    [0,new RejectedSeek(rejection,{...status(0),commands:['quit']}),1],
+    [1,new RejectedSeek(rejection,status(0)),1],
+    [2,new RejectedSeek(rejection,status(0)),1]
+  ]) {
+    const h = harness()
+    const capture = h.io.capture
+    h.io.capture = async step => { if (step === fail) throw error; return capture(step) }
+    await assert.rejects(h.run())
+    assert.equal(h.log.filter(x=>x.startsWith('demo_gototick')).length,seeks)
+    assert.equal(h.log.filter(x=>x.startsWith('spec_goto')).length,+(fail>0))
+    assert.deepEqual(h.progress,[])
+  }
+})
+test('a fresh seek still requires the same clean, open replay console', async () => {
+  for (const changed of [{console:false},{empty:false},{confirmedReplay:12},{bound:false}]) {
+    const h = harness({open:true})
+    const inspect = h.io.inspect
+    let stale = false
+    h.io.inspect = async () => ({...await inspect(), ...(stale ? changed : {})})
+    h.io.capture = async () => {
+      stale = true
+      throw new RejectedSeek('Different engine clocks',status(0))
+    }
+    await assert.rejects(h.run())
+    assert.deepEqual(h.log,['demo_gototick 2725','demo_pause; demo_step_tick 6'])
+    assert.ok(!h.keys.includes('F7'))
+    assert.deepEqual(h.progress,[])
+  }
 })
 test('no uncertain partial step is replayed', async () => {
   for (const fail of [0,1,2]) {
