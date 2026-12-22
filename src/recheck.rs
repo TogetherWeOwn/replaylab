@@ -69,6 +69,7 @@ fn report_unboxed_risks_once_and_leave_the_label_alone() {
         team: None,
     };
     let probe = |id, watch| plan::Projected {
+        hero_model: None,
         zipline_lane: None,
         id,
         class: format!("hero_{id}"),

@@ -147,7 +147,7 @@ fn conclude(
                 );
                 ensure!(
                     actor.known_form() && actor.patron_phase == d.patron_phase,
-                    "Unknown or changed Patron phase. Re-index or hold this frame"
+                    "Unknown or changed hero model or Patron phase. Re-index or hold this frame"
                 );
                 let bbox = d.bbox.context("Visible actor needs a reviewed box")?;
                 ensure!(
@@ -280,6 +280,10 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
     ensure!(!a.out.exists(), "Use a fresh output directory");
     let idx: replay::Index = read(&a.index.join("index.json"))?;
     let play = idx.active()?;
+    ensure!(
+        !idx.needs_hero_models(),
+        "Re-index with hero model evidence into a fresh directory"
+    );
     let src = install::identity()?.1;
     ensure!(idx.client == src.client, "Stale index");
     let map = geo::Map::open(&install::active(home, &src)?)?;
@@ -525,6 +529,10 @@ mod tests {
     use replay::Actor;
     fn actor(id: u32, hero: u32) -> Actor {
         Actor {
+            hero_model: Some(replay::appearance::HeroModel {
+                first: Some("0000000000000001".into()),
+                current: Some("0000000000000001".into()),
+            }),
             zipline_lane: None,
             entity: id,
             in_stream: Some(true),
@@ -628,6 +636,44 @@ mod tests {
         a.hp = None;
         a.unit.as_mut().unwrap().in_stream = false;
         assert!(!a.review_candidate());
+    }
+    #[test]
+    fn changed_and_unknown_models_stay_in_review_but_cannot_supply_a_label() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("frame.png");
+        image::GrayImage::new(640, 360).save(&path)?;
+        let mut frame = replay::Frame {
+            tick: 1200,
+            net: 2500,
+            actors: vec![actor(1, 80)],
+        };
+        let expected = template(&frame, install::sha(&path)?, true);
+        let mut r = template(&frame, install::sha(&path)?, true);
+        r.disposition = "verified_full_frame".into();
+        r.reviewed_sizes = vec![320, 640];
+        r.actors[0].disposition = "visible".into();
+        r.actors[0].bbox = Some([20, 20, 90, 90]);
+        let apply = |f: &replay::Frame| conclude(&r, &expected, f, &path, "match-1", "train");
+        assert!(apply(&frame)?.is_some());
+        let ordinary = frame.actors[0].hero_model.clone();
+        frame.actors[0].hero_model.as_mut().unwrap().current = Some("0000000000000002".into());
+        for form in [
+            frame.actors[0].hero_model.clone(),
+            None,
+            Some(Default::default()),
+        ] {
+            frame.actors[0].hero_model = form;
+            assert!(frame.actors[0].review_candidate());
+            assert!(!frame.actors[0].known_form());
+            assert_eq!(
+                template(&frame, String::new(), true).actors[0].class,
+                "hero_80"
+            );
+            assert!(apply(&frame).is_err());
+        }
+        frame.actors[0].hero_model = ordinary;
+        assert!(apply(&frame)?.is_some());
+        Ok(())
     }
     #[test]
     fn verify_every_actor_and_ivy_exception() -> Result<()> {
@@ -790,6 +836,7 @@ fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result
         relation: None,
     };
     let mut points = [plan::Projected {
+        hero_model: None,
         zipline_lane: None,
         id: 1,
         class: "hero_20".into(),

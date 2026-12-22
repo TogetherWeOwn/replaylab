@@ -711,6 +711,10 @@ pub fn run(
     let s = install::identity()?.1;
     let idx: Index = read(&path.join("index.json"))?;
     idx.active()?;
+    ensure!(
+        !idx.needs_hero_models(),
+        "Re-index with hero model evidence into a fresh directory"
+    );
     ensure!(s.client == idx.client, "Stale index");
     if unit.is_some()
         || idx
@@ -779,6 +783,8 @@ fn basis() {
 
 #[derive(Serialize)]
 pub(crate) struct Projected {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hero_model: Option<crate::replay::appearance::HeroModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zipline_lane: Option<u32>,
     pub id: u32,
@@ -1094,6 +1100,7 @@ fn inspect_candidates(
             return Vec::new();
         }
         list.push(Projected {
+            hero_model: a.hero_model.clone(),
             zipline_lane: a.zipline_lane,
             id: a.entity,
             class: a

@@ -323,7 +323,8 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
     let mut empty = 0;
     let mut total = 0;
     let mut expected = Set::new();
-    let mut windows = Map::<u32, (String, replay::play::Play)>::new();
+    let mut windows = Map::new();
+    let mut hero_models_checked = 0usize;
     let mut resolution = None;
     for (i, line) in BufReader::new(fs::File::open(root.join("audit.jsonl"))?)
         .lines()
@@ -364,7 +365,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             clock.check(&row.group, &row.input)?;
             if opt.require_active_play {
                 let (mid, hash, tick) = clock.recording();
-                let (prior, play) = match windows.entry(mid) {
+                let (prior, play, models) = match windows.entry(mid) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e) => {
                         let path = home()?
@@ -375,17 +376,28 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
                             install::sha(&path)? == hash,
                             "Different recording for match {mid}"
                         );
-                        let play = replay::play::scan(&path, mid, install::identity()?.1.client)?;
+                        let (play, models) =
+                            replay::play::with_models(&path, mid, install::identity()?.1.client)?;
                         ensure!(
                             install::sha(&path)? == hash,
                             "Recording changed for match {mid}"
                         );
-                        e.insert((hash.to_owned(), play))
+                        e.insert((hash.to_owned(), play, models))
                     }
                 };
                 ensure!(prior == hash, "Multiple recordings for match {mid}");
                 play.check(tick)
                     .with_context(|| format!("{} in match {mid}", row.id))?;
+                for o in &row.objects {
+                    if let Some(key) = o.class.strip_prefix("hero_") {
+                        models
+                            .check(tick, u32::from(o.id), key.parse::<u32>()?, o.team)
+                            .with_context(|| {
+                                format!("{} in match {mid}, tick {tick}, actor {}", row.id, o.id)
+                            })?;
+                        hero_models_checked += 1;
+                    }
+                }
             }
             "verified_replay"
         } else {
@@ -656,8 +668,8 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
     let mut report = json!({"classes":rows,"frames":seen.len(),"instances":total,"empty":empty,"split_frames":frames,"class_count":classes.len(),"size":resolution,"groups":groups.len(),"classes_with_gaps":deficits,"train_image_target":opt.min_train_images,"train_group_target":opt.min_train_groups,"scale_note":"Area in exported pixels. Small below 32 squared, medium below 96 squared.","placement_note":"Box centers in thirds of the unpadded source image, row major from upper left. Edge contact counts boxes, not edges.","coverage_only":true,"source_frames":source_frames,"capture_frames":capture_frames,"match_splits":match_splits,"class_map_sha256":install::sha(&root.join("classes.json"))?,"excluded_families":exclusions,"scope":scope,"held_for_npcs":unit_review.as_ref().map(|r|&r["held_count"]),"unsupported":unsupported,"scale_authorized":false,"roster":roster});
     report["objects_per_frame"] = json!(multiplicity);
     if opt.require_active_play {
-        report["verified_active_play"] =
-            json!(windows.iter().map(|(mid,(digest,play))|
+        report["verified_hero_models"] = json!(hero_models_checked);
+        report["verified_active_play"] = json!(windows.iter().map(|(mid,(digest,play,_))|
         json!({"match_id":mid,"demo_sha256":digest,"play":play})).collect::<Vec<_>>());
     }
     if create && (opt.stats || opt.min_train_images > 0 || opt.min_train_groups > 0) {

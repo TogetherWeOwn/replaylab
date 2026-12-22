@@ -94,15 +94,36 @@ impl Observer for Rules {
 // Read the original once when admitting an existing queue, independently
 // of its claims about the target or any older index.
 pub(crate) fn scan(path: &Path, mid: u32, client: u32) -> Result<Play> {
+    Ok(read_recording(path, mid, client, false)?.0)
+}
+
+pub(crate) fn with_models(
+    path: &Path,
+    mid: u32,
+    client: u32,
+) -> Result<(Play, super::appearance::History)> {
+    read_recording(path, mid, client, true)
+}
+fn read_recording(
+    path: &Path,
+    mid: u32,
+    client: u32,
+    models: bool,
+) -> Result<(Play, super::appearance::History)> {
     let mut p = Parser::from_reader(BufReader::new(File::open(path)?))?;
     let rules = p.register_observer::<Rules>();
+    let history = models.then(|| p.register_observer::<super::appearance::History>());
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.run_to_end()))
         .map_err(|_| anyhow::anyhow!("Unrecognized replay encoding. Hold recording"))??;
     ensure!(
         p.context().game_build() == client,
         "Unexpected client in recording"
     );
-    rules.borrow().finish(mid)
+    let play = rules.borrow().finish(mid)?;
+    let history = history
+        .map(|h| std::mem::take(&mut *h.borrow_mut()))
+        .unwrap_or_default();
+    Ok((play, history))
 }
 
 #[cfg(test)]

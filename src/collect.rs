@@ -123,8 +123,10 @@ fn load(
         index_dir = other.clone();
     }
     let mut index: replay::Index = read(&index_dir.join("index.json"))?;
-    if index.play.is_none() {
-        index.play = Some(replay::play::scan(&rec, meta.match_id, source.client)?);
+    if index.play.is_none() || index.needs_hero_models() {
+        let (play, models) = replay::play::with_models(&rec, meta.match_id, source.client)?;
+        index.play = Some(play);
+        models.fill(&mut index.frames);
         ensure!(
             install::sha(&rec)? == meta.sha256,
             "Recording changed during state scan"
@@ -162,7 +164,7 @@ fn load(
         .iter()
         .filter(|f| f.tick >= 1920 && index.seconds(f).is_some())
         .flat_map(|f| &f.actors)
-        .filter(|a| a.review_candidate())
+        .filter(|a| a.review_candidate() && a.known_form())
         .filter_map(|a| a.hero)
         .filter(|&v| v > 0)
         .collect();

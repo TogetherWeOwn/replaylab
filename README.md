@@ -244,6 +244,14 @@ The planner declines nearby pickups, active orbs and skulls even when a ray to t
 
 Confirm that every relevant actor is absent. Leave uncertain scenes on hold. Set `verified_empty_frame`, fill `reviewed_sizes` and mark every actor `not_visible` with a null box only when the image is clear. Empty views require their own clock evidence with the full queue row, a match to the original hero view, and another geometric check. The export writes an empty text file. A missing label file always fails the audit. Keep empty scenes in the same split as the rest of the match. A previous capture or reference cannot be relabeled as an empty view.
 
+### When the hero ID stays the same and the model changes
+
+A replay can still name the original hero during a disguise or a transformation into a rabbit. ReplayLab compares the current model handle with the first nonzero model recorded for the same living pawn, serial, team and hero. It observes changes throughout playback, even between index samples. A return to that first model restores eligibility for review. A new pawn gets its own reference. The hexadecimal model handles are recording evidence, never class names.
+
+Rebuild old indexes into a fresh directory before scouting, checking a queue or reviewing. Collection can recover missing evidence in memory from the verified recording. Look for `hero_model` on living heroes and their projections. An unknown or changed shape stays in the inventory. Normal scouting skips that target and avoids watched changed shapes. Review rejects a positive hero label based on a changed or unknown model, including with projection checks disabled. Hold a scene with an unresolved visible form. Do not remove the actor to make it pass. A clearly visible Ivy Stone Form still has its own exclusion.
+
+For existing reviews, run `recheck` and use `--require-active-play` during export and statistics. The latter checks each recorded hero label against the pawn, hero, team and model at the actual tick while reading the original for victory boundaries. See `verified_hero_models` in the report. A matching handle cannot prove the normal form was present at the beginning, show what was visible, detect every material change, or certify box edges. Visual review still applies.
+
 ## Review and export
 
     & $lab review index-dir pending draft --npcs --locations sites.json --split val

@@ -1,3 +1,5 @@
+#[path = "appearance.rs"]
+pub(crate) mod appearance;
 #[path = "play.rs"]
 pub(crate) mod play;
 use source2_demo::prelude::*;
@@ -326,6 +328,7 @@ impl Observer for Study {
                 None
             };
             actors.push(Actor {
+                hero_model: None,
                 zipline_lane: if name == "CCitadelPlayerPawn" {
                     uint(x, "m_eZipLineLaneColor")
                 } else {
@@ -455,6 +458,8 @@ pub struct Pickup {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Actor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hero_model: Option<appearance::HeroModel>,
     // Measured hero travel hint only. Old recordings indexed without this
     // field cannot distinguish a zero lane from missing data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -485,6 +490,12 @@ pub struct Actor {
     pub orb: Option<(i32, f32, f32, f32, u32)>,
 }
 impl Actor {
+    pub fn living_hero(&self) -> bool {
+        self.kind == "CCitadelPlayerPawn"
+            && self.hero.is_some_and(|id| id > 0)
+            && self.in_stream != Some(false)
+            && self.hp.is_some_and(|v| v > 0)
+    }
     // A respawn effect can include an entire hero even at zero health.
     // It may obscure the target, but cannot supply a normal hero label.
     pub fn transitioning_hero(&self) -> bool {
@@ -496,6 +507,12 @@ impl Actor {
     // The full-size boss and core can reuse the effigy's identity and origin.
     // Keep unverified phases in the scene inventory, never as positive examples.
     pub fn known_form(&self) -> bool {
+        if self.kind == "CCitadelPlayerPawn" {
+            return self
+                .hero_model
+                .as_ref()
+                .is_some_and(appearance::HeroModel::unchanged);
+        }
         self.kind != "CNPC_Boss_Tier3" || self.patron_phase == Some(0)
     }
     // Review eligibility only. Network health is absent on two critter
@@ -562,6 +579,12 @@ pub struct Index {
     pub pauses: Map<u32, (i32, bool)>,
 }
 impl Index {
+    pub fn needs_hero_models(&self) -> bool {
+        self.frames
+            .iter()
+            .flat_map(|f| &f.actors)
+            .any(|a| a.living_hero() && a.hero_model.is_none())
+    }
     pub(crate) fn active(&self) -> anyhow::Result<play::Play> {
         self.play
             .context("Re-index with active play boundaries into a fresh directory")
@@ -592,6 +615,7 @@ pub fn run_with_units(
     let demo = crate::install::sha(input)?;
     let mut p = Parser::from_reader(BufReader::new(File::open(input)?))?;
     let rules = p.register_observer::<play::Rules>();
+    let history = p.register_observer::<appearance::History>();
     let r = p.register_observer::<Study>();
     r.borrow_mut().ticks = ticks.into_iter().collect();
     r.borrow_mut().stride = stride;
@@ -658,6 +682,7 @@ pub fn run_with_units(
             }
         }
     }
+    history.borrow().fill(&mut s.frames);
     let index = Index {
         play: Some(rules.borrow().finish(mid)?),
         demo,

@@ -152,6 +152,7 @@ fn example_point(id: u32) -> Projected {
         shrine_only: false,
         transitioning: false,
         surface_mask: 0,
+        hero_model: None,
         zipline_lane: None,
     }
 }
@@ -254,10 +255,12 @@ fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool, pair: bool) -> O
     );
     // A known partial structure or a possible respawn already needs
     // a hold at review. Avoid spending a capture on that pose.
-    if projected
-        .iter()
-        .any(|p| p.watch && (p.partial_structure() || p.transitioning))
-    {
+    if projected.iter().any(|p| {
+        p.watch
+            && (p.partial_structure()
+                || p.transitioning
+                || p.hero_model.as_ref().is_some_and(|m| !m.unchanged()))
+    }) {
         return None;
     }
     let target = projected.iter().find(|p| p.primary)?;
@@ -346,6 +349,10 @@ pub(crate) fn check_queue(
         "Provide the exact NPC index used for this scout queue"
     );
     let idx: Index = serde_json::from_slice(&bytes)?;
+    ensure!(
+        !idx.needs_hero_models(),
+        "Re-index with hero model evidence and regenerate the queue"
+    );
     ensure!(
         idx.active()? == play && q["match_id"] == idx.match_id && q["demo"] == idx.demo,
         "Scout index is for a different recording or time range"
@@ -554,6 +561,10 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
     );
     let idx: Index = read(&a.index.join("index.json"))?;
     idx.active()?;
+    ensure!(
+        !idx.needs_hero_models(),
+        "Re-index with hero model evidence into a fresh directory"
+    );
     let registry = npc::Catalog::current(home)?;
     registry.verify(&idx, &a.index.join("npcs.json"))?;
     let source = &registry.source;

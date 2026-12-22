@@ -327,10 +327,11 @@ pub fn run(home: &Path, a: Propose) -> Result<()> {
         .find(|t| t.entity == target && t.serial == serial)
         .context("Wrong entity")?;
     ensure!(
-        actor.in_stream != Some(false)
+        actor.known_form()
+            && actor.in_stream != Some(false)
             && actor.hp.is_some_and(|v| v > 0)
             && Some(key) == actor.hero.map(|n| format!("hero_{n}")).as_deref(),
-        "Choose a living hero target"
+        "Choose a living hero with an unchanged recorded model. Re-index older recordings"
     );
     let path = a.capture.join("frame.png");
     ensure!(install::sha(&path)? == pending.png_hash, "Frame changed");
