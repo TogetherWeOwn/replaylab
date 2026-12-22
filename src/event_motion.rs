@@ -10,6 +10,9 @@ pub struct Motion {
     pub replay: PathBuf,
     /// New JSON report of projected centers. Contains no training labels.
     pub out: PathBuf,
+    /// Also plan isolated same-pose orb studies this many ticks after the original in-window capture.
+    #[arg(long, value_delimiter = ',', num_args = 1)]
+    pub later: Vec<u32>,
 }
 
 fn same(a: &Actor, b: &Actor) -> bool {
@@ -137,6 +140,7 @@ fn describe(idx: &Index, data: &Value, launches: &BTreeMap<Key, Launch>) -> Resu
 
 pub fn run(home: &Path, a: Motion) -> Result<()> {
     ensure!(!a.out.exists(), "Use a new report path");
+    later::check_offsets(&a.later)?;
     let registry = npc::Catalog::current(home)?;
     let src = &registry.source;
     let receipt = a.captures.join("receipt.json");
@@ -170,6 +174,7 @@ pub fn run(home: &Path, a: Motion) -> Result<()> {
         );
         let tick: u32 = serde_json::from_value(data["reported_demo_tick"].clone())?;
         let key = c["row"].as_u64().context("Missing row")?;
+        let follow = data["requested"]["identity"] == "orb_window";
         ensure!(
             tick >= 1920
                 && hashes.insert(
@@ -183,6 +188,11 @@ pub fn run(home: &Path, a: Motion) -> Result<()> {
             "Duplicate or invalid study row"
         );
         ticks.extend((tick - 4)..=tick);
+        if follow {
+            for delay in &a.later {
+                ticks.insert(tick.checked_add(*delay).context("Future tick overflow")?);
+            }
+        }
     }
     ensure!(samples.len() == count, "Incomplete batch");
     let client = src.client;
@@ -212,11 +222,18 @@ pub fn run(home: &Path, a: Motion) -> Result<()> {
         rows.push(describe(&idx, d, &launches)?);
     }
     ensure!(install::sha(&receipt)? == digest, "Receipt changed");
-    let out = json!({"receipt_sha256":digest,"match_id":idx.match_id,"demo_sha256":demo,
+    let mut out = json!({"receipt_sha256":digest,"match_id":idx.match_id,"demo_sha256":demo,
         "client":client,"launches_sha256":install::sha(&ledger)?,
         "research_only":true,"labels_produced":0,"dimensions":[2560,1440],
         "note":"Projected positions only. Occluded objects can appear. Null indicates no comparable point. No fixed latency is assumed.",
         "tick_offsets":[0,-1,-2,-3,-4],"frames":rows});
+    if !a.later.is_empty() {
+        later::append(home, &idx, &samples, &a.later, &mut out)?;
+        ensure!(
+            install::sha(&receipt)? == digest,
+            "Receipt changed during follow-up"
+        );
+    }
     let parent = a
         .out
         .parent()

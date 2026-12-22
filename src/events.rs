@@ -1,6 +1,8 @@
 //! Offline candidate study for moving soul orbs and Graves's skulls.
 //! Neither attackability metadata nor a state number certifies visible pixels.
 use super::*;
+#[path = "orb_later.rs"]
+mod later;
 #[path = "event_motion.rs"]
 pub mod motion;
 #[path = "orb_index.rs"]
@@ -232,27 +234,17 @@ fn camera(
     best
 }
 
-// Re-use the exact post-opening camera for the pre-opening control.
-// Recompute the projected center, occlusion and clock checks for each tick.
-fn comparison(
+// A before/after comparison must use the same camera at both times.
+fn fixed_shot(
     map: &Map,
-    idx: &Index,
-    l: &Launch,
-    post: &Candidate,
+    f: &Frame,
+    x: &Actor,
+    view: &View,
+    identity: &str,
     isolated: bool,
-) -> Option<Record> {
-    let (dir, right, down) = axes(post.angles);
-    let eye = Vec3::from(post.position);
-    let view = View {
-        eye,
-        dir,
-        right,
-        down,
-        angles: post.angles,
-        slot: None,
-        clip: false,
-    };
-    let [p, y] = post.angles;
+) -> Result<(Candidate, usize)> {
+    let eye = view.eye;
+    let [p, y] = view.angles;
     let pose = [
         eye.x as f64,
         eye.y as f64,
@@ -261,27 +253,41 @@ fn comparison(
         y as f64,
         0.,
     ];
+    ensure!(
+        !isolated || !other_effect(f, x.entity, eye, view.angles),
+        "Nearby effect"
+    );
+    let shot = point_test(map, f, view, x, identity).context("Subject off screen")?;
+    ensure!(
+        shot.mask == 0
+            && shot.clear == 15
+            && shot.foreground == 0
+            && shot.center.iter().all(|v| (0.10..=0.90).contains(v)),
+        "View obstructed or clipped"
+    );
+    let count = inspect_view(map, f, pose, x.entity, 2560, 1440)
+        .iter()
+        .filter(|x| x.watch)
+        .count();
+    ensure!(
+        !isolated || (count == 0 && lens_risks(f, eye.to_array(), x.entity).is_empty()),
+        "Other subjects in view"
+    );
+    Ok((shot, count))
+}
+
+fn comparison(
+    map: &Map,
+    idx: &Index,
+    l: &Launch,
+    post: &Candidate,
+    isolated: bool,
+) -> Option<Record> {
+    let view = fly_view(post.position, post.angles);
     for (f, x, now) in controls(idx, l, post.tick, post.engine) {
-        if isolated && other_effect(f, x.entity, eye, post.angles) {
-            continue;
-        }
-        let Some(mut shot) = point_test(map, f, &view, x, "orb_closed") else {
+        let Ok((mut shot, count)) = fixed_shot(map, f, x, &view, "orb_closed", isolated) else {
             continue;
         };
-        if shot.mask != 0
-            || shot.clear != 15
-            || shot.foreground != 0
-            || !shot.center.iter().all(|v| (0.10..=0.90).contains(v))
-        {
-            continue;
-        }
-        let count = inspect_view(map, f, pose, x.entity, 2560, 1440)
-            .iter()
-            .filter(|x| x.watch)
-            .count();
-        if isolated && (count > 0 || !lens_risks(f, eye.to_array(), x.entity).is_empty()) {
-            continue;
-        }
         shot.pre_roll = clocks(l, f)?;
         return Some(Record {
             shot,

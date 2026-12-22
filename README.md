@@ -160,6 +160,12 @@ After `verify-frames` on an orb or Deadhead batch, compare the rendered body wit
 
 The report checks each capture against its receipt and reparses the original recording at the recorded tick and four preceding ticks. It uses the measured camera pose for all five positions. Each list starts at the captured tick and runs backward, in the original 2560 by 1440 image. A missing, paused, replaced, offscreen or changed-state sample can yield null. Other centers can be behind cover. Compare the body at full size, excluding the trail and glow. On one fast-moving pair, both visible skulls aligned more closely with positions from two ticks earlier. Other scenes can differ. The app does not apply a global correction. An orb in its recorded window can still look dark.
 
+To check later in the same interval, supply one to four increasing offsets from 1 to 128 replay ticks. This example samples 187.5 ms and 375 ms after each verified in-window picture.
+
+    & $lab event-motion orb-pending match.dem later.json --later 12,24
+
+The report doubles as a research queue. Inspect rows and held first. Only the original launch and camera qualify. Each later time has to pass the clock, stream, phase, pause, clearance and isolation checks again. The opening and closing guard bands still apply. The offsets are relative to the captured picture, not to the start of the interval. Use sequence with later.json only for listed rows. Confirm the new capture against the recorded camera and compare the actual pixels. Do not infer shootability from a fixed delay or the presence of a particle effect.
+
 The two rows in a pair refer to one launch at one camera pose. The index supplies the actual game clock corrected for pauses. The study avoids the first and last five ticks of a state transition and requires a later observed update at least three ticks after the selected snapshot. A proposed pair can still fail the image check. Stage labels in the study queue describe replay timing only. Use sequence, next and verify-frames for inspection. Verified review and export both reject event and reference images, including studies with a nested research flag. They remain available to diagnostics. Recheck the rendered state even when the clock, identity and camera match. A sky glow, a shadow or a numeric health value cannot prove a visible object.
 
 ### Guided camera sequence
