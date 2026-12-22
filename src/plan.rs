@@ -1,3 +1,5 @@
+#[path = "fights.rs"]
+pub(crate) mod fights;
 use crate::{
     geo::Map,
     replay::{Actor, Frame, Index},

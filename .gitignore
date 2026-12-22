@@ -24,3 +24,7 @@
 !/vendor/source2-demo/src/
 !/vendor/source2-demo/src/**/
 !/vendor/source2-demo/src/**/*.rs
+
+!/pilot_study.py
+!/pilot_study_test.py
+!/OFFLINE-STUDY.md

@@ -45,6 +45,20 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// List recorded hero and NPC damage for offline research.
+    Combat {
+        match_id: u32,
+        out: PathBuf,
+    },
+    /// Find offline free-camera views of neutral counterattacks.
+    Fights {
+        /// Re-evaluate only an existing offline poses-MATCH.json against the same saved inputs.
+        #[arg(long, num_args=2, value_names=["BUILD","GENERATION"])]
+        reference: Vec<u64>,
+        index: PathBuf,
+        pairs: PathBuf,
+        out: PathBuf,
+    },
     Doctor,
     /// Hold complete low-support training scenes and preserve fixed evaluation.
     Screen(screen::Screen),
@@ -277,6 +291,27 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string(&dataset::filter(&classes, &exclude)?)?
         ),
+        Action::Combat { match_id, out } => replay::combat::run(&dir, match_id, &out)?,
+        Action::Fights {
+            index,
+            pairs,
+            out,
+            reference,
+        } => plan::fights::run(
+            &dir,
+            &index,
+            &pairs,
+            &out,
+            if reference.is_empty() {
+                None
+            } else {
+                Some(
+                    reference
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("Expected two reference values"))?,
+                )
+            },
+        )?,
         Action::Doctor => {
             let (g, s) = install::identity()?;
             println!(
