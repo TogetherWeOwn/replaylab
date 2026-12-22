@@ -36,25 +36,35 @@ fn eye_for(center: Vec3, angles: [f32; 2], depth: f32, pixel: [f32; 2]) -> [f32;
             * (dir + right * ((pixel[0] - 1280.) / 960.) + down * ((pixel[1] - 720.) / 960.)))
         .to_array()
 }
-const ZONES: [[f32; 2]; 13] = [
-    [400., 240.],
-    [1280., 240.],
-    [2160., 240.],
-    [400., 720.],
-    [1280., 720.],
-    [2160., 720.],
-    [400., 1200.],
-    [1280., 1200.],
-    [2160., 1200.],
-    [12., 720.],
-    [2548., 720.],
-    [1280., 12.],
-    [1280., 1428.],
-];
+fn zones(area: Viewport) -> [[f32; 2]; 13] {
+    let [left, top] = area.offset.map(|v| v as f32);
+    let [width, height] = area.size.map(|v| v as f32);
+    [
+        [400., 240.],
+        [1280., 240.],
+        [2160., 240.],
+        [400., 720.],
+        [1280., 720.],
+        [2160., 720.],
+        [400., 1200.],
+        [1280., 1200.],
+        [2160., 1200.],
+        [left + 12., 720.],
+        [left + width - 12., 720.],
+        [1280., top + 12.],
+        [1280., top + height - 12.],
+    ]
+}
 
 #[test]
-fn full_screen_projection() {
-    for xy in ZONES {
+fn inset_projection_uses_the_original_camera_lens() -> Result<()> {
+    let area = viewport::HudView::InsetClear.viewport([2560, 1440])?;
+    assert_eq!(
+        &zones(area)[9..],
+        &[[140., 720.], [2420., 720.], [1280., 84.], [1280., 1356.]]
+    );
+    for xy in zones(area) {
+        assert!(area.contains(xy[0], xy[1]));
         for angles in [[0., 0.], [18., 233.], [-5., 48.]] {
             let subject = Vec3::new(322., -255., 116.);
             let eye = eye_for(subject, angles, 8., xy);
@@ -62,6 +72,13 @@ fn full_screen_projection() {
             assert!((x - xy[0]).abs() < 0.01 && (y - xy[1]).abs() < 0.01)
         }
     }
+    let raw = Viewport::full([2560, 1440]);
+    for [x, y] in &zones(raw)[9..] {
+        assert!(!area.contains(*x, *y));
+    }
+    assert!(edge_check([140., 720., 40.], 0.8, area));
+    assert!(!edge_check([140., 720., 40.], 0.8, raw));
+    Ok(())
 }
 
 pub fn run(
@@ -115,6 +132,8 @@ pub fn run(
     );
     let play = idx.play.context("No active period")?;
     let map = Map::open(&cache)?;
+    let area = viewport::HudView::InsetClear.viewport([2560, 1440])?;
+    let targets = zones(area);
     let exchange: Vec<Exchange> = read(pairs)?;
     let mut views = vec![];
     let mut eligible = 0;
@@ -145,7 +164,8 @@ pub fn run(
         eligible += 1;
         let target = pair.unit.resolve(f).context("Actor changed")?;
         let pivot = Vec3::from(target.pos) + Vec3::Z * pivot_height(target) * M;
-        for (zone, xy) in ZONES.iter().enumerate() {
+        let hero = pair.hero.resolve(f).context("Hero changed")?;
+        let choose = |(zone, xy): (usize, &[f32; 2])| {
             let mut best = None;
             let mut max_score = 0;
             for i in 0..48 {
@@ -169,14 +189,23 @@ pub fn run(
                     angles[1] as f64,
                     0.,
                 ];
-                let p = inspect_view(&map, f, pose, target.entity, 2560, 1440);
-                let Some(n) = p.iter().find(|p| p.id == target.entity && p.clear >= 6) else {
+                // Only the two participants affect the score. Inspect the whole scene for the winning pose.
+                let pair_view = inspect_actors(
+                    &map,
+                    [target, hero].into_iter(),
+                    &recorded_view(pose),
+                    target.entity,
+                    area,
+                    false,
+                );
+                let [n, h] = pair_view.as_slice() else {
                     continue;
                 };
-                let Some(h) = p.iter().find(|p| p.id == pair.hero.id && p.clear >= 10) else {
-                    continue;
-                };
-                if (n.x - xy[0]).abs() > 2.
+                if n.clear < 6
+                    || h.clear < 10
+                    || !area.contains(h.x, h.y)
+                    || !area.contains(n.x, n.y)
+                    || (n.x - xy[0]).abs() > 2.
                     || (n.y - xy[1]).abs() > 2.
                     || (n.x - h.x).hypot(n.y - h.y) < 70.
                 {
@@ -185,21 +214,33 @@ pub fn run(
                 let score = n.clear + h.clear;
                 if score > max_score {
                     max_score = score;
-                    best = Some(
-                        json!({"zone":zone,"class":pair.kind,"tick":f.tick,"hero_shot":start.tick,"engine":f.net,"pose":pose,"hero":[pair.hero.id,pair.hero.serial],"unit":[target.entity,target.serial],"neutral_xy":[n.x,n.y],"hero_xy":[h.x,h.y],"rays":[n.clear,h.clear],"depth":n.depth_m,"other_candidates":p.iter().filter(|x|x.clear>0 && x.id!=target.entity && x.id!=pair.hero.id).count()}),
-                    );
+                    best = Some(pose);
                     if score == 70 || (zone >= 9 && score >= 52) {
                         break;
                     }
                 }
             }
-            if let Some(view) = best {
-                views.push(view)
-            }
-        }
+            let pose = best?;
+            let scene = inspect_candidates(&map, f, pose, target.entity, area, false);
+            let n = scene.iter().find(|x| x.id == target.entity)?;
+            let h = scene.iter().find(|x| x.id == hero.entity)?;
+            let others = scene
+                .iter()
+                .filter(|x| x.clear > 0 && x.id != target.entity && x.id != hero.entity)
+                .count();
+            Some(json!({
+                "zone": zone, "class": pair.kind, "tick": f.tick, "hero_shot": start.tick,
+                "engine": f.net, "pose": pose, "hero": [hero.entity, hero.serial],
+                "unit": [target.entity, target.serial], "neutral_xy": [n.x,n.y],
+                "hero_xy": [h.x,h.y], "rays": [n.clear,h.clear], "depth": n.depth_m,
+                "other_candidates": others
+            }))
+        };
+        let chosen: Vec<_> = targets.par_iter().enumerate().map(choose).collect();
+        views.extend(chosen.into_iter().flatten());
     }
     ensure!(!views.is_empty(), "No usable paired views");
-    let report = json!({"purpose":"Offline candidates only. No visual verification, commands, labels or game input.","match":idx.match_id,"demo":idx.demo,"index":install::sha(&source)?,"pairs":install::sha(pairs)?,"build":source_build.build,"reference":reference,"eligible":eligible,"views":views});
+    let report = json!({"purpose":"Offline candidates only. No visual verification, commands, labels or game input.","match":idx.match_id,"demo":idx.demo,"index":install::sha(&source)?,"pairs":install::sha(pairs)?,"build":source_build.build,"reference":reference,"viewport":area,"eligible":eligible,"views":views});
     let mut tmp = tempfile::NamedTempFile::new_in(out.parent().context("Missing parent")?)?;
     serde_json::to_writer_pretty(&mut tmp, &report)?;
     tmp.persist_noclobber(out)?;

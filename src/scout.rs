@@ -313,8 +313,7 @@ fn rank(map: &Map, frame: &Frame, c: Candidate, isolated: bool, pair: bool) -> O
         frame,
         [x.into(), y.into(), z.into(), p.into(), q.into(), 0.],
         c.target,
-        2560,
-        1440,
+        Viewport::full([2560, 1440]),
         isolated,
     );
     let target = usable_primary(&projected, &c.identity)?;

@@ -12,8 +12,10 @@ pub(crate) enum HudView {
     InsetClear,
 }
 
+#[derive(Clone, Copy, Serialize)]
 pub(crate) struct Viewport {
-    offset: [u32; 2],
+    pub source: [u32; 2],
+    pub offset: [u32; 2],
     pub size: [u32; 2],
 }
 
@@ -25,18 +27,28 @@ impl HudView {
                 "Unknown capture layout for inset review"
             );
             return Ok(Viewport {
+                source,
                 offset: [128, 72],
                 size: [2304, 1296],
             });
         }
-        Ok(Viewport {
-            offset: [0; 2],
-            size: source,
-        })
+        Ok(Viewport::full(source))
     }
 }
 
 impl Viewport {
+    pub fn full(source: [u32; 2]) -> Self {
+        Self {
+            source,
+            offset: [0; 2],
+            size: source,
+        }
+    }
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        let [left, top] = self.offset;
+        (left as f32..(left + self.size[0]) as f32).contains(&x)
+            && (top as f32..(top + self.size[1]) as f32).contains(&y)
+    }
     pub fn crop(&self, image: DynamicImage) -> DynamicImage {
         let [x, y] = self.offset;
         if x == 0 && y == 0 {
@@ -64,6 +76,17 @@ pub(crate) fn previews(dir: &Path, image: image::RgbImage) -> Result<()> {
 fn the_inset_preserves_edges_and_holds_clipped_boxes() -> Result<()> {
     assert!(HudView::InsetClear.viewport([1280, 720]).is_err());
     let v = HudView::InsetClear.viewport([2560, 1440])?;
+    assert!(v.contains(128., 72.));
+    assert!(v.contains(2431.99, 1367.99));
+    for (x, y) in [
+        (127.99, 720.),
+        (2432., 720.),
+        (1280., 71.99),
+        (1280., 1368.),
+        (f32::NAN, 720.),
+    ] {
+        assert!(!v.contains(x, y));
+    }
     assert_eq!(v.translate([128, 72, 2432, 1368]), Some([0, 0, 2304, 1296]));
     for b in [
         [127, 72, 2432, 1368],

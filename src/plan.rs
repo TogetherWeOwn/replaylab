@@ -3,6 +3,7 @@ pub(crate) mod fights;
 use crate::{
     geo::Map,
     replay::{Actor, Frame, Index},
+    viewport::Viewport,
     *,
 };
 use glam::Vec3;
@@ -783,8 +784,11 @@ impl Projected {
 // A map ray can hit scenery that is missing in the replay. Near a border
 // even a small pose error can hide a second subject from the ray grid.
 // Use twice the projected pivot height as a conservative margin.
-fn edge_check([x, y, z]: [f32; 3], scale: f32, w: u32, h: u32) -> bool {
-    let margin = 2. * (w as f32 * 0.375) * scale / z;
+fn edge_check([x, y, z]: [f32; 3], scale: f32, area: Viewport) -> bool {
+    let margin = 2. * (area.source[0] as f32 * 0.375) * scale / z;
+    let [w, h] = area.size;
+    let x = x - area.offset[0] as f32;
+    let y = y - area.offset[1] as f32;
     x.min(w as f32 - x).min(y).min(h as f32 - y) <= margin
 }
 #[test]
@@ -795,10 +799,18 @@ fn blocked_trooper_at_the_edge_still_requires_review() {
         [1280., 1418., 37.4],
         [1280., 26., 37.4],
     ] {
-        assert!(edge_check(v, 0.78, 2560, 1440));
-        assert!(edge_check([v[0] / 8., v[1] / 8., v[2]], 0.78, 320, 180));
+        assert!(edge_check(v, 0.78, Viewport::full([2560, 1440])));
+        assert!(edge_check(
+            [v[0] / 8., v[1] / 8., v[2]],
+            0.78,
+            Viewport::full([320, 180])
+        ));
     }
-    assert!(!edge_check([1280., 720., 37.4], 0.78, 2560, 1440));
+    assert!(!edge_check(
+        [1280., 720., 37.4],
+        0.78,
+        Viewport::full([2560, 1440])
+    ));
 }
 // A near arm or weapon may cross the lens when every one of the
 // smaller body rays is off-screen. This only filters camera proposals.
@@ -864,7 +876,14 @@ pub(crate) fn inspect_view(
     width: u32,
     height: u32,
 ) -> Vec<Projected> {
-    inspect_candidates(map, frame, pose, target, width, height, false)
+    inspect_candidates(
+        map,
+        frame,
+        pose,
+        target,
+        Viewport::full([width, height]),
+        false,
+    )
 }
 
 // A second tower can be below the picture with only its crown in view.
@@ -997,19 +1016,30 @@ fn inspect_candidates(
     frame: &Frame,
     pose: [f64; 6],
     target: u32,
-    width: u32,
-    height: u32,
+    area: Viewport,
     isolated: bool,
 ) -> Vec<Projected> {
     let view = recorded_view(pose);
+    if isolated && !lens_risks(frame, view.eye.to_array(), target).is_empty() {
+        return Vec::new();
+    }
+    inspect_actors(map, frame.actors.iter(), &view, target, area, isolated)
+}
+
+fn inspect_actors<'a>(
+    map: &Map,
+    actors: impl Iterator<Item = &'a Actor>,
+    view: &View,
+    target: u32,
+    area: Viewport,
+    isolated: bool,
+) -> Vec<Projected> {
+    let [width, height] = area.source;
     let eye = view.eye;
     let right = view.right;
     let proj = |p| view.project(p, width, height);
-    if isolated && !lens_risks(frame, eye.to_array(), target).is_empty() {
-        return Vec::new();
-    }
     let mut list = Vec::new();
-    for a in frame.actors.iter().filter(|a| {
+    for a in actors.filter(|a| {
         visible_actor(a)
             || a.transitioning_hero()
             || a.unit
@@ -1028,8 +1058,7 @@ fn inspect_candidates(
                 let Some(xyz) = proj(p) else {
                     continue;
                 };
-                if !(0.0..width as f32).contains(&xyz[0]) || !(0.0..height as f32).contains(&xyz[1])
-                {
+                if !area.contains(xyz[0], xyz[1]) {
                     continue;
                 }
                 center.get_or_insert(xyz);
@@ -1050,8 +1079,7 @@ fn inspect_candidates(
         if clear == 0 && a.entity != target {
             let check = |p| {
                 let xyz = proj(p)?;
-                ((0.0..width as f32).contains(&xyz[0])
-                    && (0.0..height as f32).contains(&xyz[1])
+                (area.contains(xyz[0], xyz[1])
                     && map.trace_to(eye, p, shrine_origin(a)).wall.is_none())
                 .then_some(xyz)
             };
@@ -1078,7 +1106,7 @@ fn inspect_candidates(
         let Some([x, y, depth_m]) = center else {
             continue;
         };
-        let edge_check = partial || edge_check([x, y, depth_m], scale, width, height);
+        let edge_check = partial || edge_check([x, y, depth_m], scale, area);
         if isolated && edge_check && a.entity != target {
             return Vec::new();
         }
@@ -1152,8 +1180,7 @@ pub(crate) fn isolated(
             f,
             [x as f64, y as f64, z as f64, pitch as f64, yaw as f64, 0.],
             c.target,
-            2560,
-            1440,
+            Viewport::full([2560, 1440]),
             true,
         );
         let Some(primary) = scout::usable_primary(&guard, &c.identity) else {
