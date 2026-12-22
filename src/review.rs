@@ -43,6 +43,8 @@ struct Decision {
     tick: u32,
     disposition: String,
     #[serde(default)]
+    hud_view: viewport::HudView,
+    #[serde(default)]
     reviewed_sizes: Vec<u32>,
     actors: Vec<DecisionActor>,
 }
@@ -197,17 +199,22 @@ fn conclude(
     }
     Ok(Some(s))
 }
-pub(crate) fn scope(s: &Sample, registry: Option<&npc::Catalog>) -> Result<()> {
+pub(crate) fn scope(s: &Sample, registry: Option<&npc::Catalog>) -> Result<viewport::HudView> {
     if let Some(o) = &s.origin {
         let d: ReviewFile = read(&o.file)?;
         ensure!(
             d.unit_definition_sha256.as_deref() == registry.map(|x| x.digest.as_str()),
             "Re-review entire frame for the selected NPC scope"
         );
-    } else {
-        ensure!(registry.is_none(), "No full NPC review supplied");
+        return d
+            .decisions
+            .into_iter()
+            .find(|row| row.frame_sha256 == s.hash)
+            .map(|row| row.hud_view)
+            .context("No HUD review for source frame");
     }
-    Ok(())
+    ensure!(registry.is_none(), "No full NPC review supplied");
+    Ok(viewport::HudView::Unconfirmed)
 }
 pub(crate) fn check_decision(path: &Path, s: &Sample) -> Result<()> {
     let source: ReviewFile = read(path)?;
@@ -273,6 +280,7 @@ fn template(frame: &replay::Frame, digest: String, npcs: bool) -> Decision {
         tick: frame.tick,
         actors,
         disposition: "hold".into(),
+        hud_view: viewport::HudView::Unconfirmed,
         reviewed_sizes: vec![],
     }
 }
@@ -709,6 +717,7 @@ mod tests {
             tick: 1200,
             frame_sha256: install::sha(&path)?,
             disposition: "hold".into(),
+            hud_view: viewport::HudView::Unconfirmed,
             reviewed_sizes: vec![],
             actors: vec![
                 DecisionActor {
@@ -844,6 +853,7 @@ fn cross_check_catches_a_wrong_but_well_formed_box_and_missing_actor() -> Result
         frame_sha256: String::new(),
         tick: 900,
         disposition: "verified_full_frame".into(),
+        hud_view: viewport::HudView::Unconfirmed,
         reviewed_sizes: vec![640],
         actors: vec![],
     };

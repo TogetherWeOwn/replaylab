@@ -427,8 +427,9 @@ pub fn export(
         let im = image::open(&s.image)?;
         let (w, h) = im.dimensions();
         validate(s, (w, h), size).with_context(|| format!("Frame {i}"))?;
+        let mut hud_view = viewport::HudView::Unconfirmed;
         if s.evidence == "reviewed" {
-            review::scope(s, registry.as_ref())?;
+            hud_view = review::scope(s, registry.as_ref())?;
         } else if let Some(reg) = &registry {
             if let Some(reason) = reg.populate(s, (w, h), size)? {
                 held.push(serde_json::json!({"index":i,"input":s.hash,"group":s.group,"split":s.split,"reason":reason}));
@@ -451,6 +452,24 @@ pub fn export(
                 continue;
             }
         }
+        let view = hud_view.viewport([w, h])?;
+        let reason = if s.evidence == "reviewed"
+            && s.origin.is_some()
+            && hud_view == viewport::HudView::Unconfirmed
+        {
+            Some("hud_not_confirmed_clear")
+        } else if s.objects.iter().any(|o| view.translate(o.bbox).is_none()) {
+            Some("box_crosses_viewport")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            held.push(
+                serde_json::json!({"index":i,"input":s.hash,"group":s.group,"split":s.split,
+                "reason":reason}),
+            );
+            continue;
+        }
         let clock = chain::load(s).with_context(|| format!("Clock evidence for frame {i}"))?;
         ensure!(
             (!options.require_clock_proof && !options.require_active_play) || clock.is_some(),
@@ -467,11 +486,13 @@ pub fn export(
                 .get(o.class.as_str())
                 .context("Missing class in mapping")?;
             let cls = if pool { 0 } else { cls };
-            let [x, y, bw, bh] = yolo(o.bbox, w, h, size).with_context(|| format!("Frame {i}"))?;
+            let bbox = view.translate(o.bbox).context("Unreviewed clipping")?;
+            let [x, y, bw, bh] = yolo(bbox, view.size[0], view.size[1], size)
+                .with_context(|| format!("Frame {i}"))?;
             labels.push_str(&format!("{cls} {x:.9} {y:.9} {bw:.9} {bh:.9}\n"));
             counts[cls] += 1;
         }
-        let rgb = training_view(&im, size);
+        let rgb = training_view(&view.crop(im), size);
         let name = format!("f{:06}", seen.len());
         let split = &s.split;
         splits.insert(split.as_str());
@@ -489,11 +510,17 @@ pub fn export(
         writeln!(
             manifest,
             "{}",
-            serde_json::json!({"id":name,"source_dimensions":[w,h],"size":size,"label_sha256":label_sha256,"group":s.group,"split":split,"view":s.view,"input":s.hash,"origin_sha256":s.origin.as_ref().map(|o|&o.sha256),"output":digest,"objects":s.objects,"evidence":s.evidence,"excluded_mask_ids":s.mask_excludes,"pooled":pool,"clock":clock,"mask_sha256":s.mask_hash})
+            serde_json::json!({"id":name,"source_dimensions":[w,h],"hud_view":hud_view,"size":size,"label_sha256":label_sha256,"group":s.group,"split":split,"view":s.view,"input":s.hash,"origin_sha256":s.origin.as_ref().map(|o|&o.sha256),"output":digest,"objects":s.objects,"evidence":s.evidence,"excluded_mask_ids":s.mask_excludes,"pooled":pool,"clock":clock,"mask_sha256":s.mask_hash})
         )?;
     }
     drop(manifest);
-    ensure!(!seen.is_empty(), "No complete frames for this scope");
+    ensure!(
+        !seen.is_empty(),
+        "No complete frames for this scope. Check targets, HUD review and visible bounds"
+    );
+    if !held.is_empty() {
+        write(&root.join("held.json"), &held)?;
+    }
     if let Some(reg) = &registry {
         ensure!(
             reg.source == install::identity()?.1,
@@ -505,7 +532,7 @@ pub fn export(
             &root.join("npc-review.json"),
             &serde_json::json!({"game":reg.source,"definition_sha256":reg.digest,"visual_classes":links,"held":held,"held_count":held.len(),"eligible":seen.len(),"scope":"heroes_and_npcs","coverage_only":true}),
         )?;
-        println!("{} complete frames held for NPC evidence", held.len());
+        println!("{} frames held for scope or visual review", held.len());
     }
     let mut yaml = format!(
         "path: {}\n",
@@ -972,6 +999,68 @@ mod export_contract {
                 )
                 .is_err()
             );
+        }
+        Ok(())
+    }
+    #[test]
+    fn replay_inset_exports_only_confirmed_whole_boxes() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let image = root.join("frame.png");
+        let mut frame = RgbImage::new(2560, 1440);
+        for x in 0..128 {
+            for y in 0..1440 {
+                frame.put_pixel(x, y, Rgb([255, 0, 0]));
+            }
+        }
+        frame.save(&image)?;
+        viewport::previews(root, frame)?;
+        let hash = sha(&image)?;
+        let origin = root.join("decisions.json");
+        let input = root.join("in.json");
+        for (review, left, expected) in [
+            ("unconfirmed", 128, false),
+            ("inset_clear", 127, false),
+            ("inset_clear", 128, true),
+        ] {
+            let bbox = [left, 72, 1280, 720];
+            write(
+                &origin,
+                &serde_json::json!({
+                    "match_id":1,"demo_sha256":"a".repeat(64),"split":"train",
+                    "decisions":[{"frame_sha256":hash,"tick":3000,"disposition":"verified_full_frame",
+                        "hud_view":review,"reviewed_sizes":[320,640],"actors":[
+                            {"id":5,"class":"hero_7","disposition":"visible","bbox":bbox}]}]
+                }),
+            )?;
+            write(
+                &input,
+                &serde_json::json!({
+                    "classes":["hero_7"],"samples":[{"image":image,"hash":hash,
+                        "group":"match-1","split":"train","view":"fly","evidence":"reviewed",
+                        "origin":SourceRef::from_file(&origin)?,
+                        "reviewed_sizes":[320,640],
+                        "objects":[{"id":5,"class":"hero_7","team":2,"bbox":bbox,"pixels":0}]}]
+                }),
+            )?;
+            for size in [320, 640] {
+                let out = root.join(format!("{review}-{left}-{size}"));
+                let run = export(&input, &out, size, false, &Default::default());
+                if !expected {
+                    assert!(run.unwrap_err().to_string().contains("No complete frames"));
+                    assert!(!out.exists());
+                    continue;
+                }
+                run?;
+                assert_eq!(
+                    sha(&out.join("images/train/f000000.png"))?,
+                    sha(&root.join(format!("inset-{size}.png")))?
+                );
+                assert_eq!(
+                    fs::read_to_string(out.join("labels/train/f000000.txt"))?,
+                    "0 0.250000000 0.359375000 0.500000000 0.281250000\n"
+                );
+            }
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 # Offline replay study
 
-Use this research workflow on local, reviewed, HUD-free fly-camera frames only. Nothing here operates the game. Keep screenshots, recordings, reports and exports outside Git. The historical input adapter sends synthetic keys. Do not rely on an offline exemption to Steam's automation rules.
+Keep the original captures for audit. Use only reviewed HUD-free Fly Cam views for training. The archived pilot can contain corner overlays and health bars. It remains a geometry study. Nothing here operates the game. Keep screenshots, recordings, reports and exports outside Git. The historical input adapter sends synthetic keys. Do not rely on an offline exemption to Steam's automation rules.
 
 ## Refresh after a game update
 

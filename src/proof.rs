@@ -173,6 +173,7 @@ pub fn run(args: VerifyFrames) -> Result<()> {
         let proof = json!({"requested":row,"source_hash":ch,"queue_sha256":qhash,"row":s.row,"before_sha256":bh,
           "arrived_sha256":ah,"calibration_sha256":ref_sha,"before":start,"arrived":end,
           "numeric_step":command,"margin_change":patches});
+        viewport::previews(&stage.path().join(&ch), clean)?;
         pending["clock_proof"] = proof.clone();
         write(&p, &pending)?;
         receipts.push(proof);

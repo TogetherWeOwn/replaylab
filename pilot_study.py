@@ -98,6 +98,7 @@ def study(a,src,manifest,out):
     ray={k:[0,0,0] for k in (1,5,15,25,35)}
     seen=set()
     for r in rows:
+        require(r.get('hud_view')!='inset_clear','legacy study requires full source viewport')
         key=r['id']
         require(key.isalnum() and key not in seen,'unexpected image id')
         seen.add(key)

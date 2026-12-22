@@ -51,6 +51,7 @@ fn report_unboxed_risks_once_and_leave_the_label_alone() {
         frame_sha256: String::new(),
         tick: 900,
         disposition: "verified_full_frame".into(),
+        hud_view: viewport::HudView::Unconfirmed,
         reviewed_sizes: vec![320, 640],
         actors: vec![DecisionActor {
             patron_phase: None,

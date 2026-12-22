@@ -128,6 +128,8 @@ struct Row {
     objects: Vec<Item>,
     pooled: bool,
     source_dimensions: [u32; 2],
+    #[serde(default)]
+    hud_view: viewport::HudView,
     size: u32,
     label_sha256: String,
     #[serde(default)]
@@ -149,13 +151,13 @@ fn placement_uses_unpadded_edges_and_handles_thirds() {
     assert_eq!(c.center_grid[8], 2);
     assert_eq!(c.touches_edge, 6);
 }
-fn rect_check(obj: &Item, raw: &Label, [w, h]: [u32; 2], side: u32) -> Result<()> {
+fn rect_check(bbox: [u32; 4], raw: &Label, [w, h]: [u32; 2], side: u32) -> Result<()> {
     ensure!(
         w > 0 && h > 0 && matches!(side, 320 | 640),
         "Invalid dimensions"
     );
     let [x, y, a, b] = raw.box_yolo;
-    let [l, t, r, d] = obj.bbox;
+    let [l, t, r, d] = bbox;
     ensure!(l < r && t < d && r <= w && d <= h, "Invalid source box");
     for (n, p, q, len, edge) in [(w, l, r, a, x), (h, t, d, b, y)] {
         let view = ((n as f64 * side as f64 / w.max(h) as f64).round() as u32).max(1);
@@ -481,6 +483,12 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             .or_default() += 1;
         total += lines.len();
         *frames.entry(row.split.clone()).or_insert(0usize) += 1;
+        let view = row.hud_view.viewport(row.source_dimensions)?;
+        ensure!(
+            row.hud_view == viewport::HudView::Unconfirmed
+                || (row.evidence == "reviewed" && row.view == "fly"),
+            "Unexpected HUD review"
+        );
         let mut found = Set::new();
         for (obj, l) in row.objects.iter().zip(&lines) {
             ensure!(
@@ -496,7 +504,10 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
                 npc::validate_team(&obj.class, obj.team),
                 "Unit class and team conflict"
             );
-            rect_check(obj, l, row.source_dimensions, row.size)?;
+            let bbox = view
+                .translate(obj.bbox)
+                .context("Box crosses the reviewed viewport")?;
+            rect_check(bbox, l, view.size, row.size)?;
             let [_, _, bw, bh] = l.box_yolo;
             let count = counts[l.cls].get_mut(row.split.as_str()).unwrap();
             let team = match obj.team {
@@ -506,7 +517,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
                 _ => "unknown",
             };
             *count.by_source_team.entry(team.into()).or_default() += 1;
-            count.placement(obj.bbox, row.source_dimensions, row.evidence == "reviewed");
+            count.placement(bbox, view.size, row.evidence == "reviewed");
             count.add(
                 &row,
                 found.insert(l.cls),
