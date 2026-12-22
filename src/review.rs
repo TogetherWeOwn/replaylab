@@ -5,6 +5,9 @@ use crate::{
     *,
 };
 use serde_json::json;
+
+#[path = "recheck.rs"]
+pub mod recheck;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 #[derive(clap::Args)]
@@ -248,6 +251,31 @@ pub(crate) fn check_decision(path: &Path, s: &Sample) -> Result<()> {
     ensure!(visible.is_empty(), "Missing an actor from the review");
     Ok(())
 }
+fn template(frame: &replay::Frame, digest: String, npcs: bool) -> Decision {
+    // Include every actor in the selected scope. In particular do not assume geometry finds all
+    // limbs, characters outside the approximate frustum or moving effects.
+    let actors = frame
+        .actors
+        .iter()
+        .filter(|o| npcs || o.kind == "CCitadelPlayerPawn")
+        .filter_map(|o| {
+            Some(DecisionActor {
+                patron_phase: o.patron_phase,
+                id: o.entity,
+                class: actor_key(o)?,
+                disposition: "pending".into(),
+                bbox: None,
+            })
+        })
+        .collect();
+    Decision {
+        frame_sha256: digest,
+        tick: frame.tick,
+        actors,
+        disposition: "hold".into(),
+        reviewed_sizes: vec![],
+    }
+}
 pub fn run(home: &Path, a: Review) -> Result<()> {
     ensure!(!a.out.exists(), "Use a fresh output directory");
     let idx: replay::Index = read(&a.index.join("index.json"))?;
@@ -364,29 +392,7 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
                 "Primary actor mismatch"
             );
         }
-        // Include every actor in the selected scope. In particular do not assume geometry finds all
-        // limbs, characters outside the approximate frustum or moving effects.
-        let actors = frame
-            .actors
-            .iter()
-            .filter(|o| a.npcs || o.kind == "CCitadelPlayerPawn")
-            .filter_map(|o| {
-                Some(DecisionActor {
-                    patron_phase: o.patron_phase,
-                    id: o.entity,
-                    class: actor_key(o)?,
-                    disposition: "pending".into(),
-                    bbox: None,
-                })
-            })
-            .collect();
-        expected.push(Decision {
-            frame_sha256: digest.clone(),
-            tick,
-            actors,
-            disposition: "hold".into(),
-            reviewed_sizes: vec![],
-        });
+        expected.push(template(frame, digest.clone(), a.npcs));
         let no_health_signal: Vec<_> = frame
             .actors
             .iter()

@@ -86,6 +86,8 @@ enum Action {
     Similar(quality::similar::Similar),
     /// Require explicit whole-frame review of verified fly captures.
     Review(review::Review),
+    /// Recheck past decisions against the original recordings and current map.
+    Recheck(review::recheck::Recheck),
     Pairs {
         frames: PathBuf,
         clean: PathBuf,
@@ -250,6 +252,7 @@ fn main() -> Result<()> {
             false,
         )?,
         Action::Review(a) => review::run(&dir, a)?,
+        Action::Recheck(a) => review::recheck::run(&dir, a)?,
         Action::Propose(a) => propose::run(&dir, a)?,
         Action::Controls(a) => plan::controls::run(&dir, a)?,
         Action::Lineup(a) => quality::lineup::run(a)?,

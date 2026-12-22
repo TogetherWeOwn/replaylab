@@ -270,6 +270,23 @@ For the existing local mask pilot only, prepare paired manifests from each frame
 
 A joint export requires the original instance masks and the source role information. It can hold additional frames for missing team evidence. Inspect npc-review.json. Mask support proves bounds against that render only. A preview of the same label is a useful diagnostic but cannot independently establish whether it was the right object.
 
+### Recheck earlier decisions after a camera or parser change
+
+    & $lab recheck sources.json audit.json --locations static-positions-v1.json
+
+Use the same ordered manifest list as a joint export. Keep the original local
+recordings, images, clock receipts and signed-off decisions. ReplayLab reads
+each recording again at the requested ticks, verifies the source and build,
+and checks the decisions against current actor identities, match timing,
+camera geometry and projections. Omit `--locations` to skip the additional
+comparison with a fixed objective survey.
+
+After a complete pass the new report lists the frames in source order. A hold
+gives a nonzero exit and a reason. Missing or inconsistent source evidence can
+stop the pass before a report is written. Existing files are never replaced.
+Review the pixels separately at both sizes. Passing these checks cannot prove
+visibility, the exact box boundary or the absence of an unlabelled actor.
+
 ### Review class cues without the preview labels
 
 Use a separate folder for a visual check. The default tests the training split and only classes with absolute team labels. Optional scopes are teams, heroes, units and all. Use the same class map as the export. An example with a small limit follows.

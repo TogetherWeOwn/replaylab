@@ -80,7 +80,7 @@ fn expand_lists_relative_to_the_list_and_keep_explicit_order() -> Result<()> {
     }
     Ok(())
 }
-fn source_classes(b: &Batch) -> Result<()> {
+pub(crate) fn source_classes(b: &Batch) -> Result<()> {
     let names = mapping(&b.classes)?;
     ensure!(
         b.samples
@@ -92,7 +92,7 @@ fn source_classes(b: &Batch) -> Result<()> {
     Ok(())
 }
 /// Re-read the authoritative cast rather than trusting IDs copied into a mask manifest.
-fn validate_origin(s: &Sample) -> Result<()> {
+pub(crate) fn validate_origin(s: &Sample) -> Result<()> {
     let Some(origin) = &s.origin else {
         ensure!(
             s.evidence == "reviewed" && s.split != "train",
