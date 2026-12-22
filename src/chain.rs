@@ -24,7 +24,12 @@ fn digest(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Match ID, replay digest and the demo clock verified by this receipt.
 impl Clock {
+    pub(crate) fn recording(&self) -> (u32, &str, u32) {
+        (self.match_id, &self.demo_sha256, self.tick)
+    }
+
     pub fn check(&self, group: &str, hash: &str) -> Result<()> {
         ensure!(
             self.match_id != 0

@@ -33,6 +33,17 @@ Use `--npcs` at index, review and export for joint hero and NPC coverage. Re-ind
 * A character's visible appearance controls eligibility. Exclude Ivy in clear Stone Form. Keep Metal Skin when the image gives no clear signal. An invisible game rule cannot be learned from the image. Hold the full frame whenever a visible eligible instance might be missing.
 * Orb timing and Deadhead states are research metadata. They are outside this export scope. A timed orb window cannot prove the orb is still on screen. Avoid boundary ticks and verify particle buildup by playing forward. Do not mix earlier exports into a dataset with expanded scope without reviewing them again.
 
+## Match timing
+
+On client 6916 a replay continues after a victory, even when the camera still shows recognizable units. ReplayLab records the first active demo tick (state 7, no winner) and stops before the first victory tick (state 8, winning team 2 or 3). The subsequent results state is 11. These boundaries use demo ticks. The engine clock and pause counter are checked separately. Missing or inconsistent transitions block indexing. This evidence covers completed standard replays. Check any other game mode or build independently.
+
+Keep the original recordings. Regenerate older indexes into a fresh directory before planning, scouting, reviewing or studying events. Collection can recover boundaries from a verified older library recording in memory. All snapshots remain available for diagnosis. The planner skips inactive frames and the review evidence marks them with active_play set to false. Leave those decisions on hold. Sequence reads the original recording before creating a batch, including when a queue predates this check. If a selected row falls outside active play, omit that row and choose another view.
+
+    & $lab export sources.json active640 --manifest-list --npcs --size 640 --preview --stats --require-active-play
+    & $lab stats active640 --require-active-play
+
+Both commands require local copies under REPLAYLAB_HOME/library/<match>/<match>.dem. The flag implies clock proof and checks each original recording once per run against the capture digest, match ID, installed client and victory boundary. A failing export leaves the requested destination absent. Audit an existing export with stats before using it. Preserve historical evaluation sets and report any filtered comparison separately. The check cannot certify actor visibility, class or box edges.
+
 ## Acquire and sample
 
 These PowerShell examples use fresh destinations. The numbers are illustrative. Define the independent matches held out for testing before collecting data.

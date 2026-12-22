@@ -166,6 +166,7 @@ pub fn run(home: &Path, a: Controls) -> Result<()> {
     let ix_digest = install::sha(&file)?;
     let digest = install::sha(&a.queue)?;
     let idx: Index = read(&file)?;
+    idx.active()?;
     let q: Value = read(&a.queue)?;
     let reg = npc::Catalog::current(home)?;
     reg.verify(&idx, &a.index.join("npcs.json"))?;

@@ -315,6 +315,7 @@ pub fn run(home: &Path, a: Events) -> Result<()> {
     let index = a.index.join("index.json");
     let snap = install::sha(&index)?;
     let idx: Index = read(&index)?;
+    idx.active()?;
     ensure!(
         a.kind != Kind::Pickup || idx.pickup_scan,
         "Re-index with pickup support and --npcs"

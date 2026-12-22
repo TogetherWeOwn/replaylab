@@ -87,6 +87,8 @@ pub enum HoldReason {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    play: Option<replay::play::Play>,
     queue: Input,
     reference: Input,
     replay: Input,
@@ -169,8 +171,30 @@ fn folder(dir: &Path) -> Result<()> {
     fs::create_dir(dir)?;
     Ok(())
 }
+fn check_targets(q: &Value, rows: &[usize], play: replay::play::Play) -> Result<()> {
+    for &i in rows {
+        let tick: u32 = serde_json::from_value(q["rows"][i]["tick"].clone())?;
+        play.check(tick)
+            .with_context(|| format!("Queue row {i} is not playable"))?;
+    }
+    Ok(())
+}
+#[test]
+fn check_only_selected_rows_before_first_seek() {
+    let play = replay::play::Play {
+        start: 2,
+        end_exclusive: 58023,
+        winner: 3,
+    };
+    let q = json!({"rows":[{"tick":47360},{"tick":60160},{"tick":58023}]});
+    assert!(check_targets(&q, &[0], play).is_ok());
+    for i in [1, 2, 3] {
+        assert!(check_targets(&q, &[0, i], play).is_err());
+    }
+}
 pub fn start(a: Sequence) -> Result<()> {
-    let batch = Batch {
+    let mut batch = Batch {
+        play: None,
         queue: Input::new(&a.queue)?,
         reference: Input::new(&a.reference)?,
         replay: Input::new(&a.replay)?,
@@ -186,9 +210,13 @@ pub fn start(a: Sequence) -> Result<()> {
     let source = install::identity()?.1;
     batch.queue.check()?;
     ensure!(
-        q["source"] == serde_json::to_value(source)?,
+        q["source"] == serde_json::to_value(&source)?,
         "Queue is for a different build"
     );
+    let play = replay::play::scan(&batch.replay.path, batch.match_id, source.client)?;
+    batch.replay.check()?;
+    check_targets(&q, &batch.rows, play)?;
+    batch.play = Some(play);
     folder(&a.out)?;
     save(&a.out.join("batch.json"), &batch)?;
     next(Next {
@@ -373,6 +401,18 @@ pub fn next(a: Next) -> Result<()> {
             reason: None,
         });
     }
+    if inputs.len() < total {
+        let play = if let Some(play) = b.play {
+            play
+        } else {
+            // Support resuming old captures without rewriting their evidence.
+            let play =
+                replay::play::scan(&b.replay.path, b.match_id, install::identity()?.1.client)?;
+            b.replay.check()?;
+            play
+        };
+        check_targets(&q, &b.rows[inputs.len() / 3..], play)?;
+    }
     let mut status = report(&b, &q, &inputs)?;
     if let Some(image) = &a.image {
         let n = a.step.context("Supply the expected step")?;
@@ -447,6 +487,7 @@ mod tests {
             sha256: "ref".into(),
         };
         let mut b = Batch {
+            play: None,
             queue: input(),
             reference: input(),
             replay: input(),

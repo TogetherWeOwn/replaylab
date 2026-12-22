@@ -101,6 +101,9 @@ enum Action {
         /// Reject anything other than a reviewed, clock-verified replay.
         #[arg(long)]
         require_clock_proof: bool,
+        /// Verify each frame against active play in the original library replay.
+        #[arg(long)]
+        require_active_play: bool,
     },
     Export {
         manifest: PathBuf,
@@ -230,6 +233,7 @@ fn main() -> Result<()> {
             min_train_images,
             min_train_groups,
             require_clock_proof,
+            require_active_play,
         } => quality::inspect(
             &dataset,
             &quality::Options {
@@ -241,6 +245,7 @@ fn main() -> Result<()> {
                 npcs: false,
                 add: vec![],
                 require_clock_proof,
+                require_active_play,
             },
             false,
         )?,

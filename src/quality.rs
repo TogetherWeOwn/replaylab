@@ -22,6 +22,9 @@ pub struct Options {
     /// Reject renders and manual imports without original capture receipts.
     #[arg(long)]
     pub require_clock_proof: bool,
+    /// Recheck active play against each original library recording. Implies clock proof.
+    #[arg(long)]
+    pub require_active_play: bool,
     #[arg(skip)]
     pub roster: Option<roster::Roster>,
     /// Additional manifests, reconciled by class name. Reject duplicate images and split leaks.
@@ -319,6 +322,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
     let mut empty = 0;
     let mut total = 0;
     let mut expected = Set::new();
+    let mut windows = Map::<u32, (String, replay::play::Play)>::new();
     let mut resolution = None;
     for (i, line) in BufReader::new(fs::File::open(root.join("audit.jsonl"))?)
         .lines()
@@ -357,10 +361,35 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
                 "Impossible clock source"
             );
             clock.check(&row.group, &row.input)?;
+            if opt.require_active_play {
+                let (mid, hash, tick) = clock.recording();
+                let (prior, play) = match windows.entry(mid) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let path = home()?
+                            .join("library")
+                            .join(mid.to_string())
+                            .join(format!("{mid}.dem"));
+                        ensure!(
+                            install::sha(&path)? == hash,
+                            "Different recording for match {mid}"
+                        );
+                        let play = replay::play::scan(&path, mid, install::identity()?.1.client)?;
+                        ensure!(
+                            install::sha(&path)? == hash,
+                            "Recording changed for match {mid}"
+                        );
+                        e.insert((hash.to_owned(), play))
+                    }
+                };
+                ensure!(prior == hash, "Multiple recordings for match {mid}");
+                play.check(tick)
+                    .with_context(|| format!("{} in match {mid}", row.id))?;
+            }
             "verified_replay"
         } else {
             ensure!(
-                !opt.require_clock_proof,
+                !opt.require_clock_proof && !opt.require_active_play,
                 "{} lacks a replay clock receipt",
                 row.id
             );
@@ -618,7 +647,12 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             vec!["trooper", "neutral", "orb_open", "orb_closed", "deadhead"],
         )
     };
-    let report = json!({"classes":rows,"frames":seen.len(),"instances":total,"empty":empty,"split_frames":frames,"class_count":classes.len(),"size":resolution,"groups":groups.len(),"classes_with_gaps":deficits,"train_image_target":opt.min_train_images,"train_group_target":opt.min_train_groups,"scale_note":"Area in exported pixels. Small below 32 squared, medium below 96 squared.","placement_note":"Box centers in thirds of the unpadded source image, row major from upper left. Edge contact counts boxes, not edges.","coverage_only":true,"source_frames":source_frames,"capture_frames":capture_frames,"match_splits":match_splits,"class_map_sha256":install::sha(&root.join("classes.json"))?,"excluded_families":exclusions,"scope":scope,"held_for_npcs":unit_review.as_ref().map(|r|&r["held_count"]),"unsupported":unsupported,"scale_authorized":false,"roster":roster});
+    let mut report = json!({"classes":rows,"frames":seen.len(),"instances":total,"empty":empty,"split_frames":frames,"class_count":classes.len(),"size":resolution,"groups":groups.len(),"classes_with_gaps":deficits,"train_image_target":opt.min_train_images,"train_group_target":opt.min_train_groups,"scale_note":"Area in exported pixels. Small below 32 squared, medium below 96 squared.","placement_note":"Box centers in thirds of the unpadded source image, row major from upper left. Edge contact counts boxes, not edges.","coverage_only":true,"source_frames":source_frames,"capture_frames":capture_frames,"match_splits":match_splits,"class_map_sha256":install::sha(&root.join("classes.json"))?,"excluded_families":exclusions,"scope":scope,"held_for_npcs":unit_review.as_ref().map(|r|&r["held_count"]),"unsupported":unsupported,"scale_authorized":false,"roster":roster});
+    if opt.require_active_play {
+        report["verified_active_play"] =
+            json!(windows.iter().map(|(mid,(digest,play))|
+        json!({"match_id":mid,"demo_sha256":digest,"play":play})).collect::<Vec<_>>());
+    }
     if create && (opt.stats || opt.min_train_images > 0 || opt.min_train_groups > 0) {
         write(&root.join("stats.json"), &report)?;
         fs::write(root.join("stats.csv"), csv)?;

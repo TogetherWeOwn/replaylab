@@ -1,3 +1,5 @@
+#[path = "play.rs"]
+pub(crate) mod play;
 use source2_demo::prelude::*;
 use std::{
     collections::{BTreeMap as Map, BTreeSet as Set},
@@ -540,6 +542,8 @@ pub struct Frame {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Index {
+    #[serde(default)]
+    pub(crate) play: Option<play::Play>,
     pub demo: String,
     pub match_id: u32,
     pub client: u32,
@@ -549,7 +553,12 @@ pub struct Index {
     pub pauses: Map<u32, (i32, bool)>,
 }
 impl Index {
+    pub(crate) fn active(&self) -> anyhow::Result<play::Play> {
+        self.play
+            .context("Re-index with active play boundaries into a fresh directory")
+    }
     pub fn seconds(&self, f: &Frame) -> Option<f64> {
+        self.play.filter(|p| p.contains(f.tick))?;
         clock(f.net, &self.pauses).map(|t| t as f64 / 64.)
     }
 }
@@ -573,6 +582,7 @@ pub fn run_with_units(
     ensure!(!out.exists(), "Choose a new index directory");
     let demo = crate::install::sha(input)?;
     let mut p = Parser::from_reader(BufReader::new(File::open(input)?))?;
+    let rules = p.register_observer::<play::Rules>();
     let r = p.register_observer::<Study>();
     r.borrow_mut().ticks = ticks.into_iter().collect();
     r.borrow_mut().stride = stride;
@@ -640,6 +650,7 @@ pub fn run_with_units(
         }
     }
     let index = Index {
+        play: Some(rules.borrow().finish(mid)?),
         demo,
         match_id: mid,
         client: build,

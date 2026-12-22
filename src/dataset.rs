@@ -420,7 +420,7 @@ pub fn export(
         }
         let clock = chain::load(s).with_context(|| format!("Clock evidence for frame {i}"))?;
         ensure!(
-            !options.require_clock_proof || clock.is_some(),
+            (!options.require_clock_proof && !options.require_active_play) || clock.is_some(),
             "Frame {i} lacks verified replay clock images"
         );
         let mut labels = String::new();
@@ -886,6 +886,15 @@ mod export_contract {
             assert_eq!(cls["clock_train_image_gap"], 2);
             assert_eq!(cls["clock_train_group_gap"], 1);
             assert!(quality::coverage_report(&out, false).is_ok());
+            let strict = quality::Options {
+                require_active_play: true,
+                ..Default::default()
+            };
+            let rejected = d.path().join(format!("{folder}-active"));
+            assert!(export(&path, &rejected, 320, pool, &strict).is_err());
+            assert!(!rejected.exists());
+            let missing = quality::inspect(&out, &strict, false).unwrap_err();
+            assert!(missing.to_string().contains("lacks a replay clock receipt"));
             let err = quality::coverage_report(&out, true).unwrap_err();
             assert!(err.to_string().contains("lacks a replay clock receipt"));
             assert_eq!(

@@ -568,6 +568,7 @@ pub fn run(
     ensure!(fly <= 360, "Use up to one view per degree");
     let s = install::identity()?.1;
     let idx: Index = read(&path.join("index.json"))?;
+    idx.active()?;
     ensure!(s.client == idx.client, "Stale index");
     if unit.is_some()
         || idx

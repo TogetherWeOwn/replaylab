@@ -122,7 +122,14 @@ fn load(
     if let Some(other) = alternate {
         index_dir = other.clone();
     }
-    let index: replay::Index = read(&index_dir.join("index.json"))?;
+    let mut index: replay::Index = read(&index_dir.join("index.json"))?;
+    if index.play.is_none() {
+        index.play = Some(replay::play::scan(&rec, meta.match_id, source.client)?);
+        ensure!(
+            install::sha(&rec)? == meta.sha256,
+            "Recording changed during state scan"
+        );
+    }
     let mut units = Set::new();
     if let Some(cat) = registry
         && (alternate.is_some() || meta.npc_sha256.is_some())
@@ -131,7 +138,7 @@ fn load(
         for actor in index
             .frames
             .iter()
-            .filter(|f| f.tick >= 1920)
+            .filter(|f| f.tick >= 1920 && index.seconds(f).is_some())
             .flat_map(|f| &f.actors)
         {
             if actor.review_candidate()
@@ -153,7 +160,7 @@ fn load(
     let available = index
         .frames
         .iter()
-        .filter(|f| f.tick >= 1920)
+        .filter(|f| f.tick >= 1920 && index.seconds(f).is_some())
         .flat_map(|f| &f.actors)
         .filter(|a| a.review_candidate())
         .filter_map(|a| a.hero)
@@ -658,6 +665,7 @@ pub fn run(home: &Path, a: Collect) -> Result<()> {
                     .iter()
                     .filter(|f| {
                         f.tick >= 1920
+                            && idx.seconds(f).is_some()
                             && f.actors
                                 .iter()
                                 .any(|a| a.hero == Some(hero) && a.review_candidate())

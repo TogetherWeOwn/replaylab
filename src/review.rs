@@ -251,6 +251,7 @@ pub(crate) fn check_decision(path: &Path, s: &Sample) -> Result<()> {
 pub fn run(home: &Path, a: Review) -> Result<()> {
     ensure!(!a.out.exists(), "Use a fresh output directory");
     let idx: replay::Index = read(&a.index.join("index.json"))?;
+    let play = idx.active()?;
     let src = install::identity()?.1;
     ensure!(idx.client == src.client, "Stale index");
     let map = geo::Map::open(&install::active(home, &src)?)?;
@@ -418,7 +419,7 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
             )
         });
         let enclosure = map.enclosure([pose[0] as f32, pose[1] as f32, pose[2] as f32]);
-        traces.push(json!({"camera_surfaces":enclosure,"pickup_candidates":pickups,"check_respawn":transitioning,"close_actors":lens_risks,"no_health_signal":no_health_signal,"out_of_stream":inactive,"frame_sha256":digest,"path":path,"tick":tick,"queue_row":data["queue_row"],"geometry_only":candidates,"dimensions":[w,h],"target":target,"pose":pose,"from":from,"engine":engine}));
+        traces.push(json!({"active_play":play.contains(tick),"camera_surfaces":enclosure,"pickup_candidates":pickups,"check_respawn":transitioning,"close_actors":lens_risks,"no_health_signal":no_health_signal,"out_of_stream":inactive,"frame_sha256":digest,"path":path,"tick":tick,"queue_row":data["queue_row"],"geometry_only":candidates,"dimensions":[w,h],"target":target,"pose":pose,"from":from,"engine":engine}));
         projections.push((w, candidates, enclosure.suspect));
     }
     ensure!(!expected.is_empty(), "No fly captures");
@@ -454,6 +455,7 @@ pub fn run(home: &Path, a: Review) -> Result<()> {
         {
             let (f, path) = &sources[&entry.frame_sha256];
             if let Some(s) = conclude(review, entry, f, path, &group, &a.split)? {
+                play.check(f.tick)?;
                 ensure!(
                     a.empty_from.is_some() == s.objects.is_empty(),
                     "An empty review cannot accept boxes or omit the primary"

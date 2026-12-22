@@ -274,6 +274,7 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
         "Choose --class or a dataset with --gaps"
     );
     let idx: Index = read(&a.index.join("index.json"))?;
+    idx.active()?;
     let registry = npc::Catalog::current(home)?;
     registry.verify(&idx, &a.index.join("npcs.json"))?;
     let source = &registry.source;
@@ -334,7 +335,10 @@ pub fn run(home: &Path, a: Scout) -> Result<()> {
             .frames
             .par_iter()
             .filter(|f| {
-                f.tick >= 1920 && a.tick.is_none_or(|t| t == f.tick) && fresh(&used, f.tick)
+                f.tick >= 1920
+                    && idx.seconds(f).is_some()
+                    && a.tick.is_none_or(|t| t == f.tick)
+                    && fresh(&used, f.tick)
             })
             .filter(|f| {
                 f.actors.iter().any(|o| {
@@ -470,6 +474,7 @@ pub(crate) fn isolated_unit(
         .iter()
         .filter(|f| {
             f.tick >= 1920
+                && idx.seconds(f).is_some()
                 && fresh(used, f.tick)
                 && f.actors.iter().any(|a| {
                     a.review_candidate()
