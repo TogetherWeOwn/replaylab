@@ -3,26 +3,44 @@
 use super::*;
 
 pub(super) fn globals(scene: &gltf::Scene<'_>, count: usize) -> Result<Vec<Option<DMat4>>> {
-    globals_with(scene, count, &[])
+    globals_with(scene, count, Overrides::Local(&[]))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Overrides<'a> {
+    Local(&'a [Option<DMat4>]),
+    World(&'a [Option<DMat4>]),
 }
 
 pub(super) fn globals_with(
     scene: &gltf::Scene<'_>,
     count: usize,
-    locals: &[Option<DMat4>],
+    values: Overrides<'_>,
 ) -> Result<Vec<Option<DMat4>>> {
     fn visit(
         n: gltf::Node<'_>,
         parent: DMat4,
         depth: usize,
-        locals: &[Option<DMat4>],
+        values: Overrides<'_>,
         out: &mut [Option<DMat4>],
     ) -> Result<()> {
         ensure!(depth < 128, "Invalid joint hierarchy");
-        let local = locals.get(n.index()).copied().flatten().unwrap_or_else(|| {
-            DMat4::from_cols_array_2d(&n.transform().matrix().map(|r| r.map(f64::from)))
-        });
-        let transform = parent * local;
+        let rest = || DMat4::from_cols_array_2d(&n.transform().matrix().map(|r| r.map(f64::from)));
+        let transform = match values {
+            Overrides::Local(locals) => {
+                parent
+                    * locals
+                        .get(n.index())
+                        .copied()
+                        .flatten()
+                        .unwrap_or_else(rest)
+            }
+            Overrides::World(world) => world
+                .get(n.index())
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| parent * rest()),
+        };
         ensure!(transform.is_finite(), "Invalid scene transform");
         let entry = out.get_mut(n.index()).context("Unknown scene node")?;
         ensure!(
@@ -30,13 +48,13 @@ pub(super) fn globals_with(
             "Repeated node in scene hierarchy"
         );
         for child in n.children() {
-            visit(child, transform, depth + 1, locals, out)?;
+            visit(child, transform, depth + 1, values, out)?;
         }
         Ok(())
     }
     let mut result = vec![None; count];
     for n in scene.nodes() {
-        visit(n, DMat4::IDENTITY, 0, locals, &mut result)?;
+        visit(n, DMat4::IDENTITY, 0, values, &mut result)?;
     }
     Ok(result)
 }

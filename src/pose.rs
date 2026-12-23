@@ -1,3 +1,6 @@
+use crate::animation::{Skeleton, TrackRecord};
+use crate::geo::clip::original_pose::{self, Step};
+use crate::keyframes::Keyframes;
 use crate::{
     animation::Animation, assets::Library, content, geo::clip, install, playback, read,
     replay::motion, rig, slots,
@@ -67,6 +70,7 @@ struct Report<'a> {
     animation_inventory: std::path::PathBuf,
     animation_sha256: String,
     animation_library: Option<String>,
+    tracks_sha256: String,
     ledger: String,
     assets: &'a Map<String, serde_json::Value>,
     snapshots: &'a [Row],
@@ -87,11 +91,18 @@ struct Geometry {
     nodes_sha256: String,
 }
 
+struct Plan<'a> {
+    rig: &'a Skeleton,
+    steps: Vec<Step<'a>>,
+    time: Option<(f32, f32)>,
+}
+
 fn steps<'a>(
     row: &'a Row,
     model: &rig::Evidence,
     library: &'a Animation,
-) -> Result<Vec<clip::Step<'a>>, &'static str> {
+    keys: &Map<String, Keyframes>,
+) -> Result<Plan<'a>, &'static str> {
     let data = row.playback.as_ref().ok_or("playback_unavailable")?;
     let tasks = row.inferred_tasks.as_ref().ok_or("missing_tasks")?;
     if row.lod0_mesh_indices.as_ref().is_none_or(Vec::is_empty) {
@@ -105,10 +116,10 @@ fn steps<'a>(
         return Err("unlinked_actor_graph");
     }
     let mut plan = Vec::new();
-    let skeleton = || -> Result<&crate::animation::Skeleton, &'static str> {
-        let clip = &data.samples.first().ok_or("missing_sample")?.clip;
-        Ok(&library.skeletons[&library.clips[clip].skeleton])
-    };
+    let first = &data.samples.first().ok_or("missing_sample")?.clip;
+    let clip_meta = &library.clips[first];
+    let rig = &library.skeletons[&clip_meta.skeleton];
+    let time = (tasks.len() == 1).then(|| (data.samples[0].seconds, clip_meta.seconds));
     for (i, t) in tasks.iter().enumerate() {
         let next = match t.kind {
             1 => {
@@ -124,16 +135,16 @@ fn steps<'a>(
                 if meta.float_channels || meta.secondary || meta.model_space {
                     return Err("additional_animation_data");
                 }
-                let clip = sample.clip.strip_suffix(".vnmclip").ok_or("unknown_clip")?;
-                let end = *model.lengths.get(clip).ok_or("clip_not_exported")?;
-                if (meta.seconds - end).abs() > 0.0001 {
-                    return Err("different_duration");
+                if meta.skeleton != clip_meta.skeleton {
+                    return Err("different_skeletons");
                 }
-                let seconds = sample.phase * end;
-                if meta.additive {
-                    clip::Step::Delta { clip, seconds }
-                } else {
-                    clip::Step::Clip { clip, seconds }
+                let track = keys.get(&sample.clip).ok_or("missing_source_tracks")?;
+                let keys = track
+                    .sample(sample.phase_u16)
+                    .map_err(|_| "invalid_source_keys")?;
+                Step::Sample {
+                    keys,
+                    additive: meta.additive,
                 }
             }
             4 => {
@@ -154,11 +165,7 @@ fn steps<'a>(
                 {
                     return Err("unsupported_reach");
                 }
-                clip::Step::Reach {
-                    from,
-                    limb,
-                    rig: skeleton()?,
-                }
+                Step::Reach { from, limb }
             }
             6 | 7 | 9 => {
                 let blend = data
@@ -176,11 +183,15 @@ fn steps<'a>(
                 let [a, b] = t.inputs.as_slice() else {
                     return Err("unknown_blend");
                 };
-                let (from, to, weight) = (usize::from(*a), usize::from(*b), blend.weight);
+                let (from, to, weight) = (
+                    usize::from(*a),
+                    usize::from(*b),
+                    f64::from(blend.weight_u8) / 255.,
+                );
                 if t.kind == 7 {
-                    clip::Step::Add { from, to, weight }
+                    Step::Add { from, to, weight }
                 } else {
-                    clip::Step::Blend { from, to, weight }
+                    Step::Blend { from, to, weight }
                 }
             }
             10 => {
@@ -196,11 +207,7 @@ fn steps<'a>(
                 if turn.offset.is_some() || i + 1 != tasks.len() || from + 1 != i {
                     return Err("unsupported_look");
                 }
-                clip::Step::Look {
-                    from,
-                    turn,
-                    rig: skeleton()?,
-                }
+                Step::Look { from, turn }
             }
             11 => {
                 let f = data
@@ -215,7 +222,7 @@ fn steps<'a>(
                 if f.mode != 0 || i + 1 != tasks.len() || from + 1 != i {
                     return Err("unsupported_follow");
                 }
-                clip::Step::Follow {
+                Step::Follow {
                     from,
                     driven: &f.driven,
                     reference: &f.reference,
@@ -225,16 +232,44 @@ fn steps<'a>(
         };
         plan.push(next);
     }
-    Ok(plan)
+    Ok(Plan {
+        rig,
+        steps: plan,
+        time,
+    })
 }
 
 fn measure_rows(
     rows: &mut [Row],
     models: &Map<u64, rig::Evidence>,
     animations: &Animation,
+    index: &content::Index,
     cameras: &[Camera],
     map: Option<&crate::geo::Map>,
 ) -> Result<()> {
+    let mut tracks = std::fs::File::open(index.tracks())?;
+    let mut keys = Map::new();
+    for row in rows.iter() {
+        let Some(playback) = &row.playback else {
+            continue;
+        };
+        for sample in &playback.samples {
+            if keys.contains_key(&sample.clip) {
+                continue;
+            }
+            let meta = &animations.clips[&sample.clip];
+            if let Some(record @ TrackRecord::Packed { .. }) = &meta.tracks {
+                let track = record
+                    .read(&mut tracks, meta.frames)
+                    .with_context(|| format!("Read {}", sample.clip))?;
+                keys.insert(sample.clip.clone(), track);
+            }
+        }
+    }
+    ensure!(
+        install::sha(&index.tracks())? == index.summary.tracks_sha256,
+        "Track cache changed while reading"
+    );
     let scheduled: Set<_> = cameras.iter().map(|c| (c.tick, c.engine)).collect();
     let mut remaining = cameras;
     let mut first = true;
@@ -266,7 +301,7 @@ fn measure_rows(
                 if row.measurement_hold.is_some() || row.projection_hold.is_some() {
                     continue;
                 }
-                let plan = match steps(row, model, animations) {
+                let plan = match steps(row, model, animations, &keys) {
                     Ok(plan) => plan,
                     Err(reason) => {
                         row.measurement_hold = Some(reason);
@@ -277,15 +312,10 @@ fn measure_rows(
                     sampler = Some(clip::Sampler::open(&model.glb)?);
                 }
                 let sampler = sampler.as_ref().unwrap();
-                if let Some(clip::Step::Follow {
-                    driven, reference, ..
-                }) = plan.last()
-                    && !sampler.supports_follow(driven, reference)
-                {
-                    row.measurement_hold = Some("unresolved_follow_bones");
-                    continue;
-                }
-                let selected = row.lod0_mesh_indices.as_deref();
+                let selected = row
+                    .lod0_mesh_indices
+                    .as_deref()
+                    .context("Missing selected meshes")?;
                 let mut hold = None;
                 let mut views =
                     active
@@ -295,15 +325,19 @@ fn measure_rows(
                                 .map_err(|why| hold = Some(why))
                                 .ok()
                         });
-                let measurement = match &mut views {
-                    Some(v) => sampler.evaluate(
-                        &plan,
-                        selected,
-                        true,
-                        Some(&mut |points, indices| v.observe(points, indices)),
-                    ),
-                    None => sampler.evaluate(&plan, selected, true, None),
-                };
+                let measurement =
+                    original_pose::solve(plan.rig, plan.steps).and_then(
+                        |solved| match &mut views {
+                            Some(v) => sampler.original(
+                                plan.rig,
+                                solved,
+                                plan.time,
+                                selected,
+                                Some(&mut |points, indices| v.observe(points, indices)),
+                            ),
+                            None => sampler.original(plan.rig, solved, plan.time, selected, None),
+                        },
+                    );
                 if let Err(e) = &measurement
                     && let Some(reason) = e.downcast_ref::<clip::PoseHold>()
                 {
@@ -549,6 +583,7 @@ pub(crate) fn analyze(
             &mut rows,
             &models,
             &animations,
+            &index,
             &request.cameras,
             map.as_ref(),
         )?;
@@ -563,7 +598,7 @@ pub(crate) fn analyze(
         _ => None,
     };
     let body = Report {
-        schema: 6,
+        schema: 7,
         match_id: mid,
         demo: receipt.sha256,
         entity: single.map(|a| a.entity),
@@ -571,6 +606,7 @@ pub(crate) fn analyze(
         source,
         graph_inventory: index.dir.join("graphs.json"),
         animation_library: index.animation_library().map(str::to_owned),
+        tracks_sha256: index.summary.tracks_sha256,
         graph_sha256: index.summary.graph_sha256,
         animation_inventory: index.dir.join("animation.json"),
         animation_sha256: index.summary.animation_sha256,
@@ -583,7 +619,7 @@ pub(crate) fn analyze(
         measured_samples,
         cameras: &request.cameras,
         map_geometry,
-        note: "Research only. Inferred inputs and optional glTF joint matrices and mesh bounds in scene coordinates. No cloth simulation. Final in-game poses and pixel alignment are unverified.",
+        note: "Research only. Source clip tracks mapped to glTF joints in scene coordinates. Unmapped joints follow their model parents at rest. No cloth simulation. Final in-game poses and pixel alignment are unverified.",
     };
     let parent = out.parent().context("missing parent")?;
     let mut file = tempfile::NamedTempFile::new_in(if parent.as_os_str().is_empty() {

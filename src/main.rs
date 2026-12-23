@@ -18,6 +18,7 @@ mod graphs;
 mod ingest;
 mod install;
 mod inventory;
+mod keyframes;
 mod locations;
 mod npc;
 mod package;

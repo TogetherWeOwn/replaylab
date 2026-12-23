@@ -253,6 +253,7 @@ fn export(game: &Path, tool: &Path, asset: &Asset, library: &Library, dir: &Path
             .filter(|l| !l.trim().is_empty() && !l.starts_with("--- Wrote "))
             .map(str::to_owned),
     );
+    warnings.sort_unstable();
     describe(asset, library, dir, warnings, game, tool)
 }
 struct Ready {
@@ -464,7 +465,6 @@ pub(crate) struct Evidence {
     pub record: PathBuf,
     pub layout: Layout,
     pub glb: PathBuf,
-    pub lengths: Map<String, f32>,
     pub graphs: Vec<String>,
     pub skeletons: Vec<String>,
     pub digest: String,
@@ -488,11 +488,6 @@ pub(crate) fn recorded(
             id,
             Evidence {
                 glb: root.join(&model.id).join("data").join(&model.glb),
-                lengths: model
-                    .animations
-                    .into_iter()
-                    .map(|(name, data)| (name, data.end_seconds))
-                    .collect(),
                 graphs: model.graphs,
                 skeletons: model.skeletons,
                 digest: model

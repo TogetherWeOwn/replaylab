@@ -13,8 +13,9 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 const ANIMATION: &str = "animation.json";
+const TRACKS: &str = "tracks.bin";
 const LEDGER: &str = "entries.jsonl";
 const GRAPHS: &str = "graphs.json";
 const REPORT: &str = "content.json";
@@ -122,6 +123,8 @@ pub(crate) struct Summary {
     pub ledger_sha256: String,
     pub graph_sha256: String,
     pub animation_sha256: String,
+    pub tracks_sha256: String,
+    pub packed_clips: usize,
     pub clips: usize,
     pub additive: usize,
     pub skeletons: usize,
@@ -168,6 +171,8 @@ fn scan(root: &Path, source: &Source, installation: Installation, dir: &Path) ->
         ledger_sha256: String::new(),
         graph_sha256: String::new(),
         animation_sha256: String::new(),
+        tracks_sha256: String::new(),
+        packed_clips: 0,
         clips: 0,
         additive: 0,
         skeletons: 0,
@@ -294,7 +299,18 @@ fn scan(root: &Path, source: &Source, installation: Installation, dir: &Path) ->
     let path = dir.join(GRAPHS);
     fs::write(&path, serde_json::to_vec(&graphs)?)?;
     summary.graph_sha256 = install::sha(&path)?;
-    let animation = Animation::load(&root.join("citadel"), &clips, &skeletons)?;
+    let tracks = dir.join(TRACKS);
+    let animation = Animation::load(&root.join("citadel"), &clips, &skeletons, &tracks)?;
+    summary.packed_clips = animation
+        .clips
+        .values()
+        .filter(|c| matches!(c.tracks, Some(crate::animation::TrackRecord::Packed { .. })))
+        .count();
+    ensure!(
+        summary.packed_clips > 0,
+        "No readable source animation tracks"
+    );
+    summary.tracks_sha256 = install::sha(&tracks)?;
     summary.clips = animation.clips.len();
     summary.additive = animation.clips.values().filter(|c| c.additive).count();
     summary.skeletons = skeletons.len();
@@ -322,6 +338,9 @@ impl Index {
     pub(crate) fn animation(&self) -> Result<Animation> {
         read(&self.dir.join(ANIMATION))
     }
+    pub(crate) fn tracks(&self) -> PathBuf {
+        self.dir.join(TRACKS)
+    }
     pub(crate) fn graphs(&self) -> Result<Map<String, graphs::Graph>> {
         read(&self.dir.join(GRAPHS))
     }
@@ -340,7 +359,9 @@ fn validated(dir: &Path, source: &Source, installation: &Installation) -> Result
             && install::sha(&dir.join(LEDGER))? == summary.ledger_sha256
             && summary.graph_count > 0
             && install::sha(&dir.join(GRAPHS))? == summary.graph_sha256
-            && install::sha(&dir.join(ANIMATION))? == summary.animation_sha256,
+            && install::sha(&dir.join(ANIMATION))? == summary.animation_sha256
+            && (1..=summary.clips).contains(&summary.packed_clips)
+            && install::sha(&dir.join(TRACKS))? == summary.tracks_sha256,
         "stale or damaged inventory"
     );
     Ok(summary)
@@ -388,6 +409,7 @@ pub(crate) fn prepare(home: &Path, game: &Path, source: &Source, verify: bool) -
             && existing.ledger_sha256 == summary.ledger_sha256
             && existing.graph_sha256 == summary.graph_sha256
             && existing.animation_sha256 == summary.animation_sha256
+            && existing.tracks_sha256 == summary.tracks_sha256
             && existing.installation == summary.installation
         {
             return Ok(Index {
@@ -415,6 +437,7 @@ pub(crate) fn run(home: &Path, verify: bool) -> Result<()> {
         "files":s.entries,"compiled":s.compiled,"references":s.references,"unresolved":s.unresolved.len(),
         "graph_count":s.graph_count,"nodes":s.node_count,"resource_slots":s.resource_slots,
         "clips":s.clips,"additive":s.additive,"bones":s.bones,"skeletons":s.skeletons,"masks":s.masks,"animation":index.dir.join(ANIMATION),
+        "packed_clips":s.packed_clips, "tracks":index.tracks(),
         "inventory":index.dir.join(REPORT),"entries":index.dir.join(LEDGER),"graphs":index.dir.join(GRAPHS)})
     );
     Ok(())

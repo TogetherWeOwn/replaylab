@@ -14,7 +14,7 @@ pub(crate) struct Sample {
     pub task: usize,
     slot: usize,
     pub clip: String,
-    phase_u16: u16,
+    pub phase_u16: u16,
     pub phase: f32,
     pub seconds: f32,
 }
@@ -33,7 +33,7 @@ struct MaskOp {
 #[derive(Serialize, Debug)]
 pub(crate) struct Blend {
     pub task: usize,
-    weight_u8: u8,
+    pub weight_u8: u8,
     pub weight: f32,
     masks: Vec<MaskOp>,
 }
