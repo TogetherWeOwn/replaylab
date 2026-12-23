@@ -95,6 +95,27 @@ Each entry identifies the zero-based **view** in **views.json**, the camera and 
 
 **front_samples** is unknown if any selected actor could not be measured in this camera. An actor outside the inset with a verified empty footprint contributes zero samples. The clear sample centers describe a sparse grid. They cannot establish an object's precise outline. An empty review can still miss a participant absent from every camera's watch list. Never treat it as proof of a negative frame.
 
+### Pick free-camera views for capture
+
+Use the study made with **--align-poses --with-bystanders**. These commands create two independent proposals. Each needs a fresh output name.
+
+```powershell
+& $lab fight-queue .\fight-crowd .\views.json
+& $lab fight-queue .\fight-crowd .\edges.json --edges-only --per-zone 3 --min-gap 128 --pause-after 2
+```
+
+The first requests one encounter in each of 13 zones. Zones 0 through 8 form a three-by-three grid in reading order. Zones 9 through 12 cover the left, right, top and bottom edges of the HUD-free crop. An edge request needs the neutral mesh to cross that side, the clipped mesh to touch it and a front sample in the outermost four-pixel column or row. The second command requests up to three encounters per edge.
+
+Both participants need a positive sample count in front of the measured actors. Each row lists **held_peers**, **additional_actors** and **uncertain_map_samples**. Held peers make the depth comparison partial. A positive sample count can still come from a small fragment or an actor hidden by effects. The queue is for inspection and cannot certify a label.
+
+Each pass takes at most one view per zone, starting with the zones with fewer distinct ticks available. It favors less represented neutral classes, then complete depth comparisons, fewer additional actors, clearer map evidence, fewer bystanders and stronger support for the smaller participant. Ties use the original view index. Requests are sorted by tick. Check **zones** for shortfalls. A sparse recording may leave some zones empty.
+
+**--per-zone** accepts 1 through 32. **--min-gap** defaults to one tick and applies to the study ticks, including any you pass to **--exclude-ticks** as a comma-separated list. For example, to keep a second queue away from a first one, add the first queue's **rows[].comparison.tick** values to the exclusions.
+
+**--pause-after** adds 0 through 128 ticks to both requested clocks. It defaults to zero. The example tests a two-tick delay seen on selected recordings. **comparison** retains the original actor IDs, view and clocks. Verify the actual paused ticks and camera position before evaluating the frame.
+
+The queue contains numeric free-camera requests and a digest of the study. It works with **readout** and **sequence** on a matching installed build. Creating it sends no game input. Use a paused recording with the correct match number. Keep HUD and player-perspective frames out of the dataset.
+
 ## Inspect a recording
 
 Use a verified recording for the same client. Supply both the entity index and the serial, as the same index may be reused during a match. Keep a fresh output path for each report. These examples use match 159057119 from client 6938.

@@ -6,6 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
 
+#[path = "fight_queue.rs"]
+pub(crate) mod queue;
+
 #[derive(Deserialize)]
 struct Motion {
     schema: u32,
@@ -34,12 +37,16 @@ struct Sample {
 struct Projection {
     camera: pose::Camera,
     hold: Option<String>,
+    unbounded_xyxy: Option<[f64; 4]>,
+    inset_xyxy_in_source: Option<[f64; 4]>,
+    measured_actor_sightlines: Option<Peers>,
     map_sightlines: Option<World>,
     actor_sightlines: Option<Peers>,
 }
 
 #[derive(Deserialize)]
 struct World {
+    step_px: Option<u32>,
     covered_samples: u32,
     blocked_samples: u32,
     uncertain_samples: u32,
@@ -54,6 +61,7 @@ struct Peers {
     nearer_actor_samples: Option<u32>,
     tied_samples: Option<u32>,
     front_samples: Option<u32>,
+    front_centers_xyxy_in_source: Option<[u32; 4]>,
 }
 
 impl Peers {
@@ -216,6 +224,10 @@ fn additions(views: &[FightView], motion: &Motion, plan: &pose::Request) -> Resu
 }
 
 pub(super) fn summarize(views: &[FightView], study: &Value, dir: &Path) -> Result<Value> {
+    Ok(validated(views, study, dir)?.1)
+}
+
+fn validated(views: &[FightView], study: &Value, dir: &Path) -> Result<(Motion, Value)> {
     ensure!(
         study["schema"] == 3
             && study["selection"] == "pair_and_eligible_bystanders"
@@ -242,10 +254,15 @@ pub(super) fn summarize(views: &[FightView], study: &Value, dir: &Path) -> Resul
             && read::<Value>(&dir.join("plan.json"))? == json!(plan),
         "Study, plan and motion inputs disagree"
     );
-    additions(views, &motion, &plan)
+    let cross_view = additions(views, &motion, &plan)?;
+    Ok((motion, cross_view))
 }
 
 pub(crate) fn run(dir: &Path, out: &Path) -> Result<()> {
+    publish(dir, out, None)
+}
+
+fn publish(dir: &Path, out: &Path, queue: Option<&queue::Options>) -> Result<()> {
     ensure!(!out.exists(), "Choose a new report");
     let summary = dir.join("study.json");
     let digest = install::sha(&summary)?;
@@ -262,14 +279,22 @@ pub(crate) fn run(dir: &Path, out: &Path) -> Result<()> {
     };
     verify()?;
     let views: Vec<FightView> = read(&dir.join("views.json"))?;
-    let review = summarize(&views, &study, dir)?;
+    let (motion, review) = validated(&views, &study, dir)?;
     if let Some(first) = study.get("cross_view") {
         ensure!(first == &review, "Review changed");
     }
-    let result = json!({
-        "schema":1,"match_id":study["match_id"],"demo":study["demo"],"study_sha256":digest,
-        "labels_produced":0,"cross_view":review
-    });
+    let (result, message) = if let Some(q) = queue {
+        let plan = q.select(&motion, &views, &review, &study, &digest)?;
+        let message = json!({"queue":out, "selected":plan["selected"],"zones":plan["zones"]});
+        (plan, message)
+    } else {
+        let result = json!({
+            "schema":1,"match_id":study["match_id"],"demo":study["demo"],"study_sha256":digest,
+            "labels_produced":0,"cross_view":review
+        });
+        let message = json!({"report":out,"views_with_additions":review["views_with_additions"],"additional_projections":review["additional_projections"]});
+        (result, message)
+    };
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -279,10 +304,7 @@ pub(crate) fn run(dir: &Path, out: &Path) -> Result<()> {
     tmp.as_file().sync_all()?;
     verify()?;
     tmp.persist_noclobber(out)?;
-    println!(
-        "{}",
-        json!({"report":out,"views_with_additions":review["views_with_additions"],"additional_projections":review["additional_projections"]})
-    );
+    println!("{message}");
     Ok(())
 }
 

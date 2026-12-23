@@ -115,6 +115,8 @@ enum Action {
         study: PathBuf,
         out: PathBuf,
     },
+    /// Select a balanced, numeric free-camera queue from a saved fight study.
+    FightQueue(plan::fights::review::queue::Options),
     /// Find and measure both participants in neutral counterattacks from one verified demo.
     FightStudy {
         match_id: u32,
@@ -601,6 +603,7 @@ fn main() -> Result<()> {
         ),
         Action::Combat { match_id, out } => replay::combat::run(&dir, match_id, &out)?,
         Action::FightReview { study, out } => plan::fights::review::run(&study, &out)?,
+        Action::FightQueue(options) => options.run()?,
         Action::FightStudy {
             match_id,
             out,
