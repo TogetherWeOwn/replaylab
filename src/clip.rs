@@ -475,16 +475,62 @@ fn measure_glb(glb: gltf::Gltf, clip: &str, seconds: f32) -> Result<Measurement>
 }
 
 pub(crate) enum Step<'a> {
-    Clip { clip: &'a str, seconds: f32 },
-    Delta { clip: &'a str, seconds: f32 },
-    Blend { from: usize, to: usize, weight: f32 },
-    Add { from: usize, to: usize, weight: f32 },
+    Clip {
+        clip: &'a str,
+        seconds: f32,
+    },
+    Delta {
+        clip: &'a str,
+        seconds: f32,
+    },
+    Blend {
+        from: usize,
+        to: usize,
+        weight: f32,
+    },
+    Add {
+        from: usize,
+        to: usize,
+        weight: f32,
+    },
+    Follow {
+        from: usize,
+        driven: &'a str,
+        reference: &'a str,
+    },
+}
+
+struct Follow {
+    driven: usize,
+    parent: usize,
+    reference: usize,
+}
+
+impl Follow {
+    fn local(&self, globals: &[Option<DMat4>]) -> Result<DMat4> {
+        let valid = |m: DMat4| {
+            let det = m.determinant();
+            m.is_finite() && det.is_finite() && det != 0.
+        };
+        let parent = globals[self.parent].context("Unplaced follow parent")?;
+        let reference = globals[self.reference].context("Unplaced follow reference")?;
+        let driven = globals[self.driven].context("Unplaced follow bone")?;
+        ensure!(
+            valid(parent) && valid(reference) && valid(driven),
+            "Invalid follow frame"
+        );
+        // The shared scene transform cancels when converting back to parent space.
+        let local = parent.inverse() * reference;
+        ensure!(valid(local), "Invalid local follow transform");
+        Ok(local)
+    }
 }
 
 pub(crate) struct Sampler {
     glb: gltf::Gltf,
     buffers: [Vec<u8>; 1],
     rest: Vec<Option<DMat4>>,
+    parents: Vec<Option<usize>>,
     scene_index: usize,
 }
 
@@ -517,12 +563,48 @@ impl Sampler {
         };
         let scene_index = scene.index();
         let rest = skinning::globals(&scene, glb.nodes().len())?;
+        let mut parents = vec![None; rest.len()];
+        for node in glb.nodes().filter(|n| rest[n.index()].is_some()) {
+            for child in node.children() {
+                parents[child.index()] = Some(node.index());
+            }
+        }
         Ok(Self {
             glb,
             buffers,
             rest,
+            parents,
             scene_index,
         })
+    }
+
+    fn follow(&self, driven: &str, reference: &str) -> Result<Follow> {
+        let resolve = |name: &str| -> Result<usize> {
+            ensure!(!name.is_empty(), "Empty follow bone name");
+            let mut nodes = self.glb.nodes().filter(|n| n.name() == Some(name));
+            let index = nodes.next().context("Missing follow bone")?.index();
+            ensure!(nodes.next().is_none(), "Ambiguous follow bone");
+            ensure!(self.rest[index].is_some(), "Follow bone outside scene");
+            Ok(index)
+        };
+        let driven = resolve(driven)?;
+        let reference = resolve(reference)?;
+        let mut ancestor = Some(reference);
+        while let Some(index) = ancestor {
+            ensure!(index != driven, "Follow reference depends on driven bone");
+            ancestor = self.parents[index];
+        }
+        let follow = Follow {
+            driven,
+            parent: self.parents[driven].context("Missing follow parent")?,
+            reference,
+        };
+        follow.local(&self.rest)?;
+        Ok(follow)
+    }
+
+    pub(crate) fn supports_follow(&self, driven: &str, reference: &str) -> bool {
+        self.follow(driven, reference).is_ok()
     }
 
     pub(crate) fn evaluate(
@@ -542,8 +624,22 @@ impl Sampler {
             .context("Scene is missing")?;
         let mut outputs: Vec<Pose> = Vec::with_capacity(steps.len());
         let mut time = None;
+        let mut follow = None;
         for step in steps {
             let pose = match *step {
+                Step::Follow {
+                    from,
+                    driven,
+                    reference,
+                } => {
+                    ensure!(outputs.len() + 1 == steps.len(), "Follow must be final");
+                    ensure!(
+                        outputs.len().checked_sub(1) == Some(from),
+                        "Follow requires the preceding pose"
+                    );
+                    follow = Some(self.follow(driven, reference)?);
+                    break;
+                }
                 Step::Clip { clip, seconds } | Step::Delta { clip, seconds } => {
                     let space = if matches!(step, Step::Delta { .. }) {
                         Space::Delta
@@ -603,7 +699,7 @@ impl Sampler {
         let pose = outputs.pop().context("No animation steps")?;
         ensure!(pose.space == Space::Base, "Cannot skin a delta pose");
         let tracks = pose.channels;
-        let locals = glb
+        let mut locals = glb
             .nodes()
             .zip(&tracks)
             .map(|(node, tracks)| {
@@ -613,7 +709,11 @@ impl Sampler {
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
-        let posed = skinning::globals_with(&scene, count, &locals)?;
+        let mut posed = skinning::globals_with(&scene, count, &locals)?;
+        if let Some(follow) = follow {
+            locals[follow.driven] = Some(follow.local(&posed)?);
+            posed = skinning::globals_with(&scene, count, &locals)?;
+        }
         let mut joints = BTreeSet::new();
         let mut meshes = Vec::new();
         for node in glb.nodes().filter(|node| rest[node.index()].is_some()) {
@@ -747,10 +847,177 @@ mod tests {
         (doc, data)
     }
 
-    fn run(doc: &Value, data: &[u8], seconds: f32) -> Result<Measurement> {
+    fn fixture_glb(doc: &Value, data: &[u8]) -> Result<gltf::Gltf> {
         let mut glb = gltf::Gltf::from_slice(&serde_json::to_vec(doc)?)?;
         glb.blob = Some(data.to_vec());
-        measure_glb(glb, "test", seconds)
+        Ok(glb)
+    }
+
+    fn run(doc: &Value, data: &[u8], seconds: f32) -> Result<Measurement> {
+        measure_glb(fixture_glb(doc, data)?, "test", seconds)
+    }
+
+    fn follow_fixture() -> (Value, Vec<u8>) {
+        let (mut doc, data) = fixture();
+        let c = std::f32::consts::FRAC_1_SQRT_2;
+        doc["scenes"][0]["nodes"] = json!([5]);
+        doc["nodes"][0] = json!({
+            "name":"parent","children":[1],"scale":[2,1,3],
+            "rotation":[0,0.38268343,0,0.92387953]
+        });
+        doc["nodes"][1]["name"] = json!("driven");
+        doc["nodes"][1]["children"] = json!([3]);
+        doc["nodes"][3]["name"] = json!("child");
+        doc["nodes"].as_array_mut().unwrap().extend([
+            json!({"name":"reference","translation":[4,5,6]}),
+            json!({"children":[0,2,4],"translation":[10,20,30],"rotation":[c,0,0,c]}),
+            json!({"name":"outside"}),
+        ]);
+        doc["skins"][0]["joints"] = json!([1, 3, 4]);
+        for i in [1, 2] {
+            doc["animations"][0]["channels"][i]["target"]["node"] = json!(4);
+        }
+        (doc, data)
+    }
+
+    fn add_morph_track(doc: &mut Value) {
+        doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":0}]);
+        doc["animations"][0]["samplers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"input":3,"output":6}));
+        doc["animations"][0]["channels"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"sampler":3,"target":{"node":2,"path":"weights"}}));
+    }
+
+    #[test]
+    fn follows_the_sampled_full_frame_and_preserves_descendants_and_morphs() -> Result<()> {
+        let (mut doc, data) = follow_fixture();
+        add_morph_track(&mut doc);
+        let sampler = Sampler::new(fixture_glb(&doc, &data)?)?;
+        assert!(sampler.supports_follow("driven", "reference"));
+        let steps = [
+            Step::Clip {
+                clip: "test",
+                seconds: 2.,
+            },
+            Step::Follow {
+                from: 0,
+                driven: "driven",
+                reference: "reference",
+            },
+        ];
+        let result = sampler.evaluate(&steps, None, true, None)?;
+        assert_eq!((result.touched_nodes, result.touched_joints), (4, 2));
+        // The scene rotates 90 degrees about X, the sampled reference 90 about Z.
+        let expected = DMat4::from_cols_array_2d(&[
+            [0., 0., 2., 0.],
+            [-2., 0., 0., 0.],
+            [0., -2., 0., 0.],
+            [14., 14., 35., 1.],
+        ]);
+        for joint in [&result.joints[0], &result.joints[2]] {
+            let frame = DMat4::from_cols_array_2d(&joint.world_columns);
+            assert!(frame.abs_diff_eq(expected, 1e-5), "{frame:?}");
+        }
+        let child = DMat4::from_cols_array_2d(&result.joints[1].world_columns);
+        for (point, expected) in [
+            (child.w_axis.truncate(), [14., 8., 35.]),
+            (DVec3::from(result.meshes[0].aabb_min), [14., 14., 40.]),
+            (DVec3::from(result.meshes[1].aabb_min), [14., 8., 37.]),
+        ] {
+            assert!(point.abs_diff_eq(DVec3::from(expected), 1e-5), "{point:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_missing_ambiguous_unplaced_and_dependent_follow_bones() -> Result<()> {
+        let (mut doc, data) = follow_fixture();
+        doc["nodes"][2]["name"] = json!("duplicate");
+        doc["nodes"][5]["name"] = json!("duplicate");
+        let sampler = Sampler::new(fixture_glb(&doc, &data)?)?;
+        assert!(sampler.supports_follow("driven", "parent"));
+        for (driven, reference) in [
+            ("missing", "reference"),
+            ("driven", "missing"),
+            ("duplicate", "reference"),
+            ("driven", "duplicate"),
+            ("outside", "reference"),
+            ("driven", "outside"),
+            ("driven", "driven"),
+            ("driven", "child"),
+            ("parent", "child"),
+        ] {
+            assert!(!sampler.supports_follow(driven, reference));
+            let steps = [
+                Step::Clip {
+                    clip: "test",
+                    seconds: 0.,
+                },
+                Step::Follow {
+                    from: 0,
+                    driven,
+                    reference,
+                },
+            ];
+            assert!(sampler.evaluate(&steps, None, false, None).is_err());
+        }
+        doc["scenes"][0]["nodes"] = json!([0, 2, 4]);
+        let roots = Sampler::new(fixture_glb(&doc, &data)?)?;
+        assert!(!roots.supports_follow("parent", "reference"));
+        Ok(())
+    }
+
+    #[test]
+    fn follow_requires_the_final_base_pose_and_valid_frames() -> Result<()> {
+        let (mut doc, mut data) = follow_fixture();
+        doc["animations"][0]["channels"][2]["target"]["node"] = json!(0);
+        doc["animations"].as_array_mut().unwrap().push(json!({
+            "name":"shift","samplers":[{"input":3,"output":4}],
+            "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]
+        }));
+        let sampler = Sampler::new(fixture_glb(&doc, &data)?)?;
+        let base = || Step::Clip {
+            clip: "test",
+            seconds: 2.,
+        };
+        let follow = |from| Step::Follow {
+            from,
+            driven: "driven",
+            reference: "reference",
+        };
+        let delta = Step::Delta {
+            clip: "shift",
+            seconds: 0.,
+        };
+        let invalid = |steps: &[Step<'_>]| sampler.evaluate(steps, None, false, None).is_err();
+        assert!(!invalid(&[base(), base(), follow(1)]));
+        assert!(invalid(&[follow(0)]));
+        assert!(invalid(&[base(), follow(0), base()]));
+        assert!(invalid(&[base(), base(), follow(0)]));
+        assert!(invalid(&[base(), follow(usize::MAX)]));
+        assert!(invalid(&[delta, follow(0)]));
+
+        for node in [0, 1, 4] {
+            let mut bad = doc.clone();
+            bad["nodes"][node]["scale"] = json!([1, 0, 1]);
+            let singular = Sampler::new(fixture_glb(&bad, &data)?)?;
+            assert!(!singular.supports_follow("driven", "reference"));
+        }
+        for value in [0_f32, f32::NAN] {
+            data[104..108].copy_from_slice(&value.to_le_bytes());
+            let sampled = Sampler::new(fixture_glb(&doc, &data)?)?;
+            assert!(sampled.supports_follow("driven", "reference"));
+            assert!(
+                sampled
+                    .evaluate(&[base(), follow(0)], None, false, None)
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     fn layers() -> Result<Sampler> {
@@ -939,17 +1206,9 @@ mod tests {
     #[test]
     fn samples_morph_weights_before_joint_skinning() -> Result<()> {
         let (mut doc, data) = fixture();
-        doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":0}]);
+        add_morph_track(&mut doc);
         doc["meshes"][0]["weights"] = json!([0.75]);
         doc["nodes"][2]["weights"] = json!([0.25]);
-        doc["animations"][0]["samplers"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"input":3,"output":6}));
-        doc["animations"][0]["channels"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"sampler":3,"target":{"node":2,"path":"weights"}}));
         let begin = run(&doc, &data, 0.)?;
         assert_eq!(begin.meshes[0].aabb_min, [4.5, 0., 0.]);
         assert_eq!(begin.meshes[0].max_vertex_displacement, 0.25);

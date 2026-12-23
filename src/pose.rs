@@ -155,6 +155,25 @@ fn steps<'a>(
                     clip::Step::Blend { from, to, weight }
                 }
             }
+            11 => {
+                let f = data
+                    .follows
+                    .iter()
+                    .find(|f| f.task == i)
+                    .ok_or("missing_follow")?;
+                let [input] = t.inputs.as_slice() else {
+                    return Err("unknown_follow");
+                };
+                let from = usize::from(*input);
+                if f.mode != 0 || i + 1 != tasks.len() || from + 1 != i {
+                    return Err("unsupported_follow");
+                }
+                clip::Step::Follow {
+                    from,
+                    driven: &f.driven,
+                    reference: &f.reference,
+                }
+            }
             _ => return Err("unsupported_pose_modifier"),
         };
         plan.push(next);
@@ -211,6 +230,14 @@ fn measure_rows(
                     sampler = Some(clip::Sampler::open(&model.glb)?);
                 }
                 let sampler = sampler.as_ref().unwrap();
+                if let Some(clip::Step::Follow {
+                    driven, reference, ..
+                }) = plan.last()
+                    && !sampler.supports_follow(driven, reference)
+                {
+                    row.measurement_hold = Some("unresolved_follow_bones");
+                    continue;
+                }
                 let selected = row.lod0_mesh_indices.as_deref();
                 let mut hold = None;
                 let mut views =

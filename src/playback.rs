@@ -56,9 +56,19 @@ impl Blend {
 }
 
 #[derive(Serialize, Debug)]
+pub(crate) struct Follow {
+    pub task: usize,
+    pub driven: String,
+    pub reference: String,
+    pub mode: u8,
+}
+
+#[derive(Serialize, Debug)]
 pub(crate) struct Playback {
     pub samples: Vec<Sample>,
     pub blends: Vec<Blend>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub follows: Vec<Follow>,
     task_bit_offsets: Vec<usize>,
     bits_consumed: usize,
 }
@@ -143,11 +153,6 @@ fn skip_modifier(kind: u8, bits: &mut Bits<'_>, bones: usize) -> Option<()> {
             let n = usize::from(bits.take(3)?);
             bits.skip(8 * n + 64)?;
         }
-        11 => {
-            index(bits, bones)?;
-            index(bits, bones)?;
-            bits.skip(2)?;
-        }
         _ => return None,
     }
     Some(())
@@ -170,6 +175,7 @@ pub(crate) fn decode(
     };
     let mut samples = Vec::new();
     let mut blends = Vec::new();
+    let mut follows = Vec::new();
     let mut task_bit_offsets = Vec::with_capacity(tasks.len());
     for (task, entry) in tasks.iter().enumerate() {
         task_bit_offsets.push(bits.offset);
@@ -202,6 +208,16 @@ pub(crate) fn decode(
                     masks,
                 });
             }
+            11 => {
+                let driven = index(&mut bits, rig.names.len())?;
+                let reference = index(&mut bits, rig.names.len())?;
+                follows.push(Follow {
+                    task,
+                    driven: rig.names[driven].clone(),
+                    reference: rig.names[reference].clone(),
+                    mode: bits.take(2)?,
+                });
+            }
             k => skip_modifier(k, &mut bits, rig.names.len())?,
         }
     }
@@ -209,6 +225,7 @@ pub(crate) fn decode(
     Some(Playback {
         samples,
         blends,
+        follows,
         task_bit_offsets,
         bits_consumed: bits.offset,
     })
@@ -242,6 +259,43 @@ mod tests {
         assert!(!supported(6938, None));
         assert!(!supported(6938, Some("unknown")));
     }
+    #[test]
+    fn reads_follow_endpoints_in_order_and_checks_both_indices() {
+        let mut anim = animations();
+        anim.skeletons
+            .get_mut("actor")
+            .unwrap()
+            .names
+            .extend(["hand".into(), "gear".into()]);
+        let tasks = [
+            Task {
+                kind: 1,
+                inputs: vec![],
+            },
+            Task {
+                kind: 11,
+                inputs: vec![0],
+            },
+        ];
+        let packet = |a: u32, b: u32, m: u32| ((a | b << 2 | m << 4) << 17).to_le_bytes();
+        let d = decode(&tasks, &packet(2, 1, 2), &["a"], "actor", &anim).unwrap();
+        let f = &d.follows[0];
+        assert_eq!(
+            (
+                f.task,
+                f.driven.as_str(),
+                f.reference.as_str(),
+                f.mode,
+                d.bits_consumed
+            ),
+            (1, "gear", "hand", 2, 23)
+        );
+        for bytes in [packet(3, 0, 0), packet(1, 3, 0)] {
+            assert!(decode(&tasks, &bytes, &["a"], "actor", &anim).is_none());
+        }
+        assert!(decode(&tasks, &packet(2, 1, 0)[..2], &["a"], "actor", &anim).is_none());
+    }
+
     #[test]
     fn resolves_two_samples_and_an_unmasked_weight() {
         let anim = animations();
