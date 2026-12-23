@@ -153,7 +153,7 @@ fn snapshot(x: &Entity, tick: u32, net: u32) -> Result<Snapshot> {
     })
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
     pub entity: u32,

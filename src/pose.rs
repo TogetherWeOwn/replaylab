@@ -10,7 +10,8 @@ use std::{
 };
 #[path = "placement.rs"]
 mod placement;
-use placement::{Camera, Projection, Views};
+pub(crate) use placement::Camera;
+use placement::{Projection, Views};
 
 #[derive(Deserialize)]
 struct Receipt {
@@ -19,7 +20,7 @@ struct Receipt {
     sha256: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub match_id: u32,
@@ -285,7 +286,29 @@ fn measure_rows(
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct Counts {
+    snapshots: usize,
+    model_graph_pairs: usize,
+    measured_samples: usize,
+}
+
 pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -> Result<()> {
+    let counts = analyze(home, request, out, measure, None)?;
+    println!(
+        "{}",
+        serde_json::json!({"report":out,"snapshots":counts.snapshots,"model_graph_pairs":counts.model_graph_pairs,"measured_samples":counts.measured_samples})
+    );
+    Ok(())
+}
+
+pub(crate) fn analyze(
+    home: &Path,
+    request: Request,
+    out: &Path,
+    measure: bool,
+    expected: Option<(&install::Source, &str)>,
+) -> Result<Counts> {
     ensure!(!out.exists(), "Choose a new report");
     ensure!(
         measure || request.cameras.is_empty(),
@@ -300,6 +323,12 @@ pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -
     let receipt: Receipt = read(&dir.join("verified.json"))?;
     let demo = dir.join(format!("{mid}.dem"));
     let (game, source) = install::identity()?;
+    if let Some((build, digest)) = expected {
+        ensure!(
+            build == &source && digest == receipt.sha256,
+            "Study inputs changed"
+        );
+    }
     ensure!(
         receipt.match_id == mid
             && receipt.client == source.client
@@ -489,11 +518,11 @@ pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -
     drop(writer);
     file.as_file().sync_all()?;
     file.persist_noclobber(out)?;
-    println!(
-        "{}",
-        serde_json::json!({"report":out,"snapshots":rows.len(),"model_graph_pairs":assets.len(),"measured_samples":measured_samples})
-    );
-    Ok(())
+    Ok(Counts {
+        snapshots: rows.len(),
+        model_graph_pairs: assets.len(),
+        measured_samples,
+    })
 }
 
 fn matching<'a>(paths: &'a Set<String>, ext: &str) -> Vec<&'a String> {

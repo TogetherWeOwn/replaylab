@@ -103,6 +103,15 @@ enum Action {
         match_id: u32,
         out: PathBuf,
     },
+    /// Find and measure both participants in neutral counterattacks from one verified demo.
+    FightStudy {
+        match_id: u32,
+        /// A new output directory for the evidence and numerical results.
+        out: PathBuf,
+        /// Sample this many ticks before each counterattack, no earlier than the hero's shot.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=128))]
+        lead_ticks: u32,
+    },
     /// Find offline free-camera views of neutral counterattacks.
     Fights {
         /// Re-evaluate only an existing offline poses-MATCH.json against the same saved inputs.
@@ -381,6 +390,11 @@ fn main() -> Result<()> {
             serde_json::to_string(&dataset::filter(&classes, &exclude)?)?
         ),
         Action::Combat { match_id, out } => replay::combat::run(&dir, match_id, &out)?,
+        Action::FightStudy {
+            match_id,
+            out,
+            lead_ticks,
+        } => plan::fights::study(&dir, match_id, &out, lead_ticks)?,
         Action::Fights {
             index,
             pairs,

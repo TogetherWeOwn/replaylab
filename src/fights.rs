@@ -1,12 +1,9 @@
 //! Candidate camera poses for offline study. No game input or labels.
 use super::*;
+use crate::replay::combat::{self, Exchange, Handle};
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize)]
-struct Handle {
-    id: u32,
-    serial: u32,
-}
 impl Handle {
     fn resolve<'a>(&self, f: &'a Frame) -> Option<&'a Actor> {
         f.actors.iter().find(|x| {
@@ -17,15 +14,55 @@ impl Handle {
         })
     }
 }
-#[derive(Deserialize)]
-struct Exchange {
-    #[serde(rename = "match")]
-    mid: u32,
-    kind: String,
-    hero: Handle,
-    unit: Handle,
-    shot: u32,
-    retaliation: u32,
+#[derive(Serialize)]
+struct FightView {
+    zone: usize,
+    class: String,
+    #[serde(flatten)]
+    camera: pose::Camera,
+    hero_shot: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retaliation: Option<u32>,
+    hero: [u32; 2],
+    unit: [u32; 2],
+    neutral_xy: [f32; 2],
+    hero_xy: [f32; 2],
+    rays: [usize; 2],
+    depth: f32,
+    other_candidates: usize,
+}
+
+fn earlier_tick(shot: u32, retaliation: u32, lead: u32) -> Option<u32> {
+    if !(1..=128).contains(&retaliation.checked_sub(shot)?) {
+        return None;
+    }
+    retaliation.checked_sub(lead).filter(|t| *t >= shot)
+}
+
+fn request(mid: u32, views: &[FightView]) -> pose::Request {
+    let mut by_actor = BTreeMap::<_, BTreeSet<u32>>::new();
+    let mut cameras = vec![];
+    for v in views {
+        for actor in [v.unit, v.hero] {
+            by_actor.entry(actor).or_default().insert(v.camera.tick);
+        }
+        if !cameras.contains(&v.camera) {
+            cameras.push(v.camera);
+        }
+    }
+    pose::Request {
+        match_id: mid,
+        actors: by_actor
+            .into_iter()
+            .map(|([entity, serial], ticks)| replay::motion::Selection {
+                entity,
+                serial,
+                ticks: ticks.into_iter().collect(),
+            })
+            .collect(),
+        cameras,
+        map_sightlines: true,
+    }
 }
 
 fn eye_for(center: Vec3, angles: [f32; 2], depth: f32, pixel: [f32; 2]) -> [f32; 3] {
@@ -130,35 +167,56 @@ pub fn run(
         idx.client == source_build.client && idx.demo == install::sha(&dem)?,
         "Stale index"
     );
-    let play = idx.play.context("No active period")?;
     let map = Map::open(&cache)?;
     let area = viewport::HudView::InsetClear.viewport([2560, 1440])?;
-    let targets = zones(area);
     let exchange: Vec<Exchange> = read(pairs)?;
+    let (eligible, views) = candidates(&idx, &exchange, &map, area, 0)?;
+    let report = json!({"purpose":"Offline candidates only. No visual verification, commands, labels or game input.","match":idx.match_id,"demo":idx.demo,"index":install::sha(&source)?,"pairs":install::sha(pairs)?,"build":source_build.build,"reference":reference,"viewport":area,"eligible":eligible,"views":views});
+    let mut tmp = tempfile::NamedTempFile::new_in(out.parent().context("Missing parent")?)?;
+    serde_json::to_writer_pretty(&mut tmp, &report)?;
+    tmp.persist_noclobber(out)?;
+    println!("{} poses across {eligible} exchanges", views.len());
+    Ok(())
+}
+
+fn candidates(
+    idx: &Index,
+    exchange: &[Exchange],
+    map: &Map,
+    area: Viewport,
+    lead: u32,
+) -> Result<(usize, Vec<FightView>)> {
+    let play = idx.play.context("No active period")?;
+    let targets = zones(area);
+    let frames: BTreeMap<_, _> = idx.frames.iter().map(|f| (f.tick, f)).collect();
+    ensure!(frames.len() == idx.frames.len(), "Duplicate recording tick");
     let mut views = vec![];
     let mut eligible = 0;
     for pair in exchange
         .iter()
         .filter(|x| x.mid == idx.match_id && npc::target(&x.kind))
     {
-        let Some(start) = idx.frames.iter().find(|f| f.tick == pair.shot) else {
+        let Some(tick) = earlier_tick(pair.shot, pair.retaliation, lead) else {
             continue;
         };
-        let Some(f) = idx.frames.iter().find(|f| f.tick == pair.retaliation) else {
+        let (Some(&start), Some(&end), Some(&f)) = (
+            frames.get(&pair.shot),
+            frames.get(&pair.retaliation),
+            frames.get(&tick),
+        ) else {
             continue;
         };
-        if !(1..=128).contains(&f.tick.saturating_sub(start.tick))
-            || ![start, f].iter().all(|fr| {
-                play.contains(fr.tick)
-                    && pair.hero.resolve(fr).is_some_and(Actor::living_hero)
-                    && pair.unit.resolve(fr).is_some_and(|x| {
-                        x.team == Some(4)
-                            && x.unit.as_ref().is_some_and(|u| {
-                                u.in_stream && u.class.as_deref() == Some(&pair.kind)
-                            })
-                    })
-            })
-        {
+        if ![start, f, end].iter().all(|fr| {
+            play.contains(fr.tick)
+                && fr.net.checked_sub(start.net) == Some(fr.tick - start.tick)
+                && pair.hero.resolve(fr).is_some_and(Actor::living_hero)
+                && pair.unit.resolve(fr).is_some_and(|x| {
+                    x.team == Some(4)
+                        && x.unit
+                            .as_ref()
+                            .is_some_and(|u| u.in_stream && u.class.as_deref() == Some(&pair.kind))
+                })
+        }) {
             continue;
         }
         eligible += 1;
@@ -191,7 +249,7 @@ pub fn run(
                 ];
                 // Only the two participants affect the score. Inspect the whole scene for the winning pose.
                 let pair_view = inspect_actors(
-                    &map,
+                    map,
                     [target, hero].into_iter(),
                     &recorded_view(pose),
                     target.entity,
@@ -221,29 +279,133 @@ pub fn run(
                 }
             }
             let pose = best?;
-            let scene = inspect_candidates(&map, f, pose, target.entity, area, false);
+            let scene = inspect_candidates(map, f, pose, target.entity, area, false);
             let n = scene.iter().find(|x| x.id == target.entity)?;
             let h = scene.iter().find(|x| x.id == hero.entity)?;
             let others = scene
                 .iter()
                 .filter(|x| x.clear > 0 && x.id != target.entity && x.id != hero.entity)
                 .count();
-            Some(json!({
-                "zone": zone, "class": pair.kind, "tick": f.tick, "hero_shot": start.tick,
-                "engine": f.net, "pose": pose, "hero": [hero.entity, hero.serial],
-                "unit": [target.entity, target.serial], "neutral_xy": [n.x,n.y],
-                "hero_xy": [h.x,h.y], "rays": [n.clear,h.clear], "depth": n.depth_m,
-                "other_candidates": others
-            }))
+            Some(FightView {
+                zone,
+                class: pair.kind.clone(),
+                hero_shot: start.tick,
+                camera: pose::Camera {
+                    tick: f.tick,
+                    engine: f.net,
+                    pose,
+                },
+                retaliation: (lead > 0).then_some(end.tick),
+                hero: [hero.entity, hero.serial],
+                unit: [target.entity, target.serial],
+                neutral_xy: [n.x, n.y],
+                hero_xy: [h.x, h.y],
+                rays: [n.clear, h.clear],
+                depth: n.depth_m,
+                other_candidates: others,
+            })
         };
         let chosen: Vec<_> = targets.par_iter().enumerate().map(choose).collect();
         views.extend(chosen.into_iter().flatten());
     }
     ensure!(!views.is_empty(), "No usable paired views");
-    let report = json!({"purpose":"Offline candidates only. No visual verification, commands, labels or game input.","match":idx.match_id,"demo":idx.demo,"index":install::sha(&source)?,"pairs":install::sha(pairs)?,"build":source_build.build,"reference":reference,"viewport":area,"eligible":eligible,"views":views});
-    let mut tmp = tempfile::NamedTempFile::new_in(out.parent().context("Missing parent")?)?;
-    serde_json::to_writer_pretty(&mut tmp, &report)?;
-    tmp.persist_noclobber(out)?;
-    println!("{} poses across {eligible} exchanges", views.len());
+    Ok((eligible, views))
+}
+
+pub(crate) fn study(home: &Path, mid: u32, out: &Path, lead: u32) -> Result<()> {
+    ensure!(!out.exists(), "Choose a new study directory");
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = tempfile::tempdir_in(parent)?;
+    let recordings = home.join("library").join(mid.to_string());
+    let demo = recordings.join(format!("{mid}.dem"));
+    ensure!(
+        demo.is_file() && recordings.join("verified.json").is_file(),
+        "Missing verified match {mid}"
+    );
+    let catalog = npc::Catalog::training(home)?;
+    let build = catalog.source.clone();
+    let events = combat::exchanges(home, mid)?;
+    ensure!(
+        events.client == build.client && install::identity()?.1 == build,
+        "Game changed during combat scan"
+    );
+    let ticks: BTreeSet<_> = events
+        .pairs
+        .iter()
+        .filter_map(|pair| {
+            let tick = earlier_tick(pair.shot, pair.retaliation, lead)?;
+            Some([pair.shot, tick, pair.retaliation])
+        })
+        .flatten()
+        .collect();
+    ensure!(
+        !ticks.is_empty(),
+        "No qualifying neutral exchanges at this lead time"
+    );
+    let area = viewport::HudView::InsetClear.viewport([2560, 1440])?;
+    let (eligible, views) = {
+        let temp = tempfile::tempdir_in(parent)?;
+        let src = temp.path().join("input");
+        replay::run_with_units(
+            &demo,
+            &src,
+            ticks.into_iter().collect(),
+            0,
+            build.client,
+            Some(catalog),
+        )?;
+        let idx: Index = read(&src.join("index.json"))?;
+        ensure!(
+            idx.match_id == mid && idx.demo == events.demo && idx.client == events.client,
+            "Recording changed before planning"
+        );
+        let map = Map::open(&install::active(home, &build)?)?;
+        candidates(&idx, &events.pairs, &map, area, lead)?
+    };
+    let plan = request(mid, &views);
+    let dir = stage.path();
+    write(&dir.join("exchanges.json"), &events.pairs)?;
+    write(&dir.join("views.json"), &views)?;
+    write(&dir.join("plan.json"), &plan)?;
+    let camera_count = plan.cameras.len();
+    let counts = pose::analyze(
+        home,
+        plan,
+        &dir.join("motion.json"),
+        true,
+        Some((&build, &events.demo)),
+    )?;
+    let mut files = BTreeMap::new();
+    for name in ["exchanges.json", "views.json", "plan.json", "motion.json"] {
+        files.insert(name, install::sha(&dir.join(name))?);
+    }
+    let summary = json!({
+        "schema":1,"match_id":mid,"demo":events.demo,"source":build,"lead_ticks":lead,
+        "eligible":eligible,"exchanges":events.pairs.len(),"views":views.len(),
+        "cameras":camera_count,"viewport":area,"counts":counts,"sha256":files,
+        "labels_produced":0,"note":"Numerical study of selected participants. Other actors and effects may hide them. No rendered image or label."
+    });
+    write(&dir.join("study.json"), &summary)?;
+    ensure!(!out.exists(), "Study destination changed");
+    std::fs::rename(stage.path(), out)?;
+    println!(
+        "{}",
+        json!({"study":out,"eligible":eligible,"cameras":camera_count,"counts":counts})
+    );
     Ok(())
+}
+
+#[test]
+fn lead_is_measured_from_the_response_and_cannot_precede_the_shot() {
+    assert_eq!(earlier_tick(100, 103, 0), Some(103));
+    assert_eq!(earlier_tick(100, 103, 1), Some(102));
+    assert_eq!(earlier_tick(100, 103, 3), Some(100));
+    assert_eq!(earlier_tick(100, 103, 4), None);
+    assert_eq!(earlier_tick(100, 99, 0), None);
+    assert_eq!(earlier_tick(100, 100, 0), None);
+    assert_eq!(earlier_tick(100, 229, 1), None);
+    assert_eq!(earlier_tick(0, 1, 2), None);
 }
