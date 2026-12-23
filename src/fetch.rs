@@ -354,7 +354,7 @@ fn write_receipt(
 }
 
 fn verify_existing(
-    home: &Path,
+    study: &install::Study<'_>,
     dest: &Path,
     stage: &Path,
     incoming: &replay::Index,
@@ -395,7 +395,11 @@ fn verify_existing(
     let npcs = index.join("npcs.json");
     match receipt.npc_sha256 {
         Some(hash) if saved.pickup_scan && install::sha(&npcs)? == hash => {
-            npc::Catalog::current(home)?.verify(&saved, &npcs)?;
+            match &study.origin {
+                install::Origin::Installed(_) => npc::Catalog::current(study.home)?,
+                install::Origin::Prepared(_) => study.catalog()?,
+            }
+            .verify(&saved, &npcs)?;
         }
         None if !saved.pickup_scan && !npcs.try_exists()? => {}
         _ => bail!("Missing or changed NPC evidence"),
@@ -404,19 +408,20 @@ fn verify_existing(
 }
 
 fn publish_import(
-    home: &Path,
+    study: &install::Study<'_>,
     stage: &Path,
     original: &Path,
     bytes: u64,
-    client: u32,
     budget: u64,
 ) -> Result<()> {
+    let home = study.home;
     let idx: replay::Index = read(&stage.join("index/index.json"))?;
     let mid = idx.match_id;
     let file = stage.join("recording.dem");
     ensure!(
         mid > 0
-            && idx.client == client
+            && idx.client == study.source.client
+            && !idx.pickup_scan
             && idx.demo == install::sha(&file)?
             && idx.demo == install::sha(original)?,
         "Invalid match, different client or recording changed during import"
@@ -436,7 +441,7 @@ fn publish_import(
     // Include all staged files in the ceiling, but charge nothing for an identical retry.
     let occupied = used(&root)?;
     if dest.try_exists()? {
-        verify_existing(home, &dest, stage, &idx, bytes)
+        verify_existing(study, &dest, stage, &idx, bytes)
             .with_context(|| format!("Cannot reuse match {mid}. Existing files left untouched"))?;
         println!("Match {mid} already indexed. Existing files left untouched.");
         return Ok(());
@@ -447,7 +452,12 @@ fn publish_import(
     Ok(())
 }
 
-pub fn import_replay(home: &Path, file: &Path, budget_gib: u32) -> Result<()> {
+pub fn import_replay(
+    home: &Path,
+    file: &Path,
+    budget_gib: u32,
+    prepared: Option<install::Generation>,
+) -> Result<()> {
     ensure!(
         file.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("dem")),
@@ -460,6 +470,7 @@ pub fn import_replay(home: &Path, file: &Path, budget_gib: u32) -> Result<()> {
     );
     let root = home.join("library");
     let _lock = library_lock(&root)?;
+    let study = install::Study::open(home, prepared)?;
     let tmp = tempfile::tempdir_in(&root)?;
     let stage = tmp.path();
     let copy = stage.join("recording.dem");
@@ -469,27 +480,18 @@ pub fn import_replay(home: &Path, file: &Path, budget_gib: u32) -> Result<()> {
         UNPACKED,
     )?;
     ensure!(bytes == meta.len(), "Recording changed during copy");
-    let (_, source) = install::identity()?;
     replay::run_with_units(
         &copy,
         &stage.join("index"),
         vec![],
         IMPORT_STRIDE,
-        source.client,
+        study.source.client,
         None,
     )?;
-    ensure!(
-        install::identity()?.1 == source,
-        "Client changed during import"
-    );
-    publish_import(
-        home,
-        stage,
-        file,
-        bytes,
-        source.client,
-        u64::from(budget_gib) * GIB,
-    )
+    study
+        .check()
+        .context("Client or saved files changed during import")?;
+    publish_import(&study, stage, file, bytes, u64::from(budget_gib) * GIB)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -904,7 +906,11 @@ mod tests {
         let home = tempfile::tempdir()?;
         let original = home.path().join("unrelated.DEM");
         fs::write(&original, b"not a replay")?;
-        assert!(import_replay(home.path(), &original, 12).is_err());
+        assert!(import_replay(home.path(), &original, 12, None).is_err());
+        fs::File::create_new(home.path().join("build.lock"))?;
+        let absent = "build-301-321".parse().unwrap();
+        let problem = import_replay(home.path(), &original, 12, Some(absent)).unwrap_err();
+        assert!(problem.to_string().contains("Missing prepared generation"));
         assert_eq!(fs::read(&original)?, b"not a replay");
         let root = home.path().join("library");
         assert_eq!(fs::read_dir(&root)?.count(), 1);
@@ -931,7 +937,17 @@ mod tests {
                 }]}]
             }),
         )?;
-        publish_import(home, dir, original, bytes, 31, budget)
+        let study = install::Study {
+            home,
+            source: install::Source {
+                client: 31,
+                build: 100,
+                hashes: BTreeMap::new(),
+                revision: 1,
+            },
+            origin: install::Origin::Installed(home.to_owned()),
+        };
+        publish_import(&study, dir, original, bytes, budget)
     }
 
     #[test]

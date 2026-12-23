@@ -36,7 +36,7 @@ $roster.ability_models
 
 ## Keep a recording usable across updates
 
-Import an uncompressed recording while its matching client is installed. This copies the recording into the library and parses the match identity from the file. The original stays in place. The default library budget is 12 GiB. Adjust **--budget-gib** for a larger library. An identical verified recording is safe to import again. A different recording or a damaged receipt under the same ID stops the import and leaves that directory untouched.
+Import an uncompressed recording using its matching installed client or a previously prepared build. This copies the recording into the library and parses the match identity from the file. The original stays in place. The default library budget is 12 GiB. Adjust **--budget-gib** for a larger library. An identical verified recording is safe to import again. A different recording or a damaged receipt under the same ID stops the import and leaves that directory untouched.
 
 ```powershell
 & $lab import-replay 'D:\Recordings\159057119.dem'
@@ -44,11 +44,12 @@ $prepared = (Get-Content -Raw (Join-Path $env:REPLAYLAB_HOME 'current')).Trim()
 $prepared
 ```
 
-In this example **REPLAYLAB_HOME** points to your prepared data folder. Save the printed name with the recording before the next update. Keep that folder's content inventory, models, unit catalogs, map generation and replay library together. A map folder alone is insufficient.
+In this example **REPLAYLAB_HOME** points to your prepared data folder. Save the printed name with the recording before the next update. Keep the complete ReplayLab home together, including **build.lock**, the lock files in **actors**, **content** and **units**, the content inventory, models, unit catalogs, map generation and replay library. The locks let readers coordinate with a rebuild. If one is missing, use the intact prepared folder. A map folder alone is insufficient.
 
-By default, **fight-study**, **motion** and **motion-batch** verify the installed client and reject a mismatched recording. For an older verified recording, add **--prepared** with its saved name. This reads the corresponding generation without using Steam or the extractor. It does not repair files, select a different generation or change **current**. The argument must be a name of the form **build-<build>-<generation>** under the same ReplayLab home.
+By default, **import-replay**, **fight-study**, **motion** and **motion-batch** verify the installed client and reject a mismatched recording. For an older recording, add **--prepared** with the generation saved before the update. A first import needs no previous receipt. Import it before studying it. This reads the corresponding generation without using Steam or the extractor. It does not repair files, select a different generation or change **current**. The argument must be a name of the form **build-<build>-<generation>** under the same ReplayLab home.
 
 ```powershell
+& $lab import-replay 'D:\Recordings\159057119.dem' --prepared $prepared
 & $lab fight-study 159057119 .\archive --prepared $prepared --align-poses --with-bystanders
 & $lab motion-batch .\archive\plan.json .\archive-motion.json --prepared $prepared --measure
 & $lab motion 159057119 3331 973 .\archive-unit.json --ticks 9602 --prepared $prepared --measure

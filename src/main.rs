@@ -161,6 +161,9 @@ enum Action {
     /// Copy and verify a local, uncompressed .dem in the replay library offline.
     ImportReplay {
         file: PathBuf,
+        /// Match a saved build-<build>-<generation> instead of the installed game.
+        #[arg(long)]
+        prepared: Option<install::Generation>,
         /// Storage ceiling for the managed library. Existing files stay untouched.
         #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u32).range(1..))]
         budget_gib: u32,
@@ -289,7 +292,7 @@ fn import_replay_takes_one_local_file_and_a_positive_budget() {
     };
     assert!(matches!(
         parse(&["renamed match.dem"]).unwrap().command,
-        Action::ImportReplay {file, budget_gib: 12} if file == Path::new("renamed match.dem")
+        Action::ImportReplay {file, budget_gib: 12, prepared: None} if file == Path::new("renamed match.dem")
     ));
     assert!(matches!(
         parse(&["match.dem", "--budget-gib", "3"]).unwrap().command,
@@ -299,6 +302,18 @@ fn import_replay_takes_one_local_file_and_a_positive_budget() {
     assert!(parse(&["one.dem", "two.dem"]).is_err());
     assert!(parse(&["match.dem", "--budget-gib", "0"]).is_err());
     assert!(parse(&["match.dem", "--ids", "123"]).is_err());
+    assert!(matches!(
+        parse(&["match.dem", "--prepared", "build-133-2451"])
+            .unwrap()
+            .command,
+        Action::ImportReplay {
+            prepared: Some(_),
+            ..
+        }
+    ));
+    for bad in ["../build-13-24", "build-13-0", "build-13", "current"] {
+        assert!(parse(&["match.dem", "--prepared", bad]).is_err());
+    }
 }
 
 #[test]
@@ -481,7 +496,11 @@ fn main() -> Result<()> {
         Action::Next(a) => sequence::next(a)?,
         Action::Collect(a) => collect::run(&dir, a)?,
         Action::Fetch(a) => fetch::run(&dir, a)?,
-        Action::ImportReplay { file, budget_gib } => fetch::import_replay(&dir, &file, budget_gib)?,
+        Action::ImportReplay {
+            file,
+            budget_gib,
+            prepared,
+        } => fetch::import_replay(&dir, &file, budget_gib, prepared)?,
         Action::Index {
             input,
             out,
