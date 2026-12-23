@@ -1,5 +1,5 @@
 use crate::{geo::Hits, viewport::HudView};
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -12,7 +12,7 @@ struct Grid {
 
 pub(super) struct Footprint {
     grid: Grid,
-    depth: Vec<f32>,
+    depth: Vec<f64>,
 }
 
 #[derive(Default, Serialize)]
@@ -25,7 +25,7 @@ pub(crate) struct Sight {
     pub(crate) surface_mask: u32,
     pub(crate) clear_centers_xyxy_in_source: Option<[u32; 4]>,
     #[serde(skip)]
-    clear_depths: Vec<(u32, f32)>,
+    clear_depths: Vec<(u32, f64)>,
 }
 
 #[derive(Default, Serialize)]
@@ -39,7 +39,7 @@ pub(super) struct ActorSight {
 }
 
 struct Nearest {
-    depth: f32,
+    depth: f64,
     tied: bool,
 }
 
@@ -138,15 +138,13 @@ impl Footprint {
         }
     }
 
-    pub(super) fn observe(&mut self, vertices: [[f32; 3]; 3]) {
-        let [a, b, c] = vertices.map(|[x, y, _]| DVec3::new(x.into(), y.into(), 1.));
-        let edges = [b.cross(c), c.cross(a), a.cross(b)];
-        let area = edges[0].dot(a);
+    pub(super) fn observe(&mut self, vertices: [[f64; 3]; 3]) {
+        let [a, b, c] = vertices.map(|[x, y, _]| DVec2::new(x, y));
+        let area = (b - a).perp_dot(c - a);
         if area == 0. {
             return;
         }
-        let edges = edges.map(|e| e * area.signum());
-        let inv_depth = DVec3::from_array(vertices.map(|v| f64::from(v[2]).recip()));
+        let inv_depth = DVec3::from_array(vertices.map(|v| v[2].recip()));
         let lo = a.min(b).min(c);
         let hi = a.max(b).max(c);
         let span = |axis: usize| {
@@ -163,12 +161,13 @@ impl Footprint {
             let y = self.grid.first[1] + j * STEP;
             for i in columns.clone() {
                 let x = self.grid.first[0] + i * STEP;
-                let p = DVec3::new(x.into(), y.into(), 1.);
-                let w = DVec3::from_array(edges.map(|e| e.dot(p)));
+                let p = DVec2::new(x.into(), y.into());
+                let [a, b, c] = [a - p, b - p, c - p];
+                let w = DVec3::new(b.perp_dot(c), c.perp_dot(a), a.perp_dot(b)) * area.signum();
                 if w.min_element() < 0. || w == DVec3::ZERO {
                     continue;
                 }
-                let depth = (w.element_sum() / w.dot(inv_depth)) as f32;
+                let depth = w.element_sum() / w.dot(inv_depth);
                 let nearest = &mut self.depth[(j * self.grid.size[0] + i) as usize];
                 if *nearest == 0. || depth < *nearest {
                     *nearest = depth;
@@ -177,7 +176,7 @@ impl Footprint {
         }
     }
 
-    pub(super) fn measure(&self, mut trace: impl FnMut([f32; 3]) -> Hits) -> Sight {
+    pub(super) fn measure(&self, mut trace: impl FnMut([f64; 3]) -> Hits) -> Sight {
         let mut sight = Sight {
             step_px: STEP,
             ..Sight::default()
@@ -187,7 +186,7 @@ impl Footprint {
                 continue;
             }
             let [x, y] = self.grid.center(index as u32);
-            let hit = trace([x as f32, y as f32, depth]);
+            let hit = trace([x.into(), y.into(), depth]);
             sight.covered_samples += 1;
             sight.surface_mask |= hit.surface_mask;
             if hit.wall.is_some() {
@@ -286,9 +285,23 @@ mod tests {
     }
 
     #[test]
+    fn a_subpixel_triangle_keeps_the_center_between_its_edges() {
+        let (x, y) = (130_f64, 74_f64);
+        let mut grid = Footprint::new();
+        grid.observe([
+            [x.next_down(), y.next_down(), 2.],
+            [x.next_up(), y.next_down(), 2.],
+            [x, y.next_up(), 2.],
+        ]);
+        let sight = grid.measure(|_| Hits::default());
+        assert_eq!(sight.covered_samples, 1);
+        assert_eq!(sight.clear_centers_xyxy_in_source, Some([130, 74, 130, 74]));
+    }
+
+    #[test]
     fn huge_triangle_is_clipped_to_the_source_inset() {
         let mut grid = Footprint::new();
-        let m = f32::MAX;
+        let m = f64::from(f32::MAX);
         grid.observe([[-m, -m, 3.], [m, -m, 3.], [0., m, 3.]]);
         let sight = grid.measure(|[_, _, depth]| {
             assert_eq!(depth, 3.);

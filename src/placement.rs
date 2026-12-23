@@ -1,12 +1,13 @@
 use crate::{geo::Map, plan, replay::motion::Snapshot, viewport::HudView};
 use anyhow::{Result, ensure};
-use glam::{DQuat, DVec3, Vec2};
+use glam::{DQuat, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
 #[path = "sight.rs"]
 mod sight;
 
 const SOURCE: [u32; 2] = [2560, 1440];
+const METERS_PER_UNIT: f64 = 0.0254;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -25,13 +26,54 @@ impl Camera {
             "No sample matches both camera clocks"
         );
         ensure!(
-            self.pose.iter().all(|n| (*n as f32).is_finite())
+            self.pose.iter().all(|n| n.abs() <= f64::from(f32::MAX))
                 && self.pose[5] == 0.
                 && self.pose[3].abs() <= 90.
                 && self.pose[4].abs() <= 360.,
             "Expected finite fly camera with zero roll"
         );
         Ok(())
+    }
+}
+
+struct Pinhole {
+    eye: DVec3,
+    dir: DVec3,
+    right: DVec3,
+    down: DVec3,
+}
+
+impl Pinhole {
+    const CENTER: DVec2 = DVec2::new(SOURCE[0] as f64 * 0.5, SOURCE[1] as f64 * 0.5);
+    const FOCAL: f64 = SOURCE[0] as f64 * plan::View::FOCAL_WIDTH_RATIO as f64;
+
+    fn new([x, y, z, pitch, yaw, _]: [f64; 6]) -> Self {
+        let (sy, cy) = yaw.to_radians().sin_cos();
+        let (sp, cp) = pitch.to_radians().sin_cos();
+        let dir = DVec3::new(cp * cy, cp * sy, -sp);
+        let right = DVec3::new(sy, -cy, 0.);
+        Self {
+            eye: DVec3::new(x, y, z),
+            dir,
+            right,
+            down: dir.cross(right),
+        }
+    }
+
+    fn project(&self, p: DVec3) -> Option<[f64; 3]> {
+        let q = p - self.eye;
+        let z = q.dot(self.dir);
+        if z < 8. || !z.is_finite() || p.abs().max_element() > f64::from(f32::MAX) {
+            return None;
+        }
+        let xy = Self::CENTER + DVec2::new(q.dot(self.right), q.dot(self.down)) * Self::FOCAL / z;
+        Some([xy.x, xy.y, z * METERS_PER_UNIT])
+    }
+
+    fn sightline(&self, [x, y, depth_m]: [f64; 3]) -> (DVec3, DVec3) {
+        let d = (DVec2::new(x, y) - Self::CENTER) / Self::FOCAL;
+        let ray = self.dir + self.right * d.x + self.down * d.y;
+        (self.eye, self.eye + ray * (depth_m / METERS_PER_UNIT))
     }
 }
 
@@ -69,15 +111,15 @@ impl Transform {
     }
 
     fn place(&self, v: DVec3) -> DVec3 {
-        self.origin + self.rotation * (DVec3::new(v.z, v.x, v.y) * (self.scale / 0.0254))
+        self.origin + self.rotation * (DVec3::new(v.z, v.x, v.y) * (self.scale / METERS_PER_UNIT))
     }
 }
 
 #[derive(Default)]
-struct Bounds(Option<[f32; 4]>);
+struct Bounds(Option<[f64; 4]>);
 
 impl Bounds {
-    fn add(&mut self, p: Vec2) {
+    fn add(&mut self, p: DVec2) {
         let [l, t, r, b] = self.0.get_or_insert([p.x, p.y, p.x, p.y]);
         *l = l.min(p.x);
         *t = t.min(p.y);
@@ -85,7 +127,7 @@ impl Bounds {
         *b = b.max(p.y);
     }
 
-    fn clipped_triangle(&mut self, vertices: [Vec2; 3], rect: [f32; 4]) {
+    fn clipped_triangle(&mut self, vertices: [DVec2; 3], rect: [f64; 4]) {
         let [l, t, r, b] = rect;
         if vertices
             .iter()
@@ -96,7 +138,7 @@ impl Bounds {
             }
             return;
         }
-        let mut polygon = [Vec2::ZERO; 7];
+        let mut polygon = [DVec2::ZERO; 7];
         polygon[..3].copy_from_slice(&vertices);
         let mut n = 3;
         for (axis, limit, sign) in [(0, l, 1.), (1, t, 1.), (0, r, -1.), (1, b, -1.)] {
@@ -108,7 +150,7 @@ impl Bounds {
             for &p in &input[..len] {
                 let v = sign * (p[axis] - limit);
                 if (a < 0. && v > 0.) || (a > 0. && v < 0.) {
-                    let mut edge = last.lerp(p, a / (a - v));
+                    let mut edge = (p * a - last * v) / (a - v);
                     edge[axis] = limit;
                     polygon[n] = edge;
                     n += 1;
@@ -137,9 +179,9 @@ impl Bounds {
 pub(crate) struct Projection {
     camera: Camera,
     source_size: [u32; 2],
-    inset_rect: [f32; 4],
-    unbounded_xyxy: Option<[f32; 4]>,
-    inset_xyxy_in_source: Option<[f32; 4]>,
+    inset_rect: [f64; 4],
+    unbounded_xyxy: Option<[f64; 4]>,
+    inset_xyxy_in_source: Option<[f64; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     map_sightlines: Option<sight::Sight>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -169,7 +211,7 @@ pub(super) fn compare_actors(projections: &mut [&mut Projection], missing: usize
 
 struct CameraState<'a> {
     camera: Camera,
-    view: plan::View,
+    view: Pinhole,
     raw: Bounds,
     inside: Bounds,
     footprint: Option<(&'a Map, sight::Footprint)>,
@@ -178,7 +220,7 @@ struct CameraState<'a> {
 
 pub(crate) struct Views<'a> {
     actor: Transform,
-    inset: [f32; 4],
+    inset: [f64; 4],
     cameras: Vec<CameraState<'a>>,
 }
 
@@ -204,7 +246,7 @@ impl<'a> Views<'a> {
             .iter()
             .map(|&camera| CameraState {
                 camera,
-                view: plan::recorded_view(camera.pose),
+                view: Pinhole::new(camera.pose),
                 raw: Bounds::default(),
                 inside: Bounds::default(),
                 footprint: map.map(|m| (m, sight::Footprint::new())),
@@ -213,29 +255,18 @@ impl<'a> Views<'a> {
             .collect();
         Ok(Self {
             actor,
-            inset: [x, y, x + w, y + h].map(|n| n as f32),
+            inset: [x, y, x + w, y + h].map(f64::from),
             cameras,
         })
     }
 
     pub fn observe(&mut self, points: &[DVec3], indices: &[u32]) -> Result<()> {
-        let world: Vec<_> = points
-            .iter()
-            .map(|&v| self.actor.place(v).as_vec3())
-            .collect();
+        let world: Vec<_> = points.iter().map(|&v| self.actor.place(v)).collect();
         for state in &mut self.cameras {
             if state.failed {
                 continue;
             }
-            let projected: Vec<_> = world
-                .iter()
-                .map(|&v| {
-                    state
-                        .view
-                        .project(v, SOURCE[0], SOURCE[1])
-                        .filter(|p| p.iter().all(|n| n.is_finite()))
-                })
-                .collect();
+            let projected: Vec<_> = world.iter().map(|&v| state.view.project(v)).collect();
             for tri in indices.chunks_exact(3) {
                 let [Some(a), Some(b), Some(c)] =
                     [tri[0], tri[1], tri[2]].map(|i| projected[i as usize])
@@ -245,7 +276,7 @@ impl<'a> Views<'a> {
                     break;
                 };
                 let vertices = [a, b, c];
-                let [a, b, c] = vertices.map(|[x, y, _]| Vec2::new(x, y));
+                let [a, b, c] = vertices.map(|[x, y, _]| DVec2::new(x, y));
                 if (b - a).perp_dot(c - a) == 0. {
                     continue;
                 }
@@ -272,8 +303,8 @@ impl<'a> Views<'a> {
                 inset_xyxy_in_source: if state.failed { None } else { state.inside.0 },
                 map_sightlines: state.footprint.map(|(map, grid)| {
                     grid.measure(|sample| {
-                        let (eye, point) = state.view.sightline(sample, SOURCE[0], SOURCE[1]);
-                        map.trace(eye, point)
+                        let (eye, point) = state.view.sightline(sample);
+                        map.trace(eye.as_vec3(), point.as_vec3())
                     })
                 }),
                 actor_sightlines: None,
@@ -295,7 +326,64 @@ mod tests {
     use crate::geo::Hits;
     use serde_json::json;
 
-    fn projection(depths: &[f32], trace: impl FnMut([f32; 3]) -> Hits) -> Projection {
+    #[test]
+    fn oblique_sightline_recovers_the_projected_world_point() {
+        for (pose, point) in [
+            ([0.; 6], DVec3::new(960., -120., 60.)),
+            (
+                [-103., 223.5, 121., 24., 137., 0.],
+                DVec3::new(-510., 418., 30.),
+            ),
+        ] {
+            let view = Pinhole::new(pose);
+            let sample = view.project(point).unwrap();
+            let (eye, end) = view.sightline(sample);
+            assert_eq!(eye, DVec3::new(pose[0], pose[1], pose[2]));
+            assert!(end.distance(point) < 1e-10);
+            let planned = plan::recorded_view(pose)
+                .project(point.as_vec3(), SOURCE[0], SOURCE[1])
+                .unwrap();
+            for (measured, reference) in sample.into_iter().zip(planned) {
+                assert!((measured - f64::from(reference)).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn subpixel_camera_position_and_yaw_survive_projection() {
+        let y = 8192_f64.next_up();
+        let view = Pinhole::new([0., y, 0., 0., 90.000_000_1, 0.]);
+        let sample = view.project(DVec3::new(0., y + 960., 0.)).unwrap();
+        assert!(sample[0] > 1280.);
+        assert_eq!(view.sightline(sample).0.y, y);
+    }
+
+    #[test]
+    fn near_plane_keeps_the_boundary_and_rejects_the_world_step_before_it() {
+        let view = Pinhole::new([8192., 0., 0., 0., 0., 0.]);
+        assert!(view.project(DVec3::new(8200., 0., 0.)).is_some());
+        for x in [8200_f64.next_down(), f64::NAN, f64::INFINITY] {
+            assert!(view.project(DVec3::new(x, 0., 0.)).is_none());
+        }
+    }
+
+    #[test]
+    fn a_world_step_either_side_of_a_cell_center_changes_coverage() {
+        let view = Pinhole::new([0., 8192., 0., 0., 0., 0.]);
+        let project = |y, z| view.project(DVec3::new(960., y, z)).unwrap();
+        for (edge, expected) in [(8190_f64.next_down(), 0), (8190_f64.next_up(), 1)] {
+            let mut grid = sight::Footprint::new();
+            grid.observe([project(edge, -1.), project(edge, -3.), project(8189., -2.)]);
+            let sight = grid.measure(|_| Hits::default());
+            assert_eq!(sight.covered_samples, expected);
+            assert_eq!(
+                sight.clear_centers_xyxy_in_source,
+                (expected == 1).then_some([1282, 722, 1282, 722])
+            );
+        }
+    }
+
+    fn projection(depths: &[f64], trace: impl FnMut([f64; 3]) -> Hits) -> Projection {
         let mut grid = sight::Footprint::new();
         let centers = [[130., 74.], [134., 74.], [130., 78.]];
         for ([x, y], &z) in centers.into_iter().zip(depths) {
@@ -352,6 +440,15 @@ mod tests {
     }
 
     #[test]
+    fn a_single_double_precision_depth_step_separates_actors() {
+        let mut a = projection(&[2.], |_| Hits::default());
+        let mut b = projection(&[2_f64.next_up()], |_| Hits::default());
+        compare_actors(&mut [&mut a, &mut b], 0);
+        assert_eq!(json!(a)["actor_sightlines"]["front_samples"], 1);
+        assert_eq!(json!(b)["actor_sightlines"]["nearer_actor_samples"], 1);
+    }
+
+    #[test]
     fn only_map_clear_samples_can_hide_a_peer_even_one_float_step_behind() {
         let mut a = projection(&[5.; 3], |[x, y, _]| {
             let mut hit = Hits::default();
@@ -362,7 +459,7 @@ mod tests {
             }
             hit
         });
-        let mut b = projection(&[5_f32.next_up(); 3], |_| Hits::default());
+        let mut b = projection(&[f64::from(5_f32.next_up()); 3], |_| Hits::default());
         let map = json!(a)["map_sightlines"].clone();
         assert_eq!(
             map,
@@ -463,9 +560,9 @@ mod tests {
     }
     #[test]
     fn clipping_keeps_edges_and_rejects_empty_corners() {
-        let clip = |p: [[f32; 2]; 3]| {
+        let clip = |p: [[f64; 2]; 3]| {
             let mut b = Bounds::default();
-            b.clipped_triangle(p.map(Vec2::from), [0., 0., 10., 10.]);
+            b.clipped_triangle(p.map(DVec2::from), [0., 0., 10., 10.]);
             b.0
         };
         assert_eq!(clip([[-5., 3.], [3., -5.], [-5., -5.]]), None);
@@ -478,8 +575,14 @@ mod tests {
             Some([0., 0., 10., 10.])
         );
         assert_eq!(clip([[-1., 0.], [0., 0.], [0., 10.]]), None);
+        let r = 1_f64.next_up();
+        assert_eq!(clip([[1., 5.], [r, 5.], [1., 15.]]), Some([1., 5., r, 10.]));
         assert_eq!(
             clip([[-1., -1.], [2., 2.], [5., 0.]]),
+            Some([0., 0., 5., 2.])
+        );
+        assert_eq!(
+            clip([[5., 0.], [2., 2.], [-1., -1.]]),
             Some([0., 0., 5., 2.])
         );
     }
