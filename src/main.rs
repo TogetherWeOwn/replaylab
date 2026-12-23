@@ -5,28 +5,40 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+mod animation;
+mod assets;
 mod capture;
 mod chain;
 mod collect;
+mod content;
 mod dataset;
 mod fetch;
 mod geo;
+mod graphs;
 mod ingest;
 mod install;
 mod inventory;
 mod locations;
 mod npc;
+mod package;
 mod plan;
+mod playback;
+mod pose;
 mod preview;
 mod proof;
 mod propose;
 mod quality;
 mod readout;
+mod recipe;
 mod replay;
+mod resource;
 mod review;
+mod rig;
 mod roster;
 mod screen;
 mod sequence;
+mod shape;
+mod slots;
 mod spawns;
 mod viewport;
 fn write(p: &Path, v: &impl Serialize) -> Result<()> {
@@ -46,6 +58,46 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// List an installed model's clips or measure one clip at an explicit time in seconds.
+    Model {
+        /// A 16 digit hexadecimal resource ID from a motion report or actor manifest.
+        id: String,
+        #[arg(long, requires = "seconds")]
+        clip: Option<String>,
+        #[arg(long, requires = "clip")]
+        seconds: Option<f32>,
+        /// Select exported full-detail mesh indices with the 16 digit replay mask.
+        #[arg(long)]
+        mask: Option<String>,
+    },
+    /// Prepare local model, material and animation data for the training roster.
+    Actors,
+    /// Read multiple actors and ticks from one verified demo in a single pass.
+    MotionBatch {
+        plan: PathBuf,
+        out: PathBuf,
+        /// Measure supported clip poses and their selected meshes in glTF coordinates.
+        #[arg(long)]
+        measure: bool,
+    },
+    /// Save a recorded actor's animation inputs and the installed resources they refer to.
+    Motion {
+        match_id: u32,
+        entity: u32,
+        serial: u32,
+        out: PathBuf,
+        #[arg(long, required=true, value_delimiter=',',num_args=1..)]
+        ticks: Vec<u32>,
+        /// Measure supported clip poses and their selected meshes in glTF coordinates.
+        #[arg(long)]
+        measure: bool,
+    },
+    /// Inventory the local installation and trace packaged resources without starting the game.
+    Content {
+        /// Reread and check every payload even if the cached inventory is current.
+        #[arg(long)]
+        verify: bool,
+    },
     /// List recorded hero and NPC damage for offline research.
     Combat {
         match_id: u32,
@@ -193,6 +245,38 @@ fn main() -> Result<()> {
     let cmd = Args::parse().command;
     let dir = home()?;
     match cmd {
+        Action::Model {
+            id,
+            clip,
+            seconds,
+            mask,
+        } => rig::inspect(&dir, &id, clip.as_deref().zip(seconds), mask.as_deref())?,
+        Action::Actors => rig::run(&dir)?,
+        Action::MotionBatch { plan, out, measure } => {
+            pose::report(&dir, read(&plan)?, &out, measure)?
+        }
+        Action::Motion {
+            match_id,
+            entity,
+            serial,
+            out,
+            ticks,
+            measure,
+        } => pose::report(
+            &dir,
+            pose::Request {
+                match_id,
+                cameras: vec![],
+                actors: vec![replay::motion::Selection {
+                    entity,
+                    serial,
+                    ticks,
+                }],
+            },
+            &out,
+            measure,
+        )?,
+        Action::Content { verify } => content::run(&dir, verify)?,
         Action::Screen(a) => screen::run(a)?,
         Action::Sequence(a) => sequence::start(&dir, a)?,
         Action::Next(a) => sequence::next(a)?,

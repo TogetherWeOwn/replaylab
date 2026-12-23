@@ -3,14 +3,25 @@
 use super::*;
 
 pub(super) fn globals(scene: &gltf::Scene<'_>, count: usize) -> Result<Vec<Option<DMat4>>> {
+    globals_with(scene, count, &[])
+}
+
+pub(super) fn globals_with(
+    scene: &gltf::Scene<'_>,
+    count: usize,
+    locals: &[Option<DMat4>],
+) -> Result<Vec<Option<DMat4>>> {
     fn visit(
         n: gltf::Node<'_>,
         parent: DMat4,
         depth: usize,
+        locals: &[Option<DMat4>],
         out: &mut [Option<DMat4>],
     ) -> Result<()> {
         ensure!(depth < 128, "Invalid joint hierarchy");
-        let local = DMat4::from_cols_array_2d(&n.transform().matrix().map(|r| r.map(f64::from)));
+        let local = locals.get(n.index()).copied().flatten().unwrap_or_else(|| {
+            DMat4::from_cols_array_2d(&n.transform().matrix().map(|r| r.map(f64::from)))
+        });
         let transform = parent * local;
         ensure!(transform.is_finite(), "Invalid scene transform");
         let entry = out.get_mut(n.index()).context("Unknown scene node")?;
@@ -19,13 +30,13 @@ pub(super) fn globals(scene: &gltf::Scene<'_>, count: usize) -> Result<Vec<Optio
             "Repeated node in scene hierarchy"
         );
         for child in n.children() {
-            visit(child, transform, depth + 1, out)?;
+            visit(child, transform, depth + 1, locals, out)?;
         }
         Ok(())
     }
     let mut result = vec![None; count];
     for n in scene.nodes() {
-        visit(n, DMat4::IDENTITY, 0, &mut result)?;
+        visit(n, DMat4::IDENTITY, 0, locals, &mut result)?;
     }
     Ok(result)
 }
@@ -70,7 +81,12 @@ pub(super) fn palette(
 
 // The palette already includes each joint's complete path to world space.
 // Applying the mesh node transform again would displace the vertices twice.
-fn point(p: [f32; 3], ids: [u16; 4], weights: [f32; 4], bones: &[DMat4]) -> Result<DVec3> {
+fn point<const N: usize>(
+    p: [f32; 3],
+    ids: [u16; N],
+    weights: [f32; N],
+    bones: &[DMat4],
+) -> Result<DVec3> {
     let point = DVec3::from(p.map(f64::from));
     let mut total = 0.;
     let mut sum = DVec3::ZERO;
@@ -98,8 +114,8 @@ pub(super) fn positions(
 ) -> Result<Vec<DVec3>> {
     ensure!(
         !pr.attributes()
-            .any(|(s, _)| matches!(s,gltf::Semantic::Joints(n)|gltf::Semantic::Weights(n) if n!=0)),
-        "Unsupported additional joint set"
+            .any(|(s, _)| matches!(s,gltf::Semantic::Joints(n)|gltf::Semantic::Weights(n) if n>1)),
+        "More than eight influences per vertex"
     );
     let r = pr.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
     let ids = r
@@ -114,12 +130,30 @@ pub(super) fn positions(
         ids.len() == positions.len() && weights.len() == positions.len(),
         "Mismatched vertex data"
     );
-    positions
-        .iter()
-        .zip(ids)
-        .zip(weights)
-        .map(|((&p, i), w)| point(p, i, w, bones))
+    let rows = positions.iter().zip(ids).zip(weights);
+    if pr.get(&gltf::Semantic::Joints(1)).is_none() && pr.get(&gltf::Semantic::Weights(1)).is_none()
+    {
+        return rows.map(|((&p, i), w)| point(p, i, w, bones)).collect();
+    }
+    let joints = r
+        .read_joints(1)
+        .context("Missing second joint set")?
+        .into_u16();
+    let extra = r
+        .read_weights(1)
+        .context("Missing second weight set")?
+        .into_f32();
+    ensure!(
+        joints.len() == positions.len() && extra.len() == positions.len(),
+        "Mismatched second joint set"
+    );
+    rows.zip(joints.zip(extra))
+        .map(|(((&p, i), w), (j, x))| point(p, join(i, j), join(w, x), bones))
         .collect()
+}
+
+fn join<T>([a, b, c, d]: [T; 4], [e, f, g, h]: [T; 4]) -> [T; 8] {
+    [a, b, c, d, e, f, g, h]
 }
 
 #[cfg(test)]
@@ -152,6 +186,11 @@ mod tests {
         let b = DMat4::from_translation(DVec3::Y * 4.);
         let p = [0., 0., 1.];
         let joints = [0, 1, 0, 0];
+        assert_eq!(
+            point(p, join([0; 4], [1; 4]), join([1.; 4], [3.; 4]), &[a, b])?,
+            DVec3::new(1., 3., 1.)
+        );
+        assert!(point(p, join([0; 4], [9; 4]), join([1.; 4], [1.; 4]), &[a, b]).is_err());
         assert_eq!(
             point(p, joints, [0.25, 0.75, 0., 0.], &[a, b])?,
             DVec3::new(1., 3., 1.)

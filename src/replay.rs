@@ -4,6 +4,8 @@ pub(crate) mod appearance;
 pub(crate) mod combat;
 #[path = "event_evidence.rs"]
 pub(crate) mod evidence;
+#[path = "motion.rs"]
+pub(crate) mod motion;
 #[path = "play.rs"]
 pub(crate) mod play;
 use source2_demo::prelude::*;

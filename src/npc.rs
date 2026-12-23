@@ -86,13 +86,12 @@ fn parse(raw: &str) -> Result<Map<u32, Def>> {
             && let Some((kind, value)) = s.split_once("ModelName = resource_name:\"")
             && let Some(path) = value.strip_suffix(".vmdl\"")
         {
-            let model = path.rsplit('/').next().context("Missing unit model")?;
             let group = if kind == "Sapph" { "Sapphire" } else { kind };
             ensure!(
                 all.get_mut(&k)
                     .unwrap()
                     .models
-                    .insert(group.to_string(), model.to_string())
+                    .insert(group.to_string(), path.to_string())
                     .is_none(),
                 "Duplicate model for team"
             );
@@ -306,6 +305,33 @@ impl Catalog {
         }
         Ok(catalog)
     }
+    pub(crate) fn target_models(&self, models: &mut Map<String, Set<String>>) -> Result<()> {
+        check_damage_policy(&self.definitions)?;
+        for d in self.definitions.values() {
+            for (team, color) in [(2, "Amber"), (3, "Sapphire"), (4, "")] {
+                let Some(role) = identification(&d.name, team).filter(|k| target(k)) else {
+                    continue;
+                };
+                let path = d
+                    .models
+                    .get(color)
+                    .or_else(|| d.models.get(""))
+                    .with_context(|| format!("No model for {} on team {team}", d.name))?;
+                models
+                    .entry(visual(&role).into())
+                    .or_default()
+                    .insert(format!("{path}.vmdl"));
+            }
+        }
+        for target in include_str!("targets.txt").lines() {
+            ensure!(
+                models.contains_key(target),
+                "No installed model for target {target}"
+            );
+        }
+        Ok(())
+    }
+
     pub fn classes(&self) -> Set<String> {
         self.definitions
             .values()
@@ -631,7 +657,7 @@ fn reads_top_level_only() -> Result<()> {
         );
     }
     let catalog = parse(&raw)?;
-    assert_eq!(catalog[&token("trooper_normal")].models[""], "test");
+    assert_eq!(catalog[&token("trooper_normal")].models[""], "models/test");
     assert!(parse(&(raw.clone() + &raw)).is_err());
     Ok(())
 }
@@ -693,9 +719,17 @@ impl Catalog {
                     .get(which)
                     .or_else(|| d.models.get(""))
                     .context("team model missing")?;
-                let different = d.models.get(other).is_some_and(|v| v != expected);
+                fn stem(s: &str) -> &str {
+                    s.rsplit('/').next().unwrap()
+                }
+                let different = d
+                    .models
+                    .get(other)
+                    .is_some_and(|v| stem(v) != stem(expected));
                 ensure!(
-                    shared(visual(&name)) || different || expected.contains(side(team).unwrap()),
+                    shared(visual(&name))
+                        || different
+                        || stem(expected).contains(side(team).unwrap()),
                     "team appearance needs pixel review: {name}"
                 );
                 expected
@@ -710,7 +744,7 @@ impl Catalog {
             _ => bail!("unknown team"),
         };
         ensure!(
-            model == expected,
+            Some(model) == expected.rsplit('/').next(),
             "unit model does not match definition and team"
         );
         Ok(visual(&name).to_owned())

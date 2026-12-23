@@ -9,6 +9,7 @@ default-run = "replaylab"
 anyhow="1"
 bytemuck={version="1",features=["derive"]}
 clap={version="4",features=["derive"]}
+crc32fast="1"
 fs2="0.4"
 glam="0.30"
 gltf={version="1",default-features=false,features=["utils","names","extras"]}

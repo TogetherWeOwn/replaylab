@@ -1,0 +1,393 @@
+use crate::{
+    animation::Animation, assets::Library, content, geo::clip, install, playback, read,
+    replay::motion, rig, slots,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap as Map, BTreeSet as Set},
+    path::Path,
+};
+#[path = "placement.rs"]
+mod placement;
+use placement::{Camera, Projection, Views};
+
+#[derive(Deserialize)]
+struct Receipt {
+    match_id: u32,
+    client: u32,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    pub match_id: u32,
+    pub actors: Vec<motion::Selection>,
+    #[serde(default)]
+    pub cameras: Vec<Camera>,
+}
+
+#[derive(Serialize)]
+struct Row {
+    #[serde(flatten)]
+    sample: motion::Snapshot,
+    assets: String,
+    lod0_mesh_indices: Option<Vec<usize>>,
+    inferred_tasks: Option<Vec<crate::recipe::Task>>,
+    playback: Option<playback::Playback>,
+    playback_hold: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measurement: Option<clip::Measurement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measurement_hold: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    projections: Vec<Projection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projection_hold: Option<&'static str>,
+    prefix_u32: Option<u32>,
+    net_minus_prefix: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    schema: u32,
+    match_id: u32,
+    demo: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entity: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serial: Option<u32>,
+    source: install::Source,
+    graph_inventory: std::path::PathBuf,
+    graph_sha256: String,
+    animation_inventory: std::path::PathBuf,
+    animation_sha256: String,
+    animation_library: Option<String>,
+    ledger: String,
+    assets: &'a Map<String, serde_json::Value>,
+    snapshots: &'a [Row],
+    pose_reconstructed: bool,
+    labels_produced: usize,
+    measurements_requested: bool,
+    measured_samples: usize,
+    cameras: &'a [Camera],
+    note: &'static str,
+}
+
+fn steps<'a>(
+    row: &'a Row,
+    model: &rig::Evidence,
+    library: &Animation,
+) -> Result<Vec<clip::Step<'a>>, &'static str> {
+    let data = row.playback.as_ref().ok_or("playback_unavailable")?;
+    let tasks = row.inferred_tasks.as_ref().ok_or("missing_tasks")?;
+    if row.lod0_mesh_indices.as_ref().is_none_or(Vec::is_empty) {
+        return Err("no_active_mesh");
+    }
+    if !model
+        .graphs
+        .iter()
+        .any(|name| crate::resource::id(name) == row.sample.graph)
+    {
+        return Err("unlinked_actor_graph");
+    }
+    let mut plan = Vec::new();
+    for (i, t) in tasks.iter().enumerate() {
+        let next = match t.kind {
+            1 => {
+                let sample = data
+                    .samples
+                    .iter()
+                    .find(|s| s.task == i)
+                    .ok_or("missing_sample")?;
+                let meta = &library.clips[&sample.clip];
+                if !model.skeletons.contains(&meta.skeleton) {
+                    return Err("unlinked_skeleton");
+                }
+                if meta.additive || meta.float_channels || meta.secondary || meta.model_space {
+                    return Err("additional_animation_data");
+                }
+                let clip = sample.clip.strip_suffix(".vnmclip").ok_or("unknown_clip")?;
+                let end = *model.lengths.get(clip).ok_or("clip_not_exported")?;
+                if (meta.seconds - end).abs() > 0.0001 {
+                    return Err("different_duration");
+                }
+                clip::Step::Clip {
+                    clip,
+                    seconds: sample.phase * end,
+                }
+            }
+            6 => {
+                let blend = data
+                    .blends
+                    .iter()
+                    .find(|v| v.task == i)
+                    .ok_or("missing_blend")?;
+                if blend.masked() {
+                    return Err("masked_blend");
+                }
+                let [a, b] = t.inputs.as_slice() else {
+                    return Err("unknown_blend");
+                };
+                clip::Step::Blend {
+                    from: usize::from(*a),
+                    to: usize::from(*b),
+                    weight: blend.weight,
+                }
+            }
+            _ => return Err("unsupported_pose_modifier"),
+        };
+        plan.push(next);
+    }
+    Ok(plan)
+}
+
+fn measure_rows(
+    rows: &mut [Row],
+    models: &Map<u64, rig::Evidence>,
+    animations: &Animation,
+    cameras: &[Camera],
+) -> Result<()> {
+    for (&id, model) in models {
+        let mut sampler = None;
+        for row in rows.iter_mut().filter(|row| row.sample.model == id) {
+            let mut views = if cameras.iter().any(|c| c.tick == row.sample.tick) {
+                Views::new(&row.sample, cameras)
+                    .map_err(|why| row.projection_hold = Some(why))
+                    .ok()
+            } else {
+                None
+            };
+            let plan = match steps(row, model, animations) {
+                Ok(plan) => plan,
+                Err(reason) => {
+                    row.measurement_hold = Some(reason);
+                    continue;
+                }
+            };
+            if sampler.is_none() {
+                sampler = Some(clip::Sampler::open(&model.glb)?);
+            }
+            let sampler = sampler.as_ref().unwrap();
+            let selected = row.lod0_mesh_indices.as_deref();
+            row.measurement = Some(
+                match &mut views {
+                    Some(v) => sampler.evaluate(
+                        &plan,
+                        selected,
+                        true,
+                        Some(&mut |points, indices| v.observe(points, indices)),
+                    ),
+                    None => sampler.evaluate(&plan, selected, true, None),
+                }
+                .with_context(|| {
+                    format!(
+                        "Measure actor {} at tick {}",
+                        row.sample.entity, row.sample.tick
+                    )
+                })?,
+            );
+            if let Some(v) = views {
+                row.projections = v.finish();
+            }
+        }
+        if sampler.is_some() {
+            ensure!(
+                install::sha(&model.glb)? == model.digest,
+                "Model changed during measurement"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -> Result<()> {
+    ensure!(!out.exists(), "Choose a new report");
+    ensure!(
+        measure || request.cameras.is_empty(),
+        "Camera measurements require --measure"
+    );
+    let mid = request.match_id;
+    let dir = home.join("library").join(mid.to_string());
+    let receipt: Receipt = read(&dir.join("verified.json"))?;
+    let demo = dir.join(format!("{mid}.dem"));
+    let (game, source) = install::identity()?;
+    ensure!(
+        receipt.match_id == mid
+            && receipt.client == source.client
+            && install::sha(&demo)? == receipt.sha256,
+        "Recording or build changed"
+    );
+    let samples = motion::sample(&demo, mid, source.client, &request.actors)?;
+    for (i, camera) in request.cameras.iter().enumerate() {
+        camera.check(&samples)?;
+        ensure!(!request.cameras[..i].contains(camera), "Duplicate camera");
+    }
+    let index = content::prepare(home, &game, &source, false)?;
+    let library = Library::load(&index)?;
+    let graph_index = index.graphs()?;
+    let animations = index.animation()?;
+    let supported = playback::supported(source.client, index.animation_library());
+    let models = rig::recorded(
+        home,
+        &game,
+        &index,
+        &library,
+        samples.iter().map(|s| s.model).collect(),
+    )?;
+    let mut assets = Map::new();
+    let mut dictionaries = Map::new();
+    let mut rows = Vec::new();
+    for sample in samples {
+        let evidence = &models[&sample.model];
+        let pair = (
+            format!("{:016x}", sample.model),
+            format!("{:016x}", sample.graph),
+        );
+        let key = format!("{}-{}", pair.0, pair.1);
+        let graph = library.asset(sample.graph, ".vnmgraph")?;
+        let root = graph_index
+            .get(&graph.name)
+            .context("Missing recorded animation graph")?;
+        let dictionary = dictionaries
+            .entry(sample.graph)
+            .or_insert_with(|| {
+                supported
+                    .then(|| slots::resources(&graph_index, &graph.name))
+                    .flatten()
+            })
+            .as_deref();
+        if !assets.contains_key(&key) {
+            let model = library.asset(sample.model, ".vmdl")?;
+            let (deps, unresolved) = library.links(
+                &graph.name,
+                &[".vnmgraph", ".vnmvar", ".vnmskel", ".vnmclip"],
+            );
+            let graphs = matching(&deps, ".vnmgraph");
+            let clips = matching(&deps, ".vnmclip");
+            let skeletons = matching(&deps, ".vnmskel");
+            let linked = model.links.contains(&graph.name);
+            let shared_skeletons = skeletons
+                .iter()
+                .filter(|s| model.links.contains(*s))
+                .collect::<Vec<_>>();
+            assets.insert(key.clone(),serde_json::json!({
+                "model":model.name,"model_record":evidence.record,"model_sha256":evidence.digest,"graph":graph.name,
+                "model_id":pair.0,"graph_id":pair.1,"graphs":graphs,"root_graph":root,
+                "graph_referenced_by_model":linked,"skeletons":skeletons,"shared_skeletons":shared_skeletons,
+                "available_clips":clips,"unresolved":unresolved,"resource_slots":dictionary
+            }));
+        }
+        let stamp = sample
+            .dynamic
+            .get(..4)
+            .map(|p| u32::from_le_bytes(p.try_into().unwrap()));
+        let inferred_tasks = supported
+            .then(|| crate::recipe::topology(&sample.topology))
+            .flatten();
+        let decoded = (|| {
+            if !supported {
+                return Err("unsupported_animation_build");
+            }
+            if sample.graph_update_enabled != Some(true) {
+                return Err("graph_disabled_or_unknown");
+            }
+            if stamp != Some(sample.net) {
+                return Err("different_network_tick");
+            }
+            if sample.primary_graph_id.as_deref() != Some(pair.1.as_str())
+                || sample.context_iteration != Some(1)
+                || sample.external_resources
+            {
+                return Err("unsupported_graph_context");
+            }
+            playback::decode(
+                inferred_tasks.as_deref().ok_or("unknown_task_layout")?,
+                &sample.dynamic[4..],
+                dictionary.ok_or("incomplete_resource_table")?,
+                &root.skeleton,
+                &animations,
+            )
+            .ok_or("unresolved_playback")
+        })();
+        let (playback, playback_hold) = match decoded {
+            Ok(data) => (Some(data), None),
+            Err(reason) => (None, Some(reason)),
+        };
+        rows.push(Row {
+            assets: key,
+            lod0_mesh_indices: sample
+                .mesh_group_mask
+                .as_deref()
+                .map(|mask| evidence.layout.select(mask))
+                .transpose()?,
+            prefix_u32: stamp,
+            net_minus_prefix: stamp.map(|t| i64::from(sample.net) - i64::from(t)),
+            inferred_tasks,
+            playback,
+            playback_hold,
+            measurement: None,
+            measurement_hold: None,
+            projections: vec![],
+            projection_hold: None,
+            sample,
+        });
+    }
+    if measure {
+        measure_rows(&mut rows, &models, &animations, &request.cameras)?;
+    }
+    let measured_samples = rows.iter().filter(|row| row.measurement.is_some()).count();
+    ensure!(
+        install::identity()?.1 == source && install::sha(&demo)? == receipt.sha256,
+        "Inputs changed during replay study"
+    );
+    let single = match request.actors.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    };
+    let body = Report {
+        schema: 5,
+        match_id: mid,
+        demo: receipt.sha256,
+        entity: single.map(|a| a.entity),
+        serial: single.map(|a| a.serial),
+        source,
+        graph_inventory: index.dir.join("graphs.json"),
+        animation_library: index.animation_library().map(str::to_owned),
+        graph_sha256: index.summary.graph_sha256,
+        animation_inventory: index.dir.join("animation.json"),
+        animation_sha256: index.summary.animation_sha256,
+        ledger: index.summary.ledger_sha256,
+        assets: &assets,
+        snapshots: &rows,
+        pose_reconstructed: false,
+        labels_produced: 0,
+        measurements_requested: measure,
+        measured_samples,
+        cameras: &request.cameras,
+        note: "Research only. Inferred inputs and optional glTF joint matrices and mesh bounds in scene coordinates. Final in-game poses and pixel alignment are unverified.",
+    };
+    let parent = out.parent().context("missing parent")?;
+    let mut file = tempfile::NamedTempFile::new_in(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })?;
+    use std::io::Write;
+    let mut writer = std::io::BufWriter::new(&mut file);
+    serde_json::to_writer(&mut writer, &body)?;
+    writer.flush()?;
+    drop(writer);
+    file.as_file().sync_all()?;
+    file.persist_noclobber(out)?;
+    println!(
+        "{}",
+        serde_json::json!({"report":out,"snapshots":rows.len(),"model_graph_pairs":assets.len(),"measured_samples":measured_samples})
+    );
+    Ok(())
+}
+
+fn matching<'a>(paths: &'a Set<String>, ext: &str) -> Vec<&'a String> {
+    paths.iter().filter(|p| p.ends_with(ext)).collect()
+}

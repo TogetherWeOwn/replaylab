@@ -187,7 +187,9 @@ fn reusable(home: &Path, s: &Source) -> Result<(PathBuf, serde_json::Value)> {
 }
 fn check_catalogs(home: &Path, game: &Path, s: &Source, d: &Path) -> Result<npc::Catalog> {
     roster::Roster::from_cache(game, s, d)?;
-    npc::Catalog::prepare(home, game, s)
+    let catalog = npc::Catalog::prepare(home, game, s)?;
+    rig::prepare(home, game, s, d, &catalog)?;
+    Ok(catalog)
 }
 pub(crate) fn extract(
     tool: &Path,

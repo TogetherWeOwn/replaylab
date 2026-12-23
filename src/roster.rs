@@ -10,7 +10,12 @@ pub struct Roster {
     #[serde(default)]
     pub order: Vec<String>,
 }
-fn released(raw: &str) -> Result<Map<u32, String>> {
+struct Hero<'a> {
+    key: &'a str,
+    model: Option<&'a str>,
+}
+
+fn released(raw: &str) -> Result<Map<u32, Hero<'_>>> {
     let mut roster = Map::new();
     for block in raw.split("\n\thero_").skip(1) {
         let key = block.split_whitespace().next().context("No hero key")?;
@@ -28,13 +33,76 @@ fn released(raw: &str) -> Result<Map<u32, String>> {
         let id = field("m_HeroID")
             .context("Missing released hero ID")?
             .parse::<u32>()?;
+        let model = field("m_strModelName")
+            .and_then(|v| v.strip_prefix("resource_name:\"")?.strip_suffix('"'));
         ensure!(
-            id > 0 && roster.insert(id, key.to_owned()).is_none(),
+            id > 0 && roster.insert(id, Hero { key, model }).is_none(),
             "Duplicate or invalid released hero ID"
         );
     }
     ensure!(!roster.is_empty(), "Unrecognized release roster");
     Ok(roster)
+}
+
+pub(crate) fn models(dir: &Path) -> Result<Map<String, BTreeSet<String>>> {
+    let raw = fs::read_to_string(dir.join("heroes.vdata"))?;
+    released(&raw)?
+        .into_iter()
+        .map(|(id, hero)| {
+            let name = hero
+                .model
+                .with_context(|| format!("Missing model for released hero {id}"))?;
+            Ok((format!("hero_{id}"), BTreeSet::from([name.into()])))
+        })
+        .collect()
+}
+
+// An ability can change another actor's appearance. Ownership alone cannot
+// establish which hero or state the model represents in an image.
+pub(crate) fn ability_models(raw: &str) -> Result<Map<String, BTreeSet<String>>> {
+    let mut result = Map::<String, BTreeSet<String>>::new();
+    let mut ability = None;
+    for line in raw.lines() {
+        if line.starts_with('\t') && !line.starts_with("\t\t") {
+            if line.trim() != "{" {
+                ability = line.trim().strip_suffix(" =").filter(|s| !s.is_empty());
+            }
+            continue;
+        }
+        let Some((field, value)) = line.trim().split_once(" = ") else {
+            continue;
+        };
+        if !matches!(field, "m_ModelName" | "m_SelfCubeModelName") {
+            continue;
+        }
+        let Some(name) = value
+            .strip_prefix("resource_name:\"")
+            .and_then(|v| v.strip_suffix('"'))
+            .filter(|n| !n.is_empty())
+        else {
+            anyhow::bail!("Unrecognized model in {ability:?}")
+        };
+        let key = ability.context("Model without ability name")?;
+        result
+            .entry(key.to_owned())
+            .or_default()
+            .insert(name.to_owned());
+    }
+    ensure!(!result.is_empty(), "No ability model references found");
+    Ok(result)
+}
+
+#[test]
+fn groups_forms_by_ability_without_promoting_them_to_classes() -> Result<()> {
+    let src = "\n\tspell = \n\t{\n\t\tm_ModelName = resource_name:\"models/a.vmdl\"\n\t\tm_ModelName = resource_name:\"models/a.vmdl\"\n\t\tm_previewModel = resource_name:\"models/other.vmdl\"\n\t}\n";
+    let refs = ability_models(src)?;
+    assert_eq!(
+        refs,
+        Map::from([("spell".into(), BTreeSet::from(["models/a.vmdl".into()]))])
+    );
+    assert!(ability_models("").is_err());
+    assert!(ability_models(&src.replace("resource_name", "bad")).is_err());
+    Ok(())
 }
 impl Roster {
     pub fn current(home: &Path) -> Result<Self> {
@@ -49,7 +117,8 @@ impl Roster {
         ))?;
         let published = released(&raw)?;
         let mut names = Map::new();
-        for (id, key) in published {
+        for (id, hero) in published {
+            let key = hero.key;
             let label = local
                 .lines()
                 .find_map(|s| {

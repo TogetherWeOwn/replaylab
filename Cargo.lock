@@ -994,6 +994,7 @@ dependencies = [
  "bzip2",
  "chrono",
  "clap",
+ "crc32fast",
  "font8x8",
  "fs2",
  "glam",

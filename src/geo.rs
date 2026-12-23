@@ -18,6 +18,8 @@ struct Node {
     hi: [f32; 3],
     b: u32,
 }
+#[path = "clip.rs"]
+pub(crate) mod clip;
 #[path = "skinning.rs"]
 mod skinning;
 pub(crate) const GEOMETRY_VERSION: u32 = 2;

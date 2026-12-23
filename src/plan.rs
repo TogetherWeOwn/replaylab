@@ -40,7 +40,7 @@ struct Candidate {
     command: String,
     pre_roll: u32,
 }
-struct View {
+pub(crate) struct View {
     eye: Vec3,
     dir: Vec3,
     right: Vec3,
@@ -988,7 +988,7 @@ fn hands_can_enter_when_the_neighbouring_tower_is_offscreen() {
 }
 
 impl View {
-    fn project(&self, p: Vec3, width: u32, height: u32) -> Option<[f32; 3]> {
+    pub(crate) fn project(&self, p: Vec3, width: u32, height: u32) -> Option<[f32; 3]> {
         let q = p - self.eye;
         let z = q.dot(self.dir);
         if z < 8. {
@@ -1002,7 +1002,7 @@ impl View {
         ])
     }
 }
-fn recorded_view(pose: [f64; 6]) -> View {
+pub(crate) fn recorded_view(pose: [f64; 6]) -> View {
     fly_view(
         [pose[0] as f32, pose[1] as f32, pose[2] as f32],
         [pose[3] as f32, pose[4] as f32],
