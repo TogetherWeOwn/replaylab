@@ -105,7 +105,7 @@ fn steps<'a>(
                 if !model.skeletons.contains(&meta.skeleton) {
                     return Err("unlinked_skeleton");
                 }
-                if meta.additive || meta.float_channels || meta.secondary || meta.model_space {
+                if meta.float_channels || meta.secondary || meta.model_space {
                     return Err("additional_animation_data");
                 }
                 let clip = sample.clip.strip_suffix(".vnmclip").ok_or("unknown_clip")?;
@@ -113,27 +113,34 @@ fn steps<'a>(
                 if (meta.seconds - end).abs() > 0.0001 {
                     return Err("different_duration");
                 }
-                clip::Step::Clip {
-                    clip,
-                    seconds: sample.phase * end,
+                let seconds = sample.phase * end;
+                if meta.additive {
+                    clip::Step::Delta { clip, seconds }
+                } else {
+                    clip::Step::Clip { clip, seconds }
                 }
             }
-            6 => {
+            6 | 7 | 9 => {
                 let blend = data
                     .blends
                     .iter()
                     .find(|v| v.task == i)
                     .ok_or("missing_blend")?;
-                if blend.masked() {
+                let supported = match t.kind {
+                    9 => blend.full_layer(),
+                    _ => !blend.masked(),
+                };
+                if !supported {
                     return Err("masked_blend");
                 }
                 let [a, b] = t.inputs.as_slice() else {
                     return Err("unknown_blend");
                 };
-                clip::Step::Blend {
-                    from: usize::from(*a),
-                    to: usize::from(*b),
-                    weight: blend.weight,
+                let (from, to, weight) = (usize::from(*a), usize::from(*b), blend.weight);
+                if t.kind == 7 {
+                    clip::Step::Add { from, to, weight }
+                } else {
+                    clip::Step::Blend { from, to, weight }
                 }
             }
             _ => return Err("unsupported_pose_modifier"),
@@ -347,7 +354,7 @@ pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -
         _ => None,
     };
     let body = Report {
-        schema: 5,
+        schema: 6,
         match_id: mid,
         demo: receipt.sha256,
         entity: single.map(|a| a.entity),
@@ -366,7 +373,7 @@ pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -
         measurements_requested: measure,
         measured_samples,
         cameras: &request.cameras,
-        note: "Research only. Inferred inputs and optional glTF joint matrices and mesh bounds in scene coordinates. Final in-game poses and pixel alignment are unverified.",
+        note: "Research only. Inferred inputs and optional glTF joint matrices and mesh bounds in scene coordinates. No cloth simulation. Final in-game poses and pixel alignment are unverified.",
     };
     let parent = out.parent().context("missing parent")?;
     let mut file = tempfile::NamedTempFile::new_in(if parent.as_os_str().is_empty() {

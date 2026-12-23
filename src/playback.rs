@@ -38,6 +38,18 @@ pub(crate) struct Blend {
     masks: Vec<MaskOp>,
 }
 impl Blend {
+    pub fn full_layer(&self) -> bool {
+        self.weight_u8 == 255
+            && matches!(
+                self.masks.as_slice(),
+                [MaskOp {
+                    operation: 1,
+                    weight_u8: Some(255),
+                    ..
+                }]
+            )
+    }
+
     pub fn masked(&self) -> bool {
         !self.masks.is_empty()
     }
@@ -242,6 +254,33 @@ mod tests {
         assert!(result.blends[0].masks.is_empty());
         assert!(decode(&tasks, &body[..5], &["a"], "actor", &anim).is_none());
     }
+    #[test]
+    fn full_layer_requires_both_weights_and_a_single_constant() {
+        let task = |weight: u8, mask: u8, code: u8| {
+            let packet = 3u32 | (u32::from(code) << 6) | (u32::from(mask) << 9);
+            Blend {
+                task: 2,
+                weight_u8: weight,
+                weight: f32::from(weight) / 255.,
+                masks: masks(
+                    &mut Bits {
+                        bytes: &packet.to_le_bytes(),
+                        offset: 0,
+                    },
+                    1,
+                )
+                .unwrap(),
+            }
+        };
+        assert!(task(255, 255, 1).full_layer());
+        assert!(!task(254, 255, 1).full_layer());
+        assert!(!task(255, 254, 1).full_layer());
+        assert!(!task(255, 0, 0).full_layer());
+        let mut pair = task(255, 255, 1);
+        pair.masks.extend(task(255, 255, 1).masks);
+        assert!(!pair.full_layer());
+    }
+
     #[test]
     fn mask_list_checks_references_and_rejects_truncation() {
         let parse = |data: &[u8]| {

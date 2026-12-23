@@ -43,6 +43,34 @@ impl Measurement {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Space {
+    Base,
+    Delta,
+}
+
+impl Space {
+    fn defaults(self, node: &gltf::Node<'_>) -> Result<([f32; 3], [f32; 4], [f32; 3])> {
+        let Transform::Decomposed {
+            translation,
+            rotation,
+            scale,
+        } = node.transform()
+        else {
+            bail!("Cannot blend a matrix channel")
+        };
+        Ok(match self {
+            Self::Base => (translation, rotation, scale),
+            Self::Delta => ([0.; 3], [0., 0., 0., 1.], [1.; 3]),
+        })
+    }
+}
+
+struct Pose {
+    space: Space,
+    channels: Vec<Option<Tracks>>,
+}
+
 #[derive(Default)]
 struct Tracks {
     translation: Option<[f32; 3]>,
@@ -52,15 +80,8 @@ struct Tracks {
 }
 
 impl Tracks {
-    fn blend(node: &gltf::Node<'_>, a: &Self, b: &Self, amount: f64) -> Result<Self> {
-        let Transform::Decomposed {
-            translation,
-            rotation: rot,
-            scale,
-        } = node.transform()
-        else {
-            bail!("Cannot blend a matrix channel")
-        };
+    fn blend(node: &gltf::Node<'_>, a: &Self, b: &Self, amount: f64, space: Space) -> Result<Self> {
+        let (translation, rot, scale) = space.defaults(node)?;
         let mix = |x: Option<[f32; 3]>, y: Option<[f32; 3]>, rest| -> Result<_> {
             if x.is_none() && y.is_none() {
                 return Ok(None);
@@ -106,6 +127,35 @@ impl Tracks {
             rotation: q,
             scale: mix(a.scale, b.scale, scale)?,
             weights,
+        })
+    }
+
+    fn add(
+        node: &gltf::Node<'_>,
+        a: &Self,
+        delta: &Self,
+        amount: f64,
+        space: Space,
+    ) -> Result<Self> {
+        let (translation, rot, _) = space.defaults(node)?;
+        let translation = if let Some(offset) = delta.translation {
+            let base = vector(a.translation.unwrap_or(translation))?;
+            Some((base + vector(offset)? * amount).as_vec3().to_array())
+        } else {
+            a.translation
+        };
+        let rotation = if let Some(offset) = delta.rotation {
+            let base = rotation(a.rotation.unwrap_or(rot))?;
+            let change = DQuat::IDENTITY.slerp(rotation(offset)?, amount);
+            Some((base * change).normalize().as_quat().to_array())
+        } else {
+            a.rotation
+        };
+        Ok(Self {
+            translation,
+            rotation,
+            scale: a.scale,
+            weights: a.weights.clone(),
         })
     }
 
@@ -175,6 +225,7 @@ fn read_tracks(
     rest: &[Option<DMat4>],
     data: &[u8],
     seconds: f32,
+    space: Space,
 ) -> Result<(Vec<Option<Tracks>>, f32)> {
     let mut tracks: Vec<Option<Tracks>> = (0..rest.len()).map(|_| None).collect();
     let mut duration = 0_f32;
@@ -218,6 +269,7 @@ fn read_tracks(
                 "Invalid rotation accessor"
             ),
             Property::MorphTargetWeights => {
+                ensure!(space == Space::Base, "Unsupported delta morph weights");
                 stride = channel
                     .target()
                     .node()
@@ -245,8 +297,14 @@ fn read_tracks(
             .collect();
         let duplicate = match reader.read_outputs().context("Missing animation keys")? {
             ReadOutputs::Translations(keys) | ReadOutputs::Scales(keys) => {
-                let key = sample(&times, keys.map(vector), mode, seconds, DVec3::lerp)?;
-                let slot = if channel.target().property() == Property::Translation {
+                let keys = keys.map(|v| {
+                    if space == Space::Delta && property == Property::Scale {
+                        ensure!(v == [1.; 3], "Unsupported non-unit delta scale");
+                    }
+                    vector(v)
+                });
+                let key = sample(&times, keys, mode, seconds, DVec3::lerp)?;
+                let slot = if property == Property::Translation {
                     &mut node.translation
                 } else {
                     &mut node.scale
@@ -418,7 +476,9 @@ fn measure_glb(glb: gltf::Gltf, clip: &str, seconds: f32) -> Result<Measurement>
 
 pub(crate) enum Step<'a> {
     Clip { clip: &'a str, seconds: f32 },
+    Delta { clip: &'a str, seconds: f32 },
     Blend { from: usize, to: usize, weight: f32 },
+    Add { from: usize, to: usize, weight: f32 },
 }
 
 pub(crate) struct Sampler {
@@ -480,47 +540,69 @@ impl Sampler {
             .scenes()
             .nth(self.scene_index)
             .context("Scene is missing")?;
-        let mut outputs: Vec<Vec<Option<Tracks>>> = Vec::with_capacity(steps.len());
+        let mut outputs: Vec<Pose> = Vec::with_capacity(steps.len());
         let mut time = None;
         for step in steps {
-            let tracks = match *step {
-                Step::Clip { clip, seconds } => {
+            let pose = match *step {
+                Step::Clip { clip, seconds } | Step::Delta { clip, seconds } => {
+                    let space = if matches!(step, Step::Delta { .. }) {
+                        Space::Delta
+                    } else {
+                        Space::Base
+                    };
                     ensure!(seconds.is_finite() && seconds >= 0., "Invalid sample time");
                     let mut matches = glb.animations().filter(|a| a.name() == Some(clip));
                     let animation = matches.next().context("No exact clip name match")?;
                     ensure!(matches.next().is_none(), "Ambiguous clip name");
-                    let (tracks, duration) = read_tracks(animation, rest, &buffers[0], seconds)?;
+                    let (channels, duration) =
+                        read_tracks(animation, rest, &buffers[0], seconds, space)?;
                     if steps.len() == 1 {
                         time = Some((seconds, duration));
                     }
-                    tracks
+                    Pose { space, channels }
                 }
-                Step::Blend { from, to, weight } => {
+                Step::Blend { from, to, weight } | Step::Add { from, to, weight } => {
                     ensure!((0.0..=1.0).contains(&weight), "Invalid blend weight");
                     let first = outputs.get(from).context("Missing first pose")?;
                     let second = outputs.get(to).context("Missing second pose")?;
+                    let space = first.space;
+                    let combine = if matches!(step, Step::Add { .. }) {
+                        ensure!(
+                            second.space == Space::Delta,
+                            "Expected a delta on the right"
+                        );
+                        Tracks::add
+                    } else {
+                        ensure!(space == second.space, "Cannot blend base and delta poses");
+                        Tracks::blend
+                    };
                     let defaults = Tracks::default();
-                    glb.nodes()
-                        .zip(first)
-                        .zip(second)
+                    let channels = glb
+                        .nodes()
+                        .zip(&first.channels)
+                        .zip(&second.channels)
                         .map(|((node, a), b)| {
                             if a.is_none() && b.is_none() {
                                 return Ok(None);
                             }
-                            Tracks::blend(
+                            combine(
                                 &node,
                                 a.as_ref().unwrap_or(&defaults),
                                 b.as_ref().unwrap_or(&defaults),
                                 f64::from(weight),
+                                space,
                             )
                             .map(Some)
                         })
-                        .collect::<Result<_>>()?
+                        .collect::<Result<_>>()?;
+                    Pose { space, channels }
                 }
             };
-            outputs.push(tracks);
+            outputs.push(pose);
         }
-        let tracks = outputs.pop().context("No animation steps")?;
+        let pose = outputs.pop().context("No animation steps")?;
+        ensure!(pose.space == Space::Base, "Cannot skin a delta pose");
+        let tracks = pose.channels;
         let locals = glb
             .nodes()
             .zip(&tracks)
@@ -669,6 +751,122 @@ mod tests {
         let mut glb = gltf::Gltf::from_slice(&serde_json::to_vec(doc)?)?;
         glb.blob = Some(data.to_vec());
         measure_glb(glb, "test", seconds)
+    }
+
+    fn layers() -> Result<Sampler> {
+        let (mut doc, data) = fixture();
+        let c = std::f32::consts::FRAC_1_SQRT_2;
+        doc["nodes"][1]["rotation"] = json!([c, 0., 0., c]);
+        doc["nodes"][1]["scale"] = json!([3, 3, 3]);
+        doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":0}]);
+        doc["accessors"].as_array_mut().unwrap().extend([
+            json!({"bufferView":6,"count":1,"componentType":5126,"type":"SCALAR","min":[0.5],"max":[0.5]}),
+            json!({"bufferView":7,"count":1,"componentType":5126,"type":"VEC3"}),
+        ]);
+        for (name, node, path, input, output) in [
+            ("morph", 2, "weights", 3, 6),
+            ("shift", 1, "translation", 3, 4),
+            ("turn", 1, "rotation", 3, 5),
+            ("unit", 1, "scale", 8, 9),
+        ] {
+            doc["animations"].as_array_mut().unwrap().push(json!({
+                "name": name, "samplers": [{"input":input,"output":output}],
+                "channels": [{"sampler":0,"target":{"node":node,"path":path}}]
+            }));
+        }
+        let mut glb = gltf::Gltf::from_slice(&serde_json::to_vec(&doc)?)?;
+        glb.blob = Some(data);
+        Sampler::new(glb)
+    }
+
+    #[test]
+    fn adds_sparse_local_deltas_after_blending_or_composing_them() -> Result<()> {
+        let sampler = layers()?;
+        for (combine, weight) in [
+            (
+                Step::Blend {
+                    from: 1,
+                    to: 2,
+                    weight: 0.5,
+                },
+                1.,
+            ),
+            (
+                Step::Add {
+                    from: 1,
+                    to: 2,
+                    weight: 1.,
+                },
+                0.5,
+            ),
+        ] {
+            let steps = [
+                Step::Clip {
+                    clip: "morph",
+                    seconds: 0.,
+                },
+                Step::Delta {
+                    clip: "shift",
+                    seconds: 1.,
+                },
+                Step::Delta {
+                    clip: "turn",
+                    seconds: 2.,
+                },
+                combine,
+                Step::Add {
+                    from: 0,
+                    to: 3,
+                    weight,
+                },
+            ];
+            let result = sampler.evaluate(&steps, Some(&[0]), true, None)?;
+            assert_eq!(result.joints[0].world_columns[3], [5., 0., 0., 1.]);
+            let offset = 1.5 * 3. * std::f64::consts::FRAC_1_SQRT_2;
+            for (a, b) in result.meshes[0]
+                .aabb_min
+                .iter()
+                .zip([5. + offset, 0., offset])
+            {
+                assert!((a - b).abs() < 1e-6);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_delta_channels_and_pose_spaces() -> Result<()> {
+        let sampler = layers()?;
+        let base = || Step::Clip {
+            clip: "test",
+            seconds: 2.,
+        };
+        let delta = |clip| Step::Delta { clip, seconds: 0. };
+        let add = |weight| Step::Add {
+            from: 0,
+            to: 1,
+            weight,
+        };
+        let invalid = |steps: &[Step<'_>]| sampler.evaluate(steps, None, false, None).is_err();
+        assert!(invalid(&[delta("shift")]));
+        assert!(invalid(&[
+            base(),
+            delta("shift"),
+            Step::Blend {
+                from: 0,
+                to: 1,
+                weight: 0.
+            }
+        ]));
+        assert!(invalid(&[base(), base(), add(0.)]));
+        assert!(invalid(&[delta("shift"), delta("turn"), add(1.)]));
+        assert!(invalid(&[base(), delta("shift"), add(f32::NAN)]));
+        for clip in ["test", "morph"] {
+            assert!(invalid(&[base(), delta(clip), add(0.)]));
+        }
+        let result = sampler.evaluate(&[base(), delta("unit"), add(1.)], None, false, None)?;
+        assert!((result.meshes[0].aabb_min[1] - 2.).abs() < 1e-6);
+        Ok(())
     }
 
     #[test]

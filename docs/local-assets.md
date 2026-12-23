@@ -70,7 +70,11 @@ For the verified animation library on client 6938, **inferred_tasks** describes 
 & $lab motion-batch .\plan.json .\fight-measured.json --measure
 ```
 
-With **--measure**, supported rows include joint transforms stored in column-major order, selected mesh bounds and vertex displacement from the rest pose. All use the glTF scene coordinate system. A single ordinary clip or unmasked local transform blends are candidates. A mask, additive layer, look adjustment, other unsupported modifier or missing mesh selection keeps the row in the report with a reason under **measurement_hold**. **pose_reconstructed** stays false until a final in-game pose has been established.
+With **--measure**, supported rows include joint transforms stored in column-major order, selected mesh bounds and vertex displacement from the rest pose. All use the glTF scene coordinate system. Read **measurement_hold** for each unsupported row. **pose_reconstructed** stays false until a final in-game pose has been established.
+
+Schema 6 separates ordinary samples from additive tracks. ReplayLab interpolates ordinary poses with one another and deltas with one another. It can add a weighted local delta to a base. A missing delta contributes no translation or rotation. For a full-weight replacement the layer weight and the single constant mask must both be 255. A partial bone mask or look adjustment can still hold the row. A delta on its own cannot define the actor.
+
+Use the raw tracks that **prepare** extracts. Composing a delta over the reference pose during export would apply the base twice. The sampler preserves the base scale and morph weights. It rejects a non-unit delta scale or a delta morph channel. It does not simulate cloth. Helper joints outside the animation skeleton can diverge from the game even when all skeleton transforms match.
 
 The example at tick 9578 uses two inputs, deployment and idle. Tick 9580 includes an extra adjustment. Tick 9602 has one melee clip. The examples exercise three different decisions in the same recorded encounter.
 
