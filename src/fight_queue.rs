@@ -13,6 +13,12 @@ pub(crate) struct Options {
     study: PathBuf,
     /// New queue file for sequence or readout.
     out: PathBuf,
+    #[command(flatten)]
+    criteria: Criteria,
+}
+
+#[derive(clap::Args, serde::Deserialize)]
+pub(super) struct Criteria {
     /// Maximum number of different encounters in each screen zone.
     #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u8).range(1..=32))]
     per_zone: u8,
@@ -234,8 +240,11 @@ fn choose<'a>(
 
 impl Options {
     pub(crate) fn run(self) -> Result<()> {
-        super::publish(&self.study, &self.out, Some(&self))
+        super::publish(&self.study, &self.out, Some(&self.criteria))
     }
+}
+
+impl Criteria {
     pub(super) fn select(
         &self,
         motion: &Motion,
@@ -244,6 +253,10 @@ impl Options {
         study: &Value,
         digest: &str,
     ) -> Result<Value> {
+        ensure!(
+            (1..=32).contains(&self.per_zone) && self.min_gap > 0 && self.pause_after <= 128,
+            "Invalid camera selection"
+        );
         let area = HudView::InsetClear.viewport([2560, 1440])?;
         ensure!(
             study["viewport"] == json!(area),
@@ -356,10 +369,8 @@ mod tests {
         }
     }
 
-    fn option() -> Options {
-        Options {
-            study: PathBuf::new(),
-            out: PathBuf::new(),
+    fn option() -> Criteria {
+        Criteria {
             per_zone: 1,
             edges_only: false,
             pause_after: 2,
@@ -515,8 +526,26 @@ mod tests {
         )?;
         let study = json!({"viewport":HudView::InsetClear.viewport([2560,1440])?});
         let review = json!({"review":[{"view":0,"additional_actors":[{}]}]});
-        let select = |o: Options, v: FightView| o.select(&motion, &[v], &review, &study, "digest");
+        let select = |o: Criteria, v: FightView| o.select(&motion, &[v], &review, &study, "digest");
         let q = select(option(), v)?;
+        let parsed: Criteria = serde_json::from_value(q.clone())?;
+        assert_eq!(select(parsed, view(9, 2400, "neutral_plant"))?, q);
+        for (field, invalid) in [
+            ("min_gap", 0),
+            ("per_zone", 0),
+            ("per_zone", 33),
+            ("pause_after", 129),
+        ] {
+            let mut changed = q.clone();
+            changed[field] = json!(invalid);
+            assert!(
+                select(
+                    serde_json::from_value(changed)?,
+                    view(9, 2400, "neutral_plant")
+                )
+                .is_err()
+            );
+        }
         let r = &q["rows"][0];
         assert_eq!(q["zones"][9], 1);
         assert_eq!(r["mode"], "fly");
@@ -539,7 +568,7 @@ mod tests {
         );
         assert!(
             select(
-                Options {
+                Criteria {
                     exclude_ticks: vec![2400],
                     ..option()
                 },
@@ -549,7 +578,7 @@ mod tests {
         );
         assert!(
             select(
-                Options {
+                Criteria {
                     edges_only: true,
                     ..option()
                 },

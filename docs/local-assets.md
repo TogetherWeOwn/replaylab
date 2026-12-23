@@ -147,6 +147,37 @@ For the verified animation library shared by clients 6938 and 6950, **inferred_t
 
 **playback** contains the inferred clip inputs, unsigned 16-bit phase, nominal time, 8-bit blend weights and mask operations. The source clip duration is printed with limited precision. For a mesh measurement the phase selects a fraction of the interval from the first source keyframe to the last. Bit offsets start after the leading four bytes. A shorter sequence can leave stale bytes at the end of the buffer. Playback is withheld when the animation library changes, the graph stops updating, the leading word differs from the network tick, a required resource fails to resolve or the graph context is unsupported. See **playback_hold**. A current timestamp alone cannot establish that the camera saw this pose.
 
+### Use the recorded cameras
+
+A **verify-frames** sheet lists the calibration image, uncompressed recording and match number. Each shot references the original queue, a zero-based row, the console before the forward step, the console after arrival with the camera readback and the clean image. Keep the queue exactly as written. Paths in the sheet can be relative to the sheet.
+
+```json
+{
+  "reference": "calibration.png",
+  "replay": "159579780.dem",
+  "match_id": 159579780,
+  "shots": [
+    {"queue":"views.json","row":0,"before":"start.png","arrived":"arrival.png","image":"clean.png"}
+  ]
+}
+```
+
+```powershell
+& $lab verify-frames .\sheet.json .\observed --fight-study .\fight-crowd
+```
+
+With **--fight-study**, use a single original **fight-queue** from that study. The sheet can cover a subset of its rows. Add **--prepared** with the generation name for offline use. The matching recording must already be in the ReplayLab library. The command regenerates the selection from the verified study and checks its file digest against each capture. It measures each camera at the position and angles the game reported. The actors come from every eligible view at the original study tick. The optional pause offset changes when playback stops. It never advances the measured actors. The check for repeated recipes follows the source study.
+
+The output includes **motion-plan.json**, **motion.json** and their hashes in **receipt.json**. A failed comparison leaves the destination unpublished. Captures remain pending pixel review. Without **--fight-study**, verification still checks the recording in the sheet and the matching installed client or saved generation. It needs no copy of that recording in the library.
+
+Add **--compare-neutral-lag 6** to write a second measurement of each hero and neutral. This value means six ticks before the study pose. With a pause offset of two, the hero and both positions use the pose two ticks before the pause, and the neutral animation uses the pose eight ticks before the pause.
+
+```powershell
+& $lab verify-frames .\sheet.json .\observed-and-control --fight-study .\fight-crowd --compare-neutral-lag 6
+```
+
+**timing-plan.json** and **timing.json** omit all bystanders and use fresh recipes. Their hashes appear under **measurements.pair_control** in the receipt. Use this pair to test image alignment only. **motion.json** still covers the full set of selected actors with the study's original timing and repeat policy. Missing history, a discontinuity in the neutral's graph or a history tick that is also a requested camera tick can block the comparison. Use separate sheets for conflicting camera ticks. A held pose remains unresolved.
+
 ### Check a one-tick animation repeat
 
 ```powershell

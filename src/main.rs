@@ -322,6 +322,25 @@ fn import_replay_takes_one_local_file_and_a_positive_budget() {
 }
 
 #[test]
+fn timing_control_needs_a_study_and_a_positive_lag() {
+    let parse = |extra: &[&str]| {
+        Args::try_parse_from(
+            ["replaylab", "verify-frames", "sheet.json", "out"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+    };
+    assert!(parse(&["--compare-neutral-lag", "6"]).is_err());
+    for lag in ["0", "-1", "1.5", "4294967296"] {
+        assert!(parse(&["--fight-study", "run", "--compare-neutral-lag", lag]).is_err());
+    }
+    assert!(
+        matches!(parse(&["--fight-study","run","--compare-neutral-lag","6"]).unwrap().command,
+    Action::VerifyFrames(proof::VerifyFrames{compare_neutral_lag:Some(lag),..}) if lag.get()==6)
+    );
+}
+
+#[test]
 fn prepared_studies_require_one_named_generation() {
     let parse = |command: &str, extra: &[&str]| {
         let inputs: &[&str] = if command == "motion" {
@@ -337,6 +356,21 @@ fn prepared_studies_require_one_named_generation() {
         )
     };
     let tag = "build-123-1700000000000000000";
+    assert!(parse("verify-frames", &["--prepared", tag]).is_ok());
+    assert!(parse("verify-frames", &["--prepared", "current"]).is_err());
+    assert!(matches!(
+        parse(
+            "verify-frames",
+            &["--fight-study", "run", "--prepared", tag]
+        )
+        .unwrap()
+        .command,
+        Action::VerifyFrames(proof::VerifyFrames {
+            fight_study: Some(_),
+            prepared: Some(_),
+            ..
+        })
+    ));
     assert!(matches!(
         parse(
             "fight-study",
@@ -611,7 +645,7 @@ fn main() -> Result<()> {
         Action::Similar(a) => quality::similar::run(a)?,
         Action::Capture(c) => capture::capture(c)?,
         Action::Readout(a) => readout::run(a)?,
-        Action::VerifyFrames(a) => proof::run(a)?,
+        Action::VerifyFrames(a) => proof::run(&dir, a)?,
         Action::Ingest(i) => ingest::run(i)?,
         Action::Filter { classes, exclude } => println!(
             "{}",

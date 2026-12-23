@@ -6,6 +6,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
 
+#[path = "fight_capture.rs"]
+pub(crate) mod capture;
 #[path = "fight_queue.rs"]
 pub(crate) mod queue;
 
@@ -319,27 +321,56 @@ pub(crate) fn run(dir: &Path, out: &Path) -> Result<()> {
     publish(dir, out, None)
 }
 
-fn publish(dir: &Path, out: &Path, queue: Option<&queue::Options>) -> Result<()> {
-    ensure!(!out.exists(), "Choose a new report");
+fn verify_files(dir: &Path, study: &Value, digest: &str) -> Result<()> {
+    ensure!(
+        install::sha(&dir.join("study.json"))? == digest,
+        "Study changed"
+    );
+    for name in ["exchanges.json", "views.json", "plan.json", "motion.json"] {
+        ensure!(
+            study["sha256"][name] == install::sha(&dir.join(name))?,
+            "Study file changed: {name}"
+        );
+    }
+    Ok(())
+}
+
+struct Checked {
+    digest: String,
+    study: Value,
+    views: Vec<FightView>,
+    motion: Motion,
+    review: Value,
+}
+
+fn checked(dir: &Path) -> Result<Checked> {
     let summary = dir.join("study.json");
     let digest = install::sha(&summary)?;
     let study: Value = read(&summary)?;
-    let verify = || -> Result<()> {
-        ensure!(install::sha(&summary)? == digest, "Study changed");
-        for name in ["exchanges.json", "views.json", "plan.json", "motion.json"] {
-            ensure!(
-                study["sha256"][name] == install::sha(&dir.join(name))?,
-                "Study file changed: {name}"
-            );
-        }
-        Ok(())
-    };
-    verify()?;
+    verify_files(dir, &study, &digest)?;
     let views: Vec<FightView> = read(&dir.join("views.json"))?;
     let (motion, review) = validated(&views, &study, dir)?;
     if let Some(first) = study.get("cross_view") {
         ensure!(first == &review, "Review changed");
     }
+    Ok(Checked {
+        digest,
+        study,
+        views,
+        motion,
+        review,
+    })
+}
+
+fn publish(dir: &Path, out: &Path, queue: Option<&queue::Criteria>) -> Result<()> {
+    ensure!(!out.exists(), "Choose a new report");
+    let Checked {
+        digest,
+        study,
+        views,
+        motion,
+        review,
+    } = checked(dir)?;
     let (result, message) = if let Some(q) = queue {
         let plan = q.select(&motion, &views, &review, &study, &digest)?;
         let message = json!({"queue":out, "selected":plan["selected"],"zones":plan["zones"]});
@@ -359,7 +390,7 @@ fn publish(dir: &Path, out: &Path, queue: Option<&queue::Options>) -> Result<()>
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(&mut tmp, &result)?;
     tmp.as_file().sync_all()?;
-    verify()?;
+    verify_files(dir, &study, &digest)?;
     tmp.persist_noclobber(out)?;
     println!("{message}");
     Ok(())

@@ -12,6 +12,15 @@ pub struct VerifyFrames {
     pub sheet: PathBuf,
     /// New pending-review directory. One match per sheet.
     pub out: PathBuf,
+    /// Also measure the recorded free cameras against the study that generated the queue.
+    #[arg(long)]
+    pub fight_study: Option<PathBuf>,
+    /// Also compare the main pair with an earlier neutral animation, retaining the study positions.
+    #[arg(long, requires = "fight_study", value_name = "TICKS")]
+    pub compare_neutral_lag: Option<std::num::NonZeroU32>,
+    /// Verify against a saved generation of the matching client without querying Steam.
+    #[arg(long, value_name = "GENERATION")]
+    pub prepared: Option<install::Generation>,
 }
 
 #[derive(Deserialize)]
@@ -96,7 +105,7 @@ pub(super) fn picture(path: &Path) -> Result<(RgbImage, String)> {
     ensure!(install::sha(path)? == sha, "Capture changed while reading");
     Ok((pixels, sha))
 }
-pub fn run(args: VerifyFrames) -> Result<()> {
+pub fn run(home: &Path, args: VerifyFrames) -> Result<()> {
     ensure!(!args.out.exists(), "Use a fresh destination");
     let input = install::sha(&args.sheet)?;
     let sheet: Sheet = read(&args.sheet)?;
@@ -119,6 +128,8 @@ pub fn run(args: VerifyFrames) -> Result<()> {
     let mut photos = BTreeSet::new();
     let mut rows = BTreeSet::new();
     let mut receipts = vec![];
+    let inputs = install::Study::open(home, args.prepared)?;
+    let first_queue = root.join(&sheet.shots[0].queue);
     for (i, s) in sheet.shots.into_iter().enumerate() {
         let queue = root.join(s.queue);
         let qhash = install::sha(&queue)?;
@@ -150,19 +161,22 @@ pub fn run(args: VerifyFrames) -> Result<()> {
         end.verify(row, start.tick)?;
         let patches =
             continuity(&arrived, &clean).with_context(|| format!("Shot {i} continuity"))?;
-        capture::capture(capture::Capture {
-            queue: queue.clone(),
-            row: s.row,
-            image: image.clone(),
-            out: stage.path().to_path_buf(),
-            demo_tick: end.tick,
-            engine_tick: end.engine,
-            from: start.tick,
-            match_id: sheet.match_id,
-            view: "clean".into(),
-            getpos: end.pose.clone(),
-            replay: replay.clone(),
-        })?;
+        capture::for_source(
+            capture::Capture {
+                queue: queue.clone(),
+                row: s.row,
+                image: image.clone(),
+                out: stage.path().to_path_buf(),
+                demo_tick: end.tick,
+                engine_tick: end.engine,
+                from: start.tick,
+                match_id: sheet.match_id,
+                view: "clean".into(),
+                getpos: end.pose.clone(),
+                replay: replay.clone(),
+            },
+            &inputs.source,
+        )?;
         ensure!(
             install::sha(&queue)? == qhash && install::sha(&image)? == ch,
             "Shot inputs changed"
@@ -178,15 +192,24 @@ pub fn run(args: VerifyFrames) -> Result<()> {
         write(&p, &pending)?;
         receipts.push(proof);
     }
+    let mut receipt = json!({"state":"pending_pixel_review","match_id":sheet.match_id,
+         "demo_sha256":demo_hash,"sheet_sha256":input,"shots":receipts});
+    if let Some(dir) = args.fight_study {
+        receipt["measurements"] = plan::fights::review::capture::measure(
+            &inputs,
+            &dir,
+            &first_queue,
+            &receipts,
+            stage.path(),
+            args.compare_neutral_lag,
+        )?;
+    }
     ensure!(
         install::sha(&args.sheet)? == input && install::sha(&replay)? == demo_hash,
         "Sheet or replay changed"
     );
-    write(
-        &stage.path().join("receipt.json"),
-        &json!({"state":"pending_pixel_review","match_id":sheet.match_id,
-         "demo_sha256":demo_hash,"sheet_sha256":input,"shots":receipts}),
-    )?;
+    inputs.check()?;
+    write(&stage.path().join("receipt.json"), &receipt)?;
     fs::rename(stage.path(), args.out)?;
     println!(
         "Verified clocks, poses and scene continuity on {} captures. All require visual review.",
