@@ -51,6 +51,8 @@ pub enum FieldValue {
     Boolean(bool),
     /// String value
     String(String),
+    /// Opaque CUtlBinaryBlock, including any embedded zero bytes.
+    BinaryBlock(Vec<u8>),
     /// 32-bit floating point value
     Float(f32),
 
@@ -86,6 +88,7 @@ impl FieldValue {
         match self {
             FieldValue::Boolean(_) => "Boolean",
             FieldValue::String(_) => "String",
+            FieldValue::BinaryBlock(_) => "BinaryBlock",
             FieldValue::Float(_) => "Float",
             FieldValue::Vector2D(_) => "Vector2D",
             FieldValue::Vector3D(_) => "Vector3D",

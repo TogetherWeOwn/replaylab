@@ -98,10 +98,9 @@ impl Decode for FieldDecoder {
                 reader.read_bool()
             }),
             FieldDecoder::String => FieldValue::String(reader.read_cstring()),
-            FieldDecoder::BinaryBlock => FieldValue::String({
+            FieldDecoder::BinaryBlock => FieldValue::BinaryBlock({
                 let n = reader.read_var_u32();
-                let bytes = reader.read_bytes(n);
-                String::from_utf8_lossy(&bytes).into_owned()
+                reader.read_bytes(n)
             }),
 
             FieldDecoder::Signed8(decoder) => decoder.decode(reader),
@@ -166,6 +165,42 @@ impl Skip for FieldDecoder {
     }
 }
 
+#[test]
+fn binary_block_wire_bytes_round_trip() {
+    for data in [
+        vec![],
+        vec![0x31, 0x00],
+        vec![0x00, 0xff, 0x80, 0x00, 0x41],
+        (0..=255).collect(),
+    ] {
+        let mut wire = Vec::new();
+        {
+            let mut writer = BitstreamWriter::new(&mut wire);
+            writer.write_bit(true).unwrap();
+            writer.write_var_u32(data.len() as u32).unwrap();
+            writer.write_bytes(&data).unwrap();
+            writer.write_var_u32(27).unwrap();
+            writer.flush().unwrap();
+        }
+        let mut reader = SliceReader::new(&wire);
+        reader.refill();
+        assert!(reader.read_bool());
+        let value = FieldDecoder::BinaryBlock.decode(&mut reader);
+        assert_eq!(reader.read_var_u32(), 27);
+        let mut encoded = Vec::new();
+        {
+            let mut writer = BitstreamWriter::new(&mut encoded);
+            writer.write_bit(true).unwrap();
+            FieldDecoder::BinaryBlock
+                .encode(&mut writer, &value)
+                .unwrap();
+            writer.write_var_u32(27).unwrap();
+            writer.flush().unwrap();
+        }
+        assert_eq!(encoded, wire);
+    }
+}
+
 impl Encode for FieldDecoder {
     #[inline]
     fn encode(&self, writer: &mut BitstreamWriter<'_>, value: &FieldValue) -> io::Result<()> {
@@ -173,9 +208,13 @@ impl Encode for FieldDecoder {
             FieldDecoder::Boolean => writer.write_bit(value.bool()),
             FieldDecoder::String => writer.write_cstring(&value.string()),
             FieldDecoder::BinaryBlock => {
-                let bytes = value.string();
-                writer.write_var_u32(bytes.len() as u32)?;
-                writer.write_bytes(bytes.as_bytes())
+                let FieldValue::BinaryBlock(bytes) = value else {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected binary block"));
+                };
+                let size = u32::try_from(bytes.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block too large"))?;
+                writer.write_var_u32(size)?;
+                writer.write_bytes(bytes)
             }
             FieldDecoder::Signed8(decoder) => decoder.encode(writer, value),
             FieldDecoder::Signed16 => writer.write_var_i32(value.i16() as i32),
@@ -493,6 +532,56 @@ pub(crate) struct QAngleDecoder {
     properties: FieldProperties,
 }
 
+#[test]
+fn precise_rotation_uses_signed_range_only_for_present_axes() {
+    let decoder = QAngleDecoder {
+        properties: FieldProperties {
+            encoder: Some(FieldEncoder::QAnglePrecise),
+            bit_count: 0,
+            encoder_flags: 0,
+            low_value: 0.0,
+            high_value: 0.0,
+        },
+    };
+    for (mask, raw, expected) in [
+        (0, [0, 0, 0], [0.0, 0.0, 0.0]),
+        (2, [0, 786432, 0], [0.0, 90.0, 0.0]),
+        (5, [262144, 0, 0], [-90.0, 0.0, -180.0]),
+        (7, [1, 524289, 1048575], [-179.99966, 0.00034332275, 179.99966]),
+    ] {
+        let mut wire = Vec::new();
+        {
+            let mut writer = BitstreamWriter::new(&mut wire);
+            writer.write_bits(3, mask).unwrap();
+            for (i, code) in raw.into_iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    writer.write_bits(20, code).unwrap();
+                }
+            }
+            writer.write_var_u32(27).unwrap();
+            writer.flush().unwrap();
+        }
+        let mut reader = SliceReader::new(&wire);
+        let value = decoder.decode(&mut reader);
+        let FieldValue::Vector3D(v) = value else { panic!() };
+        assert_eq!(v, expected);
+        reader.refill();
+        assert_eq!(reader.read_var_u32(), 27);
+        let mut copy = Vec::new();
+        {
+            let mut writer = BitstreamWriter::new(&mut copy);
+            decoder.encode(&mut writer, &value).unwrap();
+            writer.write_var_u32(27).unwrap();
+            writer.flush().unwrap();
+        }
+        assert_eq!(wire, copy);
+        let mut reader = SliceReader::new(&wire);
+        decoder.skip(&mut reader);
+        reader.refill();
+        assert_eq!(reader.read_var_u32(), 27);
+    }
+}
+
 impl Decode for QAngleDecoder {
     fn decode(&self, reader: &mut SliceReader) -> FieldValue {
         reader.refill();
@@ -510,20 +599,17 @@ impl Decode for QAngleDecoder {
         }
 
         if self.properties.encoder == Some(FieldEncoder::QAnglePrecise) {
-            let mut v = [0f32; 3];
-            let x = reader.read_bool();
-            let y = reader.read_bool();
-            let z = reader.read_bool();
-            if x {
-                v[0] = reader.read_angle(20);
-            }
-            if y {
-                v[1] = reader.read_angle(20);
-            }
-            if z {
-                v[2] = reader.read_angle(20);
-            }
-            return FieldValue::Vector3D(v);
+            let present = [reader.read_bool(), reader.read_bool(), reader.read_bool()];
+            return FieldValue::Vector3D(present.map(|set| {
+                if !set {
+                    0.0
+                } else if self.properties.bit_count == 0 {
+                    let signed = reader.read_bits(20) as i32 - (1 << 19);
+                    signed as f32 * (360.0 / 1048576.0)
+                } else {
+                    reader.read_angle(20)
+                }
+            }));
         }
 
         if self.properties.bit_count != 0 && self.properties.bit_count != 32 {
@@ -618,14 +704,13 @@ impl Encode for QAngleDecoder {
             writer.write_bit(v[0] != 0.0)?;
             writer.write_bit(v[1] != 0.0)?;
             writer.write_bit(v[2] != 0.0)?;
-            if v[0] != 0.0 {
-                writer.write_angle(v[0], 20)?;
-            }
-            if v[1] != 0.0 {
-                writer.write_angle(v[1], 20)?;
-            }
-            if v[2] != 0.0 {
-                writer.write_angle(v[2], 20)?;
+            for angle in v.into_iter().filter(|&value| value != 0.0) {
+                if self.properties.bit_count == 0 {
+                    let code = ((f64::from(angle) + 180.0) * (1048576.0 / 360.0)).round();
+                    writer.write_bits(20, code.rem_euclid(1048576.0) as u64)?;
+                } else {
+                    writer.write_angle(angle, 20)?;
+                }
             }
             return Ok(());
         }

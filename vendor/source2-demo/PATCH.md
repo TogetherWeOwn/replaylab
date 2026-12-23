@@ -10,4 +10,10 @@ Modified files include src/string_table/mod.rs, src/string_table/rewrite.rs, src
 
 ReplayLab also records packet entity command 1, which the reader previously skipped. Entity::left_stream() is true after this command and cleared by a creation or update. The observer sequence, entity lookup, stored fields, and writer output are unchanged. Only the sequential demo reader is used for this flag. Changes in src/entity/mod.rs, src/parser/demo/svc.rs and src/parser/demo/writer/entity.rs support this bit. Consumers must still check the picture. A positive health value can survive after the entity has left the stream.
 
-The decoder source also has one whitespace-only line normalized in src/entity/field/decoder.rs.
+ReplayLab preserves `CUtlBinaryBlock` as `FieldValue::BinaryBlock(Vec<u8>)` in the field decoder and encoder. AnimGraph 2 topology records contain arbitrary bytes. Converting them to UTF-8 replaced bytes and changed the record length. Regular string fields keep their existing behavior. The display reports the binary length. The change touches src/entity/field/decoder.rs, src/entity/field/value.rs and src/display.rs.
+
+    cargo test --manifest-path vendor/source2-demo/Cargo.toml --release --no-default-features --features deadlock --lib binary_block_wire_bytes_round_trip
+
+The client 6938 serializers for m_angRotation and m_playerAngles use qangle_precise with bit count zero. The decoder centers each present 20-bit value at 524288. Omitted axes stay at zero. Encoding reverses the conversion. The previous unsigned interpretation put a body with code 786432 at 270 degrees instead of 90. m_angEyeAngles uses a different, unchanged encoder. The [demofile-net parity notes](https://github.com/saul/demofile-net/blob/main/ENGINE_PARITY.md) describe this representation in Source 2. Four Deadlock replays provided the serializer and heading checks for this patch.
+
+    cargo test --manifest-path vendor/source2-demo/Cargo.toml --release --no-default-features --features deadlock --lib precise_rotation

@@ -135,6 +135,7 @@ impl Display for FieldValue {
         match self {
             FieldValue::Boolean(val) => write!(f, "{}", val),
             FieldValue::String(val) => write!(f, "\"{}\"", val),
+            FieldValue::BinaryBlock(val) => write!(f, "<{} bytes>", val.len()),
             FieldValue::Float(val) => write!(f, "{}", val),
             FieldValue::Vector2D(val) => write!(f, "[{}, {}]", val[0], val[1]),
             FieldValue::Vector3D(val) => write!(f, "[{}, {}, {}]", val[0], val[1], val[2]),
@@ -204,7 +205,7 @@ impl Display for FieldDecoder {
         let output = match &self {
             FieldDecoder::Boolean => "bool",
             FieldDecoder::String => "String",
-            FieldDecoder::BinaryBlock => "String",
+            FieldDecoder::BinaryBlock => "BinaryBlock",
             FieldDecoder::Signed8(_) => "i8",
             FieldDecoder::Signed16 => "i16",
             FieldDecoder::Signed32 => "i32",
