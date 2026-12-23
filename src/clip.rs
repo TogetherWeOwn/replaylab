@@ -9,7 +9,17 @@ use std::{borrow::Cow, collections::BTreeSet, path::Path};
 
 #[path = "look.rs"]
 mod look;
-pub(crate) use look::LookHold;
+#[path = "reach.rs"]
+mod reach;
+
+#[derive(Debug)]
+pub(crate) struct PoseHold(pub &'static str);
+impl std::fmt::Display for PoseHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for PoseHold {}
 
 #[derive(Serialize)]
 pub(crate) struct Measurement {
@@ -20,6 +30,8 @@ pub(crate) struct Measurement {
     touched_nodes: usize,
     touched_joints: usize,
     max_joint_translation: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    limb_distances: Vec<reach::Residual>,
     meshes: Vec<MeshMeasurement>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     joints: Vec<Joint>,
@@ -497,6 +509,11 @@ pub(crate) enum Step<'a> {
         to: usize,
         weight: f32,
     },
+    Reach {
+        from: usize,
+        limb: &'a crate::playback::Reach,
+        rig: &'a crate::animation::Skeleton,
+    },
     Look {
         from: usize,
         turn: &'a crate::playback::Look,
@@ -648,32 +665,19 @@ impl Sampler {
             .context("Scene is missing")?;
         let mut outputs: Vec<Pose> = Vec::with_capacity(steps.len());
         let mut time = None;
-        let mut follow = None;
-        let mut look = None;
-        for step in steps {
+        let split = steps
+            .iter()
+            .position(|s| {
+                matches!(
+                    s,
+                    Step::Reach { .. } | Step::Follow { .. } | Step::Look { .. }
+                )
+            })
+            .unwrap_or(steps.len());
+        let (sources, adjustments) = steps.split_at(split);
+        for step in sources {
             let pose = match *step {
-                Step::Look { from, turn, rig } => {
-                    ensure!(
-                        outputs.len() + 1 == steps.len()
-                            && from.checked_add(1) == Some(outputs.len()),
-                        "Look requires the preceding pose as final input"
-                    );
-                    look = Some((turn, rig));
-                    break;
-                }
-                Step::Follow {
-                    from,
-                    driven,
-                    reference,
-                } => {
-                    ensure!(outputs.len() + 1 == steps.len(), "Follow must be final");
-                    ensure!(
-                        outputs.len().checked_sub(1) == Some(from),
-                        "Follow requires the preceding pose"
-                    );
-                    follow = Some(self.follow(driven, reference)?);
-                    break;
-                }
+                Step::Look { .. } | Step::Reach { .. } | Step::Follow { .. } => unreachable!(),
                 Step::Clip { clip, seconds } | Step::Delta { clip, seconds } => {
                     let space = if matches!(step, Step::Delta { .. }) {
                         Space::Delta
@@ -744,14 +748,40 @@ impl Sampler {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut posed = skinning::globals_with(&scene, count, &locals)?;
-        if let Some(follow) = follow {
-            locals[follow.driven] = Some(follow.local(&posed)?);
-            posed = skinning::globals_with(&scene, count, &locals)?;
-        }
-        if let Some((turn, rig)) = look {
-            look::apply(turn, &self.parents, &posed, &mut locals, |name| {
-                self.bone(name, Some(rig.reference(name)?))
-            })?;
+        let mut limb_distances = Vec::new();
+        for (i, step) in adjustments.iter().enumerate() {
+            let from = match *step {
+                Step::Reach { from, .. } | Step::Look { from, .. } | Step::Follow { from, .. } => {
+                    from
+                }
+                _ => bail!("Expected a sequence of final adjustments"),
+            };
+            ensure!(
+                from.checked_add(1) == Some(i + split),
+                "Adjustment needs the preceding pose"
+            );
+            match *step {
+                Step::Follow {
+                    driven, reference, ..
+                } => {
+                    let follow = self.follow(driven, reference)?;
+                    locals[follow.driven] = Some(follow.local(&posed)?);
+                }
+                Step::Look { turn, rig, .. } => {
+                    look::apply(turn, &self.parents, &posed, &mut locals, |name| {
+                        self.bone(name, Some(rig.reference(name)?))
+                    })?
+                }
+                Step::Reach { limb, rig, .. } => limb_distances.push(reach::apply(
+                    limb,
+                    rig,
+                    &self.parents,
+                    &posed,
+                    &mut locals,
+                    |name| self.bone(name, Some(rig.reference(name)?)),
+                )?),
+                _ => unreachable!(),
+            }
             posed = skinning::globals_with(&scene, count, &locals)?;
         }
         let mut joints = BTreeSet::new();
@@ -810,6 +840,7 @@ impl Sampler {
             touched_nodes: locals.iter().flatten().count(),
             touched_joints: joints.iter().filter(|&&i| locals[i].is_some()).count(),
             max_joint_translation,
+            limb_distances,
             meshes,
         })
     }

@@ -64,6 +64,43 @@ pub(crate) struct Follow {
 }
 
 #[derive(Serialize, Debug)]
+pub(crate) struct Reach {
+    pub task: usize,
+    pub end: String,
+    pub target: Option<String>,
+    pub blend_pose: bool,
+    pub weight_u8: u8,
+    pub twist_u8: u8,
+}
+
+impl Reach {
+    fn read(task: usize, bits: &mut Bits<'_>, rig: &Skeleton) -> Option<Self> {
+        let bone = |bits: &mut Bits<'_>| Some(rig.names[index(bits, rig.names.len())?].clone());
+        let end = bone(bits)?;
+        let target = if bits.take(1)? != 0 {
+            Some(bone(bits)?)
+        } else {
+            bits.skip(98)?;
+            None
+        };
+        let (blend_pose, weight_u8) = if bits.take(1)? != 0 {
+            (bits.take(1)? == 0, bits.take(8)?)
+        } else {
+            (false, 255)
+        };
+        let twist_u8 = if bits.take(1)? != 0 { bits.take(8)? } else { 0 };
+        Some(Self {
+            task,
+            end,
+            target,
+            blend_pose,
+            weight_u8,
+            twist_u8,
+        })
+    }
+}
+
+#[derive(Serialize, Debug)]
 pub(crate) struct Look {
     pub task: usize,
     pub bones_tip_first: Vec<String>,
@@ -124,6 +161,8 @@ pub(crate) struct Playback {
     pub follows: Vec<Follow>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub looks: Vec<Look>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reaches: Vec<Reach>,
     task_bit_offsets: Vec<usize>,
     bits_consumed: usize,
 }
@@ -181,29 +220,6 @@ fn masks(bits: &mut Bits<'_>, count: usize) -> Option<Vec<MaskOp>> {
     Some(ops)
 }
 
-fn skip_modifier(kind: u8, bits: &mut Bits<'_>, bones: usize) -> Option<()> {
-    match kind {
-        0 | 5 => bits.skip(6)?,
-        3 | 12 => {}
-        4 => {
-            index(bits, bones)?;
-            if bits.take(1)? == 0 {
-                bits.skip(98)?;
-            } else {
-                index(bits, bones)?;
-            }
-            if bits.take(1)? != 0 {
-                bits.skip(9)?;
-            }
-            if bits.take(1)? != 0 {
-                bits.skip(8)?;
-            }
-        }
-        _ => return None,
-    }
-    Some(())
-}
-
 pub(crate) fn decode(
     tasks: &[Task],
     body: &[u8],
@@ -223,6 +239,7 @@ pub(crate) fn decode(
     let mut blends = Vec::new();
     let mut follows = Vec::new();
     let mut looks = Vec::new();
+    let mut reaches = Vec::new();
     let mut task_bit_offsets = Vec::with_capacity(tasks.len());
     for (task, entry) in tasks.iter().enumerate() {
         task_bit_offsets.push(bits.offset);
@@ -266,7 +283,10 @@ pub(crate) fn decode(
                     mode: bits.take(2)?,
                 });
             }
-            k => skip_modifier(k, &mut bits, rig.names.len())?,
+            4 => reaches.push(Reach::read(task, &mut bits, rig)?),
+            0 | 5 => bits.skip(6)?,
+            3 | 12 => {}
+            _ => return None,
         }
     }
     // The dynamic buffer retains older bytes beyond the current task sequence.
@@ -275,6 +295,7 @@ pub(crate) fn decode(
         blends,
         follows,
         looks,
+        reaches,
         task_bit_offsets,
         bits_consumed: bits.offset,
     })
@@ -308,6 +329,38 @@ mod tests {
         assert!(!supported(6938, None));
         assert!(!supported(6938, Some("unknown")));
     }
+    #[test]
+    fn reach_preserves_bone_targets_and_optional_weights() {
+        let mut library = animations();
+        let rig = library.skeletons.get_mut("actor").unwrap();
+        rig.names.extend(["hand".into(), "handle".into()]);
+        let parse = |bytes: &[u8]| {
+            let mut reader = Bits { bytes, offset: 0 };
+            let reach = Reach::read(3, &mut reader, rig)?;
+            Some((reader.offset, reach))
+        };
+        let named = 1u32 | 1 << 2 | 2 << 3;
+        let (len, r) = parse(&[named as u8]).unwrap();
+        assert_eq!(
+            (len, r.end.as_str(), r.target.as_deref()),
+            (7, "hand", Some("handle"))
+        );
+        assert_eq!((r.weight_u8, r.twist_u8), (255, 0));
+        let full = named | 1 << 5 | 100 << 7 | 1 << 15 | 210 << 16;
+        let (len, r) = parse(&full.to_le_bytes()).unwrap();
+        assert_eq!(
+            (len, r.blend_pose, r.weight_u8, r.twist_u8),
+            (24, true, 100, 210)
+        );
+        assert!(parse(&full.to_le_bytes()[..2]).is_none());
+        assert!(parse(&[3]).is_none());
+        assert!(parse(&[1 | 1 << 2 | 3 << 3]).is_none());
+        let (len, r) = parse(&[0; 13]).unwrap();
+        assert_eq!(len, 103);
+        assert!(r.target.is_none());
+        assert!(parse(&[0; 12]).is_none());
+    }
+
     #[test]
     fn reads_look_bones_and_raw_weights_across_byte_boundaries() {
         let mut library = animations();

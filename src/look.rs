@@ -1,18 +1,11 @@
 use crate::{geo::METERS_PER_UNIT, playback::Look};
 use glam::{DMat4, DQuat, DVec3};
 
-#[derive(Debug)]
-pub(crate) struct LookHold(pub &'static str);
-impl std::fmt::Display for LookHold {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-impl std::error::Error for LookHold {}
+use super::PoseHold;
 
-const CHAIN: LookHold = LookHold("unresolved_look_bones");
-const FRAME: LookHold = LookHold("unsupported_look_frame");
-const ARC: LookHold = LookHold("ambiguous_look_direction");
+const CHAIN: PoseHold = PoseHold("unresolved_look_bones");
+const FRAME: PoseHold = PoseHold("unsupported_look_frame");
+const ARC: PoseHold = PoseHold("ambiguous_look_direction");
 
 pub(super) fn same_reference(rest: [f32; 8], exported: DMat4) -> bool {
     let [x, y, z, s, i, j, k, w] = rest.map(f64::from);
@@ -29,7 +22,7 @@ pub(super) fn same_reference(rest: [f32; 8], exported: DMat4) -> bool {
     expected.abs_diff_eq(to_source * exported, 5e-5)
 }
 
-fn orientation(frame: DMat4) -> Result<DQuat, LookHold> {
+fn orientation(frame: DMat4) -> Result<DQuat, PoseHold> {
     if !frame.is_finite() || frame.determinant() <= 0. {
         return Err(FRAME);
     }
@@ -42,7 +35,7 @@ fn orientation(frame: DMat4) -> Result<DQuat, LookHold> {
     Ok(unit)
 }
 
-fn correction(frame: DMat4, target: DVec3, forward: DVec3) -> Result<DQuat, LookHold> {
+fn correction(frame: DMat4, target: DVec3, forward: DVec3) -> Result<DQuat, PoseHold> {
     let desired = (target - frame.w_axis.truncate())
         .try_normalize()
         .ok_or(ARC)?;
@@ -80,7 +73,7 @@ pub(super) fn apply(
     world: &[Option<DMat4>],
     locals: &mut [Option<DMat4>],
     resolve: impl Fn(&str) -> Option<usize>,
-) -> Result<(), LookHold> {
+) -> Result<(), PoseHold> {
     let bones = &turn.bones_tip_first;
     if bones.is_empty() || bones.len() != turn.weights_u8.len() || turn.offset.is_some() {
         return Err(CHAIN);
@@ -152,7 +145,7 @@ mod tests {
         }
     }
 
-    fn run(turn: &Look, outer: DMat4) -> Result<(DMat4, DMat4), LookHold> {
+    fn run(turn: &Look, outer: DMat4) -> Result<(DMat4, DMat4), PoseHold> {
         let world = [
             Some(outer),
             Some(outer),

@@ -105,6 +105,10 @@ fn steps<'a>(
         return Err("unlinked_actor_graph");
     }
     let mut plan = Vec::new();
+    let skeleton = || -> Result<&crate::animation::Skeleton, &'static str> {
+        let clip = &data.samples.first().ok_or("missing_sample")?.clip;
+        Ok(&library.skeletons[&library.clips[clip].skeleton])
+    };
     for (i, t) in tasks.iter().enumerate() {
         let next = match t.kind {
             1 => {
@@ -130,6 +134,30 @@ fn steps<'a>(
                     clip::Step::Delta { clip, seconds }
                 } else {
                     clip::Step::Clip { clip, seconds }
+                }
+            }
+            4 => {
+                let limb = data
+                    .reaches
+                    .iter()
+                    .find(|f| f.task == i)
+                    .ok_or("missing_reach")?;
+                let [input] = t.inputs.as_slice() else {
+                    return Err("unknown_reach");
+                };
+                let from = usize::from(*input);
+                if limb.target.is_none()
+                    || limb.twist_u8 != 0
+                    || limb.blend_pose
+                    || from + 1 != i
+                    || !tasks[i + 1..].iter().all(|t| matches!(t.kind, 4 | 11))
+                {
+                    return Err("unsupported_reach");
+                }
+                clip::Step::Reach {
+                    from,
+                    limb,
+                    rig: skeleton()?,
                 }
             }
             6 | 7 | 9 => {
@@ -168,9 +196,11 @@ fn steps<'a>(
                 if turn.offset.is_some() || i + 1 != tasks.len() || from + 1 != i {
                     return Err("unsupported_look");
                 }
-                let clip = &data.samples.first().ok_or("missing_sample")?.clip;
-                let rig = &library.skeletons[&library.clips[clip].skeleton];
-                clip::Step::Look { from, turn, rig }
+                clip::Step::Look {
+                    from,
+                    turn,
+                    rig: skeleton()?,
+                }
             }
             11 => {
                 let f = data
@@ -275,7 +305,7 @@ fn measure_rows(
                     None => sampler.evaluate(&plan, selected, true, None),
                 };
                 if let Err(e) = &measurement
-                    && let Some(reason) = e.downcast_ref::<clip::LookHold>()
+                    && let Some(reason) = e.downcast_ref::<clip::PoseHold>()
                 {
                     row.measurement_hold = Some(reason.0);
                     continue;
