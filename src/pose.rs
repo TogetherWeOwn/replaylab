@@ -125,6 +125,10 @@ fn steps<'a>(
     let time = (tasks.len() == 1).then_some((first.seconds, clip_meta.seconds));
     for (i, t) in tasks.iter().enumerate() {
         let next = match (t.kind, t.inputs.as_slice()) {
+            // A write forwards its input. A read (kind 5) needs history absent from a single tick.
+            (0, &[input]) => Step::CacheWrite {
+                from: usize::from(input),
+            },
             (1, []) => {
                 let sample = data
                     .samples

@@ -28,6 +28,9 @@ pub(crate) enum Step<'a> {
         additive: bool,
     },
     Zero,
+    CacheWrite {
+        from: usize,
+    },
     Mix {
         from: usize,
         to: usize,
@@ -45,7 +48,7 @@ impl Step<'_> {
         match *self {
             Self::Sample { .. } | Self::Zero => [None, None],
             Self::Mix { from, to, .. } => [Some(from), Some(to)],
-            Self::Adjust { from, .. } => [Some(from), None],
+            Self::CacheWrite { from } | Self::Adjust { from, .. } => [Some(from), None],
         }
     }
 }
@@ -345,6 +348,17 @@ pub(crate) fn solve(rig: &Skeleton, steps: Vec<Step<'_>>) -> Result<Solved> {
                     .collect(),
                 additive: true,
             },
+            Step::CacheWrite { from } => {
+                if last_use[from] == task {
+                    poses[from].take().ok_or(INPUT)?
+                } else {
+                    let source = input(from)?;
+                    Pose {
+                        keys: source.keys.iter().map(|k| Key { ..*k }).collect(),
+                        additive: source.additive,
+                    }
+                }
+            }
             Step::Mix {
                 from,
                 to,
@@ -443,6 +457,44 @@ mod tests {
 
     fn held(rig: &Skeleton, steps: Vec<Step<'_>>) {
         assert!(solve(rig, steps).is_err_and(|e| e.is::<PoseHold>()));
+    }
+
+    #[test]
+    fn cache_writes_forward_deltas_and_keep_shared_poses_available() -> Result<()> {
+        let rig = rig(&["root"], &[-1]);
+        let solved = solve(
+            &rig,
+            vec![
+                sample(vec![key(DVec3::Y * 2., DQuat::IDENTITY, 2.)]),
+                delta(vec![key(
+                    DVec3::X * 4.,
+                    DQuat::from_rotation_z(FRAC_PI_2),
+                    -0.5,
+                )]),
+                Step::CacheWrite { from: 1 },
+                layer(1, 2, 0.5, Mix::Local),
+                Step::CacheWrite { from: 3 },
+                layer(0, 4, 1., Mix::Additive(None)),
+                Step::CacheWrite { from: 5 },
+            ],
+        )?;
+        let expected = DMat4::from_cols_array_2d(&[
+            [1.5, 0., 0., 0.],
+            [0., 0., -1.5, 0.],
+            [0., 1.5, 0., 0.],
+            [0.0508, 0., 0.1016, 1.],
+        ]);
+        assert!(solved.world[0].abs_diff_eq(expected, 1e-12));
+        Ok(())
+    }
+
+    #[test]
+    fn cache_writes_still_require_a_connected_graph_and_an_absolute_output() {
+        let rig = rig(&["root"], &[-1]);
+        let base = || sample(vec![key(DVec3::ZERO, DQuat::IDENTITY, 1.)]);
+        held(&rig, vec![Step::CacheWrite { from: 0 }]);
+        held(&rig, vec![base(), base(), Step::CacheWrite { from: 1 }]);
+        held(&rig, vec![Step::Zero, Step::CacheWrite { from: 0 }]);
     }
 
     #[test]
