@@ -84,7 +84,7 @@ enum Action {
         #[arg(long)]
         measure: bool,
     },
-    /// Save a recorded actor's animation inputs and the installed resources they refer to.
+    /// Save a recorded actor's animation inputs and the matching game resources.
     Motion {
         match_id: u32,
         entity: u32,
@@ -92,6 +92,9 @@ enum Action {
         out: PathBuf,
         #[arg(long, required=true, value_delimiter=',',num_args=1..)]
         ticks: Vec<u32>,
+        /// Read only this sealed generation in the ReplayLab home, without querying Steam.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
         /// Measure supported clip poses and their selected meshes in glTF coordinates.
         #[arg(long)]
         measure: bool,
@@ -296,9 +299,15 @@ fn import_replay_takes_one_local_file_and_a_positive_budget() {
 #[test]
 fn prepared_studies_require_one_named_generation() {
     let parse = |command: &str, extra: &[&str]| {
+        let inputs: &[&str] = if command == "motion" {
+            &["123", "76", "625", "output", "--ticks", "8316,8317"]
+        } else {
+            &["123", "output"]
+        };
         Args::try_parse_from(
-            ["replaylab", command, "123", "output"]
+            ["replaylab", command]
                 .into_iter()
+                .chain(inputs.iter().copied())
                 .chain(extra.iter().copied()),
         )
     };
@@ -331,7 +340,11 @@ fn prepared_studies_require_one_named_generation() {
         parse("motion-batch", &[]).unwrap().command,
         Action::MotionBatch { prepared: None, .. }
     ));
-    for command in ["fight-study", "motion-batch"] {
+    assert!(matches!(
+        parse("motion", &["--prepared", tag, "--measure"]).unwrap().command,
+        Action::Motion { prepared: Some(_), measure: true, ticks, .. } if ticks == [8316, 8317]
+    ));
+    for command in ["fight-study", "motion-batch", "motion"] {
         for bad in [
             "current",
             "build-1",
@@ -440,6 +453,7 @@ fn main() -> Result<()> {
             out,
             ticks,
             measure,
+            prepared,
         } => pose::report(
             &dir,
             pose::Request {
@@ -454,7 +468,7 @@ fn main() -> Result<()> {
             },
             &out,
             measure,
-            None,
+            prepared,
         )?,
         Action::Content { verify } => content::run(&dir, verify)?,
         Action::Screen(a) => screen::run(a)?,
