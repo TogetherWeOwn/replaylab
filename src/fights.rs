@@ -502,7 +502,13 @@ fn candidates(windows: &[Window<'_>], map: &Map, area: Viewport) -> Result<Vec<F
     Ok(views)
 }
 
-pub(crate) fn study(home: &Path, mid: u32, out: &Path, clock: Clock) -> Result<()> {
+pub(crate) fn study(
+    home: &Path,
+    mid: u32,
+    out: &Path,
+    clock: Clock,
+    prepared: Option<install::Generation>,
+) -> Result<()> {
     ensure!(!out.exists(), "Choose a new study directory");
     let parent = out
         .parent()
@@ -515,13 +521,17 @@ pub(crate) fn study(home: &Path, mid: u32, out: &Path, clock: Clock) -> Result<(
         demo.is_file() && recordings.join("verified.json").is_file(),
         "Missing verified match {mid}"
     );
-    let catalog = npc::Catalog::training(home)?;
-    let build = catalog.source.clone();
-    let events = combat::exchanges(home, mid)?;
+    let inputs = install::Study::open(home, prepared)?;
+    let catalog = inputs.catalog()?;
+    let build = &inputs.source;
+    let events = combat::exchanges(&inputs, mid)?;
     ensure!(
-        events.client == build.client && install::identity()?.1 == build,
-        "Game changed during combat scan"
+        events.client == build.client,
+        "Client changed during combat scan"
     );
+    inputs
+        .check()
+        .context("Source changed during combat scan")?;
     let ticks: BTreeSet<_> = events
         .pairs
         .iter()
@@ -539,14 +549,7 @@ pub(crate) fn study(home: &Path, mid: u32, out: &Path, clock: Clock) -> Result<(
     let (eligible, views, alignment) = {
         let temp = tempfile::tempdir_in(parent)?;
         let src = temp.path().join("input");
-        replay::run_with_units(
-            &demo,
-            &src,
-            ticks.into_iter().collect(),
-            0,
-            build.client,
-            Some(catalog),
-        )?;
+        replay::index_study(&inputs, &demo, &src, ticks.into_iter().collect(), catalog)?;
         let idx: Index = read(&src.join("index.json"))?;
         ensure!(
             idx.match_id == mid && idx.demo == events.demo && idx.client == events.client,
@@ -562,7 +565,7 @@ pub(crate) fn study(home: &Path, mid: u32, out: &Path, clock: Clock) -> Result<(
                 Some(align(&mut windows, snapshots))
             }
         };
-        let map = Map::open(&install::active(home, &build)?)?;
+        let map = Map::open(&inputs.map()?)?;
         (windows.len(), candidates(&windows, &map, area)?, alignment)
     };
     let (schema, selection) = match clock {
@@ -577,11 +580,11 @@ pub(crate) fn study(home: &Path, mid: u32, out: &Path, clock: Clock) -> Result<(
     write(&dir.join("plan.json"), &plan)?;
     let camera_count = plan.cameras.len();
     let counts = pose::analyze(
-        home,
+        &inputs,
         plan,
         &dir.join("motion.json"),
         true,
-        Some((&build, &events.demo)),
+        Some(&events.demo),
     )?;
     let mut files = BTreeMap::new();
     for name in ["exchanges.json", "views.json", "plan.json", "motion.json"] {

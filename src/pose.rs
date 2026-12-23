@@ -16,7 +16,7 @@ mod placement;
 pub(crate) use placement::Camera;
 use placement::{Projection, Views};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Receipt {
     match_id: u32,
     client: u32,
@@ -391,8 +391,15 @@ pub(crate) struct Counts {
     measured_samples: usize,
 }
 
-pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -> Result<()> {
-    let counts = analyze(home, request, out, measure, None)?;
+pub(crate) fn report(
+    home: &Path,
+    request: Request,
+    out: &Path,
+    measure: bool,
+    prepared: Option<install::Generation>,
+) -> Result<()> {
+    let study = install::Study::open(home, prepared)?;
+    let counts = analyze(&study, request, out, measure, None)?;
     println!(
         "{}",
         serde_json::json!({"report":out,"snapshots":counts.snapshots,"model_graph_pairs":counts.model_graph_pairs,"measured_samples":counts.measured_samples})
@@ -401,11 +408,11 @@ pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -
 }
 
 pub(crate) fn analyze(
-    home: &Path,
+    study: &install::Study<'_>,
     request: Request,
     out: &Path,
     measure: bool,
-    expected: Option<(&install::Source, &str)>,
+    expected_demo: Option<&str>,
 ) -> Result<Counts> {
     ensure!(!out.exists(), "Choose a new report");
     ensure!(
@@ -417,15 +424,15 @@ pub(crate) fn analyze(
         "Map sightlines require at least one camera"
     );
     let mid = request.match_id;
-    let dir = home.join("library").join(mid.to_string());
-    let receipt: Receipt = read(&dir.join("verified.json"))?;
+    let dir = study.home.join("library").join(mid.to_string());
+    let receipt_path = dir.join("verified.json");
+    let receipt: Receipt =
+        read(&receipt_path).with_context(|| format!("Read verified match {mid}"))?;
     let demo = dir.join(format!("{mid}.dem"));
-    let (game, source) = install::identity()?;
-    if let Some((build, digest)) = expected {
-        ensure!(
-            build == &source && digest == receipt.sha256,
-            "Study inputs changed"
-        );
+    let source = &study.source;
+    if let Some(digest) = expected_demo {
+        study.check().context("Study inputs changed")?;
+        ensure!(digest == receipt.sha256, "Study recording changed");
     }
     ensure!(
         receipt.match_id == mid
@@ -438,18 +445,23 @@ pub(crate) fn analyze(
         camera.check(&samples)?;
         ensure!(!request.cameras[..i].contains(camera), "Duplicate camera");
     }
-    let index = content::prepare(home, &game, &source, false)?;
-    let library = Library::load(&index)?;
+    let installed;
+    let index = match &study.origin {
+        install::Origin::Installed(game) => {
+            installed = content::prepare(study.home, game, source, false)?;
+            &installed
+        }
+        install::Origin::Prepared(saved) => &saved.inventory.index,
+    };
+    let library = Library::load(index)?;
     let graph_index = index.graphs()?;
     let animations = index.animation()?;
     let supported = playback::supported(source.client, index.animation_library());
-    let models = rig::recorded(
-        home,
-        &game,
-        &index,
-        &library,
-        samples.iter().map(|s| s.model).collect(),
-    )?;
+    let ids = samples.iter().map(|s| s.model).collect();
+    let models = match &study.origin {
+        install::Origin::Installed(game) => rig::recorded(study.home, game, index, &library, ids)?,
+        install::Origin::Prepared(saved) => saved.actors.recorded(&library, ids)?,
+    };
     let mut assets = Map::new();
     let mut dictionaries = Map::new();
     let mut rows = Vec::new();
@@ -548,9 +560,9 @@ pub(crate) fn analyze(
     let mut map_geometry = None;
     if measure {
         let map = if request.map_sightlines {
-            let dir = install::active(home, &source)?;
+            let dir = study.map()?;
             let bvh = crate::geo::Map::open(&dir)?;
-            let seal = install::valid(&dir, &source)?;
+            let seal = install::valid(&dir, source)?;
             map_geometry = Some(Geometry {
                 version: seal.geometry_version,
                 triangles_sha256: seal.artifacts["triangles"].clone(),
@@ -564,16 +576,12 @@ pub(crate) fn analyze(
             &mut rows,
             &models,
             &animations,
-            &index,
+            index,
             &request.cameras,
             map.as_ref(),
         )?;
     }
     let measured_samples = rows.iter().filter(|row| row.measurement.is_some()).count();
-    ensure!(
-        install::identity()?.1 == source && install::sha(&demo)? == receipt.sha256,
-        "Inputs changed during replay study"
-    );
     let single = match request.actors.as_slice() {
         [one] => Some(one),
         _ => None,
@@ -581,17 +589,17 @@ pub(crate) fn analyze(
     let body = Report {
         schema: 7,
         match_id: mid,
-        demo: receipt.sha256,
+        demo: receipt.sha256.clone(),
         entity: single.map(|a| a.entity),
         serial: single.map(|a| a.serial),
-        source,
+        source: source.clone(),
         graph_inventory: index.dir.join("graphs.json"),
         animation_library: index.animation_library().map(str::to_owned),
-        tracks_sha256: index.summary.tracks_sha256,
-        graph_sha256: index.summary.graph_sha256,
+        tracks_sha256: index.summary.tracks_sha256.clone(),
+        graph_sha256: index.summary.graph_sha256.clone(),
         animation_inventory: index.dir.join("animation.json"),
-        animation_sha256: index.summary.animation_sha256,
-        ledger: index.summary.ledger_sha256,
+        animation_sha256: index.summary.animation_sha256.clone(),
+        ledger: index.summary.ledger_sha256.clone(),
         assets: &assets,
         snapshots: &rows,
         pose_reconstructed: false,
@@ -614,6 +622,21 @@ pub(crate) fn analyze(
     writer.flush()?;
     drop(writer);
     file.as_file().sync_all()?;
+    study
+        .check()
+        .context("Source changed during replay study")?;
+    if let install::Origin::Prepared(saved) = &study.origin {
+        saved.inventory.check()?;
+        saved.actors.check(&models)?;
+        ensure!(
+            read::<Receipt>(&receipt_path)? == receipt,
+            "Recording receipt changed during replay study"
+        );
+    }
+    ensure!(
+        install::sha(&demo)? == receipt.sha256,
+        "Inputs changed during replay study"
+    );
     file.persist_noclobber(out)?;
     Ok(Counts {
         snapshots: rows.len(),

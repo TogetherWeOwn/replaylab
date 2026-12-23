@@ -353,9 +353,17 @@ impl Index {
 fn validated(dir: &Path, source: &Source, installation: &Installation) -> Result<Summary> {
     let summary: Summary = read(&dir.join(REPORT))?;
     ensure!(
+        summary.installation.same_inputs(installation),
+        "stale or damaged inventory"
+    );
+    validate_files(dir, source, &summary)?;
+    Ok(summary)
+}
+
+fn validate_files(dir: &Path, source: &Source, summary: &Summary) -> Result<()> {
+    ensure!(
         summary.schema == SCHEMA
             && &summary.source == source
-            && summary.installation.same_inputs(installation)
             && summary.compiled > 0
             && summary.entries >= summary.compiled
             && summary.references > 0
@@ -368,7 +376,7 @@ fn validated(dir: &Path, source: &Source, installation: &Installation) -> Result
             && install::sha(&dir.join(TRACKS))? == summary.tracks_sha256,
         "stale or damaged inventory"
     );
-    Ok(summary)
+    Ok(())
 }
 
 pub(crate) enum CacheLock {
@@ -377,6 +385,13 @@ pub(crate) enum CacheLock {
 }
 
 impl CacheLock {
+    pub(crate) fn read(path: &Path) -> Result<File> {
+        let file = File::open(path).with_context(|| format!("Open {}", path.display()))?;
+        fs2::FileExt::try_lock_shared(&file)
+            .with_context(|| format!("Cache is in use at {}", path.display()))?;
+        Ok(file)
+    }
+
     pub(crate) fn open(self, path: &Path) -> std::io::Result<File> {
         let file = File::options()
             .read(true)
@@ -402,6 +417,79 @@ fn inventory_key(source: &Source, state: &Installation) -> Result<String> {
             &state.libraries
         ))?)
     ))
+}
+
+pub(crate) struct Prepared {
+    pub index: Index,
+    seal: String,
+    _reader: File,
+}
+
+impl Prepared {
+    pub(crate) fn check(&self) -> Result<()> {
+        let index = &self.index;
+        ensure!(
+            install::sha(&index.dir.join(REPORT))? == self.seal,
+            "Prepared inventory changed"
+        );
+        validate_files(&index.dir, &index.summary.source, &index.summary)
+    }
+}
+
+pub(crate) fn prepared(home: &Path, source: &Source) -> Result<Prepared> {
+    #[derive(Deserialize)]
+    struct Header {
+        schema: u32,
+    }
+    let cache = home.join("content");
+    let reader = CacheLock::read(&cache.join("inventory.lock"))?;
+    let mut selected = None;
+    for entry in fs::read_dir(&cache)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(key) = name.to_str() else { continue };
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let dir = entry.path();
+        ensure!(
+            entry.file_type()?.is_dir(),
+            "Invalid inventory folder {key}"
+        );
+        let report = dir.join(REPORT);
+        let header: Header = read(&report).with_context(|| format!("Read {}", report.display()))?;
+        if header.schema != SCHEMA {
+            continue;
+        }
+        let summary: Summary =
+            read(&report).with_context(|| format!("Read {}", report.display()))?;
+        if &summary.source != source {
+            continue;
+        }
+        ensure!(
+            selected.is_none(),
+            "Ambiguous prepared inventories for build {}",
+            source.build
+        );
+        ensure!(
+            inventory_key(source, &summary.installation)? == key,
+            "Prepared inventory key mismatch for {key}"
+        );
+        validate_files(&dir, source, &summary)
+            .with_context(|| format!("Check prepared inventory {key}"))?;
+        selected = Some(Index { dir, summary });
+    }
+    let index = selected.with_context(|| {
+        format!(
+            "Missing schema {SCHEMA} inventory for prepared build {}",
+            source.build
+        )
+    })?;
+    Ok(Prepared {
+        seal: read(&index.dir.join("seal.json"))?,
+        index,
+        _reader: reader,
+    })
 }
 
 pub(crate) fn prepare(home: &Path, game: &Path, source: &Source, verify: bool) -> Result<Index> {
@@ -480,25 +568,11 @@ pub(crate) fn run(home: &Path, verify: bool) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn sealed_inventory_allows_readers_but_excludes_scans_and_repairs() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let home = temp.path();
-    let game = home.join("game/citadel");
-    fs::create_dir_all(game.join("maps"))?;
-    fs::write(game.join("pak01_dir.vpk"), b"base")?;
-    fs::write(game.join("maps/dl_midtown.vpk"), b"map")?;
-    let source = Source {
-        build: 1,
-        client: 1,
-        hashes: Map::new(),
-        revision: 1,
-    };
-    let state = installed(game.parent().unwrap())?;
-    let cache = home.join("content");
-    let dir = cache.join(inventory_key(&source, &state)?);
+#[cfg(test)]
+fn seal_inventory(cache: &Path, source: &Source, state: Installation) -> Result<PathBuf> {
+    let dir = cache.join(inventory_key(source, &state)?);
     fs::create_dir_all(&dir)?;
-    let mut summary = empty_summary(&source, state);
+    let mut summary = empty_summary(source, state);
     summary.entries = 1;
     summary.compiled = 1;
     summary.references = 1;
@@ -516,7 +590,81 @@ fn sealed_inventory_allows_readers_but_excludes_scans_and_repairs() -> Result<()
     }
     write(&dir.join(REPORT), &summary)?;
     write(&dir.join("seal.json"), &install::sha(&dir.join(REPORT))?)?;
+    Ok(dir)
+}
 
+#[cfg(test)]
+pub(crate) fn sample_inventory(home: &Path, source: &Source) -> Result<Prepared> {
+    let cache = home.join("content");
+    seal_inventory(&cache, source, Installation::default())?;
+    File::create(cache.join("inventory.lock"))?;
+    prepared(home, source)
+}
+
+#[test]
+fn prepared_inventory_requires_one_matching_source_key_and_seal() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let cache = home.join("content");
+    fs::create_dir(&cache)?;
+    let source = Source {
+        build: 1,
+        client: 6938,
+        hashes: Map::new(),
+        revision: 1,
+    };
+    assert!(prepared(home, &source).is_err());
+    let lock = cache.join("inventory.lock");
+    assert!(!lock.exists());
+    File::create(&lock)?;
+    let old = cache.join("a".repeat(64));
+    fs::create_dir(&old)?;
+    write(&old.join(REPORT), &serde_json::json!({"schema":SCHEMA-1}))?;
+    let mut other = source.clone();
+    other.hashes.insert("extractor".into(), "different".into());
+    seal_inventory(&cache, &other, Installation::default())?;
+    assert!(prepared(home, &source).is_err());
+    let dir = cache.join(inventory_key(&source, &Installation::default())?);
+    let saved = sample_inventory(home, &source)?;
+    assert_eq!(saved.index.dir, dir);
+    assert!(CacheLock::Exclusive.open(&lock).is_err());
+    saved.check()?;
+    fs::write(dir.join(TRACKS), b"corrupt")?;
+    assert!(saved.check().is_err());
+    drop(saved);
+    assert!(prepared(home, &source).is_err());
+    assert_eq!(fs::read(dir.join(TRACKS))?, b"corrupt");
+    fs::write(dir.join(TRACKS), TRACKS)?;
+    let wrong = cache.join("b".repeat(64));
+    fs::rename(&dir, &wrong)?;
+    assert!(prepared(home, &source).is_err());
+    fs::rename(wrong, &dir)?;
+    let mut second = Installation::default();
+    second
+        .libraries
+        .insert("engine.dll".into(), "different".into());
+    seal_inventory(&cache, &source, second)?;
+    assert!(prepared(home, &source).is_err());
+    Ok(())
+}
+
+#[test]
+fn sealed_inventory_allows_readers_but_excludes_scans_and_repairs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let game = home.join("game/citadel");
+    fs::create_dir_all(game.join("maps"))?;
+    fs::write(game.join("pak01_dir.vpk"), b"base")?;
+    fs::write(game.join("maps/dl_midtown.vpk"), b"map")?;
+    let source = Source {
+        build: 1,
+        client: 1,
+        hashes: Map::new(),
+        revision: 1,
+    };
+    let state = installed(game.parent().unwrap())?;
+    let cache = home.join("content");
+    let dir = seal_inventory(&cache, &source, state)?;
     let path = cache.join("inventory.lock");
     let reader = CacheLock::Shared.open(&path)?;
     assert_eq!(prepare(home, &game, &source, false)?.dir, dir);

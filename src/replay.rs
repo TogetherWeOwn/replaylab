@@ -619,6 +619,45 @@ pub(crate) fn build_index(
     units: Option<crate::npc::Catalog>,
     event_evidence: bool,
 ) -> anyhow::Result<Option<evidence::Report>> {
+    index(
+        input,
+        out,
+        ticks,
+        stride,
+        (client, units),
+        event_evidence,
+        None,
+    )
+}
+
+pub(crate) fn index_study(
+    study: &crate::install::Study<'_>,
+    input: &Path,
+    out: &Path,
+    ticks: Vec<u32>,
+    units: crate::npc::Catalog,
+) -> anyhow::Result<()> {
+    index(
+        input,
+        out,
+        ticks,
+        0,
+        (study.source.client, Some(units)),
+        false,
+        Some(study),
+    )?;
+    Ok(())
+}
+
+fn index(
+    input: &Path,
+    out: &Path,
+    ticks: Vec<u32>,
+    stride: u32,
+    (client, units): (u32, Option<crate::npc::Catalog>),
+    event_evidence: bool,
+    study: Option<&crate::install::Study<'_>>,
+) -> anyhow::Result<Option<evidence::Report>> {
     ensure!(!out.exists(), "Choose a new index directory");
     let demo = crate::install::sha(input)?;
     let mut p = Parser::from_reader(BufReader::new(File::open(input)?))?;
@@ -712,8 +751,15 @@ pub(crate) fn build_index(
     std::fs::create_dir_all(parent)?;
     let stage = tempfile::tempdir_in(parent)?;
     if let Some(registry) = &s.units {
+        let matches = match study {
+            Some(study) => {
+                study.check()?;
+                registry.source == study.source
+            }
+            None => registry.source == crate::install::identity()?.1,
+        };
         ensure!(
-            registry.source.client == build && registry.source == crate::install::identity()?.1,
+            registry.source.client == build && matches,
             "NPC definitions changed during indexing"
         );
         crate::write(&stage.path().join("npcs.json"), &registry.report(&index))?;

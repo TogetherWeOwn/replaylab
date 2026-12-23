@@ -329,7 +329,7 @@ fn prepare_one(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Roster {
     schema: u32,
     source: Source,
@@ -339,13 +339,17 @@ struct Roster {
     models: Map<String, String>,
 }
 
-fn locked_root(home: &Path, index: &content::Index, mode: CacheLock) -> Result<(PathBuf, File)> {
+fn actor_root(home: &Path, index: &content::Index) -> Result<PathBuf> {
     let key = Sha256::digest(serde_json::to_vec(&(
         VERSION,
         &index.summary.source,
         &index.summary.ledger_sha256,
     ))?);
-    let root = home.join("actors").join(format!("{key:x}"));
+    Ok(home.join("actors").join(format!("{key:x}")))
+}
+
+fn locked_root(home: &Path, index: &content::Index, mode: CacheLock) -> Result<(PathBuf, File)> {
+    let root = actor_root(home, index)?;
     fs::create_dir_all(&root)?;
     let lock = mode
         .open(&root.join("actors.lock"))
@@ -465,6 +469,131 @@ pub(crate) struct Evidence {
     pub graphs: Vec<String>,
     pub skeletons: Vec<String>,
     pub digest: String,
+}
+
+pub(crate) struct Prepared {
+    root: PathBuf,
+    roster_hash: String,
+    _reader: File,
+}
+
+impl Prepared {
+    pub(crate) fn open(home: &Path, index: &content::Index) -> Result<Self> {
+        let root = actor_root(home, index)?;
+        let reader = CacheLock::read(&root.join("actors.lock"))?;
+        let path = root.join("actors.json");
+        let roster: Roster = read(&path).context("Read prepared actor roster")?;
+        ensure!(
+            roster.schema == VERSION
+                && roster.source == index.summary.source
+                && roster.ledger == index.summary.ledger_sha256,
+            "Actor roster differs from the prepared source or inventory"
+        );
+        Ok(Self {
+            root,
+            roster_hash: install::sha(&path)?,
+            _reader: reader,
+        })
+    }
+
+    pub(crate) fn recorded(&self, library: &Library, ids: Set<u64>) -> Result<Map<u64, Evidence>> {
+        let mut records = Map::new();
+        for id in ids {
+            let asset = library.asset(id, ".vmdl")?;
+            let key = format!("{id:016x}");
+            let model = validated(&self.root.join(&key), asset, &key).with_context(|| {
+                format!("Missing or damaged prepared model {key} ({})", asset.name)
+            })?;
+            records.insert(id, evidence(&self.root, model)?);
+        }
+        Ok(records)
+    }
+
+    pub(crate) fn check(&self, models: &Map<u64, Evidence>) -> Result<()> {
+        ensure!(
+            install::sha(&self.root.join("actors.json"))? == self.roster_hash,
+            "Prepared actor roster changed"
+        );
+        for (id, model) in models {
+            let key = format!("{id:016x}");
+            let dir = self.root.join(&key);
+            ensure!(
+                read::<(String, String, String)>(&dir.join("seal.json"))? == receipt(&dir, &key)?
+                    && install::sha(&model.glb)? == model.digest,
+                "Prepared model {key} changed"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn prepared_actors_require_the_selected_ledger_and_never_repair_models() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let source = Source {
+        build: 1,
+        client: 6938,
+        revision: 1,
+        hashes: Map::new(),
+    };
+    let inventory = content::sample_inventory(home, &source)?;
+    let index = &inventory.index;
+    let root = actor_root(home, index)?;
+    assert!(Prepared::open(home, index).is_err());
+    assert!(!root.exists());
+    fs::create_dir_all(&root)?;
+    File::create(root.join("actors.lock"))?;
+    let name = "models/test.vmdl";
+    let id = resource::id(name);
+    let key = format!("{id:016x}");
+    let mut roster = Roster {
+        schema: VERSION,
+        source,
+        ledger: "other".into(),
+        classes: Map::new(),
+        ability_models: Map::new(),
+        models: Map::from([(name.into(), key.clone())]),
+    };
+    let path = root.join("actors.json");
+    write(&path, &roster)?;
+    assert!(Prepared::open(home, index).is_err());
+    roster.ledger = index.summary.ledger_sha256.clone();
+    write(&path, &roster)?;
+    let actors = Prepared::open(home, index)?;
+    let library = Library {
+        resources: Map::from([(
+            id,
+            Asset {
+                name: name.into(),
+                links: vec![],
+            },
+        )]),
+    };
+    let load = || actors.recorded(&library, Set::from([id]));
+    let dir = root.join(&key);
+    assert!(load().is_err());
+    assert!(!dir.exists());
+    fs::create_dir_all(dir.join("data"))?;
+    let glb = dir.join("data/test.glb");
+    fs::write(&glb, b"sealed")?;
+    write(
+        &dir.join("model.json"),
+        &serde_json::json!({
+            "name": name, "id": key, "glb": "test.glb", "meshes": 1,
+            "layout": {"groups":[],"default_mask":"0","meshes":[]},
+            "materials":0,"images":0,"skins":[],"animations":{},"graphs":[],"skeletons":[],
+            "dependencies":{},"unresolved":[],"warnings":[], "hashes":{"test.glb":install::sha(&glb)?}
+        }),
+    )?;
+    write(&dir.join("seal.json"), &receipt(&dir, &key)?)?;
+    let models = load()?;
+    actors.check(&models)?;
+    fs::write(&glb, b"damaged")?;
+    assert!(actors.check(&models).is_err());
+    assert!(load().is_err());
+    assert_eq!(fs::read(&glb)?, b"damaged");
+    Ok(())
 }
 
 fn evidence(root: &Path, model: Model) -> Result<Evidence> {

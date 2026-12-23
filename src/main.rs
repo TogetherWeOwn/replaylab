@@ -77,6 +77,9 @@ enum Action {
     MotionBatch {
         plan: PathBuf,
         out: PathBuf,
+        /// Read only this sealed generation in the ReplayLab home, without querying Steam.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
         /// Measure supported clip poses and their selected meshes in glTF coordinates.
         #[arg(long)]
         measure: bool,
@@ -109,6 +112,9 @@ enum Action {
         match_id: u32,
         /// A new output directory for the evidence and numerical results.
         out: PathBuf,
+        /// Read only this sealed generation in the ReplayLab home, without querying Steam.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
         /// Sample this many ticks before each counterattack, no earlier than the hero's shot.
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=128))]
         lead_ticks: u32,
@@ -288,6 +294,59 @@ fn import_replay_takes_one_local_file_and_a_positive_budget() {
 }
 
 #[test]
+fn prepared_studies_require_one_named_generation() {
+    let parse = |command: &str, extra: &[&str]| {
+        Args::try_parse_from(
+            ["replaylab", command, "123", "output"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+    };
+    let tag = "build-123-1700000000000000000";
+    assert!(matches!(
+        parse(
+            "fight-study",
+            &["--prepared", tag, "--align-poses", "--with-bystanders"]
+        )
+        .unwrap()
+        .command,
+        Action::FightStudy {
+            prepared: Some(_),
+            align_poses: true,
+            with_bystanders: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse("motion-batch", &["--prepared", tag, "--measure"])
+            .unwrap()
+            .command,
+        Action::MotionBatch {
+            prepared: Some(_),
+            measure: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse("motion-batch", &[]).unwrap().command,
+        Action::MotionBatch { prepared: None, .. }
+    ));
+    for command in ["fight-study", "motion-batch"] {
+        for bad in [
+            "current",
+            "build-1",
+            "build-1-2-3",
+            "build-+1-2",
+            "../build-1-2",
+            r"build-1-2\other",
+        ] {
+            assert!(parse(command, &["--prepared", bad]).is_err());
+        }
+        assert!(parse(command, &["--prepared", tag, "--prepared", tag]).is_err());
+    }
+}
+
+#[test]
 fn fight_study_clocks_are_mutually_exclusive_even_at_zero_lead() {
     let parse = |extra: &[&str]| {
         Args::try_parse_from(
@@ -299,6 +358,7 @@ fn fight_study_clocks_are_mutually_exclusive_even_at_zero_lead() {
     assert!(matches!(
         parse(&[]).unwrap().command,
         Action::FightStudy {
+            prepared: None,
             lead_ticks: 0,
             align_poses: false,
             with_bystanders: false,
@@ -367,9 +427,12 @@ fn main() -> Result<()> {
             mask,
         } => rig::inspect(&dir, &id, clip.as_deref().zip(seconds), mask.as_deref())?,
         Action::Actors => rig::run(&dir)?,
-        Action::MotionBatch { plan, out, measure } => {
-            pose::report(&dir, read(&plan)?, &out, measure)?
-        }
+        Action::MotionBatch {
+            plan,
+            out,
+            measure,
+            prepared,
+        } => pose::report(&dir, read(&plan)?, &out, measure, prepared)?,
         Action::Motion {
             match_id,
             entity,
@@ -391,6 +454,7 @@ fn main() -> Result<()> {
             },
             &out,
             measure,
+            None,
         )?,
         Action::Content { verify } => content::run(&dir, verify)?,
         Action::Screen(a) => screen::run(a)?,
@@ -500,6 +564,7 @@ fn main() -> Result<()> {
         Action::FightStudy {
             match_id,
             out,
+            prepared,
             lead_ticks,
             align_poses,
             with_bystanders,
@@ -512,7 +577,7 @@ fn main() -> Result<()> {
             } else {
                 Clock::Fixed(lead_ticks)
             };
-            plan::fights::study(&dir, match_id, &out, clock)?;
+            plan::fights::study(&dir, match_id, &out, clock, prepared)?;
         }
         Action::Fights {
             index,

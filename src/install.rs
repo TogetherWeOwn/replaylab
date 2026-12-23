@@ -155,17 +155,160 @@ fn selected(home: &Path, s: &Source) -> Result<PathBuf> {
 }
 fn published(home: &Path, s: &Source) -> Result<(PathBuf, serde_json::Value)> {
     let dir = selected(home, s)?;
+    let recipe = checked_recipe(&dir, s)?;
+    Ok((dir, recipe))
+}
+
+fn checked_recipe(dir: &Path, s: &Source) -> Result<serde_json::Value> {
     let recipe: serde_json::Value = read(&dir.join("recipe.json"))?;
+    let map = s
+        .hashes
+        .get("maps/dl_midtown.vpk")
+        .context("Missing map digest")?;
     ensure!(
         &read::<Source>(&dir.join("complete.json"))? == s
             && recipe["unit_definition_sha256"]
                 .as_str()
                 .is_some_and(|v| v.len() == 64)
-            && recipe["spawns"]["map_sha256"] == s.hashes["maps/dl_midtown.vpk"]
+            && recipe["spawns"]["map_sha256"] == map.as_str()
             && recipe["source_geometry"] == read::<serde_json::Value>(&dir.join("digests.json"))?,
         "Stale extraction or incomplete recipe"
     );
-    Ok((dir, recipe))
+    Ok(recipe)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Generation {
+    build: u64,
+    generation: u128,
+}
+
+impl std::str::FromStr for Generation {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        const EXPECTED: &str = "Expected build-<build>-<generation> in the ReplayLab home";
+        let (build, generation) = name
+            .strip_prefix("build-")
+            .and_then(|s| s.split_once('-'))
+            .ok_or(EXPECTED)?;
+        let build = build.parse::<u64>().map_err(|_| EXPECTED)?;
+        let generation = generation.parse::<u128>().map_err(|_| EXPECTED)?;
+        if build == 0 || generation == 0 || name != format!("build-{build}-{generation}") {
+            return Err(EXPECTED);
+        }
+        Ok(Self { build, generation })
+    }
+}
+
+pub(crate) struct Study<'a> {
+    pub home: &'a Path,
+    pub source: Source,
+    pub origin: Origin,
+}
+
+pub(crate) enum Origin {
+    Installed(PathBuf),
+    Prepared(Box<Prepared>),
+}
+
+pub(crate) struct Prepared {
+    dir: PathBuf,
+    manifest_hash: String,
+    units: String,
+    pub inventory: content::Prepared,
+    pub actors: rig::Prepared,
+    _reader: fs::File,
+}
+
+impl<'a> Study<'a> {
+    pub(crate) fn open(home: &'a Path, prepared: Option<Generation>) -> Result<Self> {
+        let Some(Generation { build, generation }) = prepared else {
+            let (game, source) = identity()?;
+            return Ok(Self {
+                home,
+                source,
+                origin: Origin::Installed(game),
+            });
+        };
+        let dir = home.join(format!("build-{build}-{generation}"));
+        let reader = content::CacheLock::read(&home.join("build.lock"))?;
+        ensure!(
+            fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()),
+            "Missing prepared generation {}",
+            dir.display()
+        );
+        let source: Source = read(&dir.join("complete.json"))
+            .with_context(|| format!("Incomplete prepared generation {}", dir.display()))?;
+        ensure!(
+            source.build == build,
+            "Prepared generation has the wrong build"
+        );
+        valid(&dir, &source).context("Invalid prepared map")?;
+        let recipe = checked_recipe(&dir, &source)?;
+        scene_files(&dir).context("Incomplete prepared scene")?;
+        let units = recipe["unit_definition_sha256"]
+            .as_str()
+            .context("Missing NPC digest")?
+            .to_owned();
+        npc::Catalog::prepared(home, &source, &units)?;
+        let inventory = content::prepared(home, &source)?;
+        let actors = rig::Prepared::open(home, &inventory.index)?;
+        let saved = Prepared {
+            manifest_hash: sha(&dir.join("manifest.json"))?,
+            dir,
+            units,
+            inventory,
+            actors,
+            _reader: reader,
+        };
+        Ok(Self {
+            home,
+            source,
+            origin: Origin::Prepared(Box::new(saved)),
+        })
+    }
+
+    pub(crate) fn catalog(&self) -> Result<npc::Catalog> {
+        match &self.origin {
+            Origin::Installed(_) => {
+                let catalog = npc::Catalog::training(self.home)?;
+                ensure!(
+                    catalog.source == self.source,
+                    "Game changed before combat scan"
+                );
+                Ok(catalog)
+            }
+            Origin::Prepared(saved) => {
+                npc::Catalog::prepared(self.home, &self.source, &saved.units)
+            }
+        }
+    }
+
+    pub(crate) fn map(&self) -> Result<PathBuf> {
+        match &self.origin {
+            Origin::Installed(_) => active(self.home, &self.source),
+            Origin::Prepared(saved) => Ok(saved.dir.clone()),
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        match &self.origin {
+            Origin::Installed(_) => {
+                ensure!(identity()?.1 == self.source, "Game changed during study")
+            }
+            Origin::Prepared(saved) => {
+                ensure!(
+                    sha(&saved.dir.join("manifest.json"))? == saved.manifest_hash,
+                    "Prepared map manifest changed"
+                );
+                valid(&saved.dir, &self.source)?;
+                checked_recipe(&saved.dir, &self.source)?;
+                self.catalog()?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A normal read checks the BVH hashes and linked files. Explicit preparation

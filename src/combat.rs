@@ -192,11 +192,10 @@ impl Observer for Combat {
     }
 }
 
-fn verified_scan(home: &Path, mid: u32) -> Result<(Receipt, Play, Combat)> {
+fn verified_scan(home: &Path, mid: u32, catalog: npc::Catalog) -> Result<(Receipt, Play, Combat)> {
     let dir = home.join("library").join(mid.to_string());
     let receipt: Receipt = read(&dir.join("verified.json"))?;
     let file = dir.join(format!("{mid}.dem"));
-    let catalog = npc::Catalog::current(home)?;
     ensure!(
         mid == receipt.match_id
             && receipt.client == catalog.source.client
@@ -255,8 +254,8 @@ fn pair_hits(mid: u32, hits: &[Hit]) -> Vec<Exchange> {
     pairs
 }
 
-pub(crate) fn exchanges(home: &Path, mid: u32) -> Result<Encounters> {
-    let (receipt, _, data) = verified_scan(home, mid)?;
+pub(crate) fn exchanges(study: &install::Study<'_>, mid: u32) -> Result<Encounters> {
+    let (receipt, _, data) = verified_scan(study.home, mid, study.catalog()?)?;
     Ok(Encounters {
         demo: receipt.sha256,
         client: receipt.client,
@@ -266,7 +265,7 @@ pub(crate) fn exchanges(home: &Path, mid: u32) -> Result<Encounters> {
 
 pub(crate) fn run(home: &Path, mid: u32, out: &Path) -> Result<()> {
     ensure!(!out.exists(), "Choose a new report");
-    let (receipt, window, data) = verified_scan(home, mid)?;
+    let (receipt, window, data) = verified_scan(home, mid, npc::Catalog::current(home)?)?;
     let cat = data.catalog.as_ref().context("Missing unit catalog")?;
     let report = serde_json::json!({"match_id":mid,"client":receipt.client,"demo":receipt.sha256,"units":cat.digest,"play":window,"unresolved":data.unresolved,"unclassified":data.unclassified,"fields":data.fields,"samples":data.samples,"unknown":data.unknown,"hits":data.hits,"note":"Research only. Positive hero and NPC health loss events. A missing event cannot establish immunity."});
     let mut tmp = tempfile::NamedTempFile::new_in(out.parent().context("Missing parent")?)?;
