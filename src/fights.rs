@@ -54,17 +54,24 @@ fn earlier_tick(shot: u32, retaliation: u32, lead: u32) -> Option<u32> {
     retaliation.checked_sub(lead).filter(|t| *t >= shot)
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Participants {
+    Pair,
+    PairAndEligibleBystanders,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Clock {
     Fixed(u32),
-    Aligned,
+    Aligned(Participants),
 }
 
 impl Clock {
     fn probe_lead(self) -> u32 {
         match self {
             Self::Fixed(lead) => lead,
-            Self::Aligned => 1,
+            Self::Aligned(_) => 1,
         }
     }
 }
@@ -84,12 +91,21 @@ fn selections(rows: impl Iterator<Item = ([u32; 2], u32)>) -> Vec<Selection> {
         .collect()
 }
 
-fn request(mid: u32, views: &[FightView]) -> pose::Request {
-    let actors = selections(
-        views
+fn request(mid: u32, views: &[FightView], participants: Participants) -> pose::Request {
+    let actors = selections(views.iter().flat_map(|v| {
+        let bystanders = match participants {
+            Participants::Pair => &[][..],
+            Participants::PairAndEligibleBystanders => v.bystanders.as_deref().unwrap_or_default(),
+        };
+        let eligible = bystanders
             .iter()
-            .flat_map(|v| [v.unit, v.hero].map(|actor| (actor, v.camera.tick))),
-    );
+            .filter(|b| b.class_in_scope && !b.transitioning)
+            .map(|b| b.actor);
+        [v.unit, v.hero]
+            .into_iter()
+            .chain(eligible)
+            .map(move |actor| (actor, v.camera.tick))
+    }));
     let mut cameras = vec![];
     for v in views {
         if !cameras.contains(&v.camera) {
@@ -260,7 +276,7 @@ fn windows<'a>(idx: &'a Index, exchange: &'a [Exchange], clock: Clock) -> Result
         }
         let sample = match frames.get(&tick) {
             Some(&f) if valid(f) => f,
-            _ if matches!(clock, Clock::Aligned) => response,
+            _ if matches!(clock, Clock::Aligned(_)) => response,
             _ => continue,
         };
         windows.push(Window {
@@ -327,7 +343,7 @@ impl<'a> Window<'a> {
             rays: [n.clear, h.clear],
             depth: n.depth_m,
             other_candidates: bystanders.iter().filter(|x| x.clear > 0).count(),
-            bystanders: matches!(self.clock, Clock::Aligned).then_some(bystanders),
+            bystanders: matches!(self.clock, Clock::Aligned(_)).then_some(bystanders),
         })
     }
 
@@ -539,7 +555,7 @@ pub(crate) fn study(home: &Path, mid: u32, out: &Path, clock: Clock) -> Result<(
         let mut windows = windows(&idx, &events.pairs, clock)?;
         let alignment = match clock {
             Clock::Fixed(_) => None,
-            Clock::Aligned => {
+            Clock::Aligned(_) => {
                 let actors = probes(&windows);
                 ensure!(!actors.is_empty(), "No eligible neutral exchanges");
                 let snapshots = motion::sample(&demo, mid, build.client, &actors)?;
@@ -549,7 +565,12 @@ pub(crate) fn study(home: &Path, mid: u32, out: &Path, clock: Clock) -> Result<(
         let map = Map::open(&install::active(home, &build)?)?;
         (windows.len(), candidates(&windows, &map, area)?, alignment)
     };
-    let plan = request(mid, &views);
+    let (schema, selection) = match clock {
+        Clock::Fixed(_) => (1, None),
+        Clock::Aligned(Participants::Pair) => (2, None),
+        Clock::Aligned(participants) => (3, Some(participants)),
+    };
+    let plan = request(mid, &views, selection.unwrap_or(Participants::Pair));
     let dir = stage.path();
     write(&dir.join("exchanges.json"), &events.pairs)?;
     write(&dir.join("views.json"), &views)?;
@@ -566,16 +587,19 @@ pub(crate) fn study(home: &Path, mid: u32, out: &Path, clock: Clock) -> Result<(
     for name in ["exchanges.json", "views.json", "plan.json", "motion.json"] {
         files.insert(name, install::sha(&dir.join(name))?);
     }
-    let (schema, key, timing) = match alignment {
-        Some(counts) => (2, "alignment", json!(counts)),
-        None => (1, "lead_ticks", json!(clock.probe_lead())),
+    let (key, timing) = match alignment {
+        Some(counts) => ("alignment", json!(counts)),
+        None => ("lead_ticks", json!(clock.probe_lead())),
     };
-    let summary = json!({
+    let mut summary = json!({
         "schema":schema,"match_id":mid,"demo":events.demo,"source":build,(key):timing,
         "eligible":eligible,"exchanges":events.pairs.len(),"views":views.len(),
         "cameras":camera_count,"viewport":area,"counts":counts,"sha256":files,
         "labels_produced":0,"note":"Numerical study of selected participants. Other actors and effects may hide them. No rendered image or label."
     });
+    if let Some(participants) = selection {
+        summary["selection"] = json!(participants);
+    }
     write(&dir.join("study.json"), &summary)?;
     ensure!(!out.exists(), "Study destination changed");
     std::fs::rename(stage.path(), out)?;
@@ -601,6 +625,9 @@ fn lead_is_measured_from_the_response_and_cannot_precede_the_shot() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALIGNED: Clock = Clock::Aligned(Participants::Pair);
+    const WITH_BYSTANDERS: Clock = Clock::Aligned(Participants::PairAndEligibleBystanders);
 
     fn exchange() -> Exchange {
         Exchange {
@@ -681,7 +708,8 @@ mod tests {
                 .view(0, [0.; 6], &scene)
                 .unwrap()
         };
-        let mut aligned = json!(view(Clock::Aligned));
+        let mut aligned = json!(view(ALIGNED));
+        assert_eq!(json!(view(WITH_BYSTANDERS)), aligned);
         assert_eq!(aligned["other_candidates"], 1);
         assert_eq!(
             aligned["bystanders"],
@@ -692,8 +720,86 @@ mod tests {
                  "transitioning":false,"surface_mask":0,"class_in_scope":false}
             ])
         );
+        let pair = request(7, &[view(ALIGNED)], Participants::Pair);
+        let fixed = request(7, &[view(Clock::Fixed(1))], Participants::Pair);
+        let expanded = request(
+            7,
+            &[view(WITH_BYSTANDERS)],
+            Participants::PairAndEligibleBystanders,
+        );
+        assert_eq!(
+            serde_json::to_vec_pretty(&pair)?,
+            serde_json::to_vec_pretty(&fixed)?
+        );
+        assert_eq!(
+            serde_json::to_vec_pretty(&expanded)?,
+            serde_json::to_vec_pretty(&pair)?
+        );
         aligned.as_object_mut().unwrap().remove("bystanders");
         assert_eq!(json!(view(Clock::Fixed(1))), aligned);
+        Ok(())
+    }
+
+    #[test]
+    fn bystanders_are_unioned_across_cameras_only_at_their_recorded_tick() -> Result<()> {
+        let mut idx = index();
+        let pairs = [exchange()];
+        idx.frames[1].actors.extend(serde_json::from_value::<Vec<Actor>>(json!([
+            {"entity":10,"serial":5,"kind":"CCitadelPlayerPawn","hero":12,"hp":50,"pos":[0,0,0]},
+            {"entity":11,"serial":6,"kind":"CCitadelPlayerPawn","hero":13,"hp":50,"pos":[1,1,1]}
+        ]))?);
+        idx.frames[2].actors.push(serde_json::from_value(json!(
+            {"entity":10,"serial":3,"kind":"CCitadelPlayerPawn","hero":14,"hp":50,"pos":[0,0,0]}
+        ))?);
+        let mut window = windows(&idx, &pairs, WITH_BYSTANDERS)?.remove(0);
+        let scene = |other| {
+            [
+                projected(8, "hero_11", 10, false),
+                projected(9, "neutral_plant", 6, false),
+                other,
+            ]
+        };
+        let a = [0.; 6];
+        let b = [1., 0., 0., 0., 0., 0.];
+        let edge = scene(projected(10, "hero_12", 0, true));
+        let clear = scene(projected(11, "hero_13", 3, false));
+        let left = window.view(0, a, &edge).unwrap();
+        let right = window.view(1, b, &clear).unwrap();
+        let duplicate = window.view(0, a, &edge).unwrap();
+        window.sample = window.response;
+        let reused = window
+            .view(0, a, &scene(projected(10, "hero_14", 1, false)))
+            .unwrap();
+        let views = [reused, left, right, duplicate];
+        let pair = request(7, &views, Participants::Pair);
+        assert_eq!(
+            json!(pair.actors),
+            json!([
+                {"entity":8,"serial":2,"ticks":[101,102]},
+                {"entity":9,"serial":3,"ticks":[101,102]}
+            ])
+        );
+        let expanded = request(7, &views, Participants::PairAndEligibleBystanders);
+        assert_eq!(
+            json!(expanded.actors),
+            json!([
+                {"entity":8,"serial":2,"ticks":[101,102]},
+                {"entity":9,"serial":3,"ticks":[101,102]},
+                {"entity":10,"serial":3,"ticks":[102]},
+                {"entity":10,"serial":5,"ticks":[101]},
+                {"entity":11,"serial":6,"ticks":[101]}
+            ])
+        );
+        assert_eq!(
+            json!(expanded.cameras),
+            json!([
+                {"tick":102,"engine":1002,"pose":a},
+                {"tick":101,"engine":1001,"pose":a},
+                {"tick":101,"engine":1001,"pose":b}
+            ])
+        );
+        assert_eq!(json!(expanded.cameras), json!(pair.cameras));
+        assert!(expanded.map_sightlines);
         Ok(())
     }
 
@@ -706,8 +812,7 @@ mod tests {
             projected(9, "neutral_plant", 6, false),
             projected(10, "hero_12", 2, false),
         ];
-        let view =
-            |idx: &Index| windows(idx, &pairs, Clock::Aligned).unwrap()[0].view(0, [0.; 6], &scene);
+        let view = |idx: &Index| windows(idx, &pairs, ALIGNED).unwrap()[0].view(0, [0.; 6], &scene);
         let actor = |serial: u32| {
             serde_json::from_value::<Actor>(json!({
                 "entity":10,"serial":serial,"kind":"CCitadelPlayerPawn","hero":12,"hp":50,"pos":[0,0,0]
@@ -730,7 +835,7 @@ mod tests {
         let mut idx = index();
         let pairs = [exchange(), exchange()];
         let requests = |idx: &Index| -> Result<Vec<Vec<u32>>> {
-            Ok(probes(&windows(idx, &pairs, Clock::Aligned)?)
+            Ok(probes(&windows(idx, &pairs, ALIGNED)?)
                 .into_iter()
                 .map(|actor| actor.ticks)
                 .collect())
@@ -753,7 +858,7 @@ mod tests {
     fn choose(stamps: [u32; 2], edit: impl FnOnce(&mut [Snapshot])) -> Option<(u32, u32)> {
         let idx = index();
         let pairs = [exchange()];
-        let mut windows = windows(&idx, &pairs, Clock::Aligned).unwrap();
+        let mut windows = windows(&idx, &pairs, ALIGNED).unwrap();
         let sample = |actor: Handle, tick: u32, stamp: u32| Snapshot {
             entity: actor.id,
             serial: actor.serial,

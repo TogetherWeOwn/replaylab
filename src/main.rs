@@ -115,6 +115,9 @@ enum Action {
         /// Use the counterattack or one tick earlier when both recorded poses agree on that tick.
         #[arg(long, conflicts_with = "lead_ticks")]
         align_poses: bool,
+        /// Measure eligible bystanders, including edge candidates, in every camera at their tick.
+        #[arg(long, requires = "align_poses", conflicts_with = "lead_ticks")]
+        with_bystanders: bool,
     },
     /// Find offline free-camera views of neutral counterattacks.
     Fights {
@@ -268,6 +271,7 @@ fn fight_study_clocks_are_mutually_exclusive_even_at_zero_lead() {
         Action::FightStudy {
             lead_ticks: 0,
             align_poses: false,
+            with_bystanders: false,
             ..
         }
     ));
@@ -276,6 +280,7 @@ fn fight_study_clocks_are_mutually_exclusive_even_at_zero_lead() {
         Action::FightStudy {
             lead_ticks: 128,
             align_poses: false,
+            with_bystanders: false,
             ..
         }
     ));
@@ -283,9 +288,34 @@ fn fight_study_clocks_are_mutually_exclusive_even_at_zero_lead() {
         parse(&["--align-poses"]).unwrap().command,
         Action::FightStudy {
             align_poses: true,
+            with_bystanders: false,
             ..
         }
     ));
+    assert!(matches!(
+        parse(&["--with-bystanders", "--align-poses"])
+            .unwrap()
+            .command,
+        Action::FightStudy {
+            align_poses: true,
+            with_bystanders: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        parse(&["--with-bystanders"]).err().unwrap().kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+    for lead in ["0", "1", "128"] {
+        assert_eq!(
+            parse(&["--align-poses", "--with-bystanders", "--lead-ticks", lead])
+                .err()
+                .unwrap()
+                .kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+        assert!(parse(&["--lead-ticks", lead, "--with-bystanders"]).is_err());
+    }
     assert_eq!(
         parse(&["--align-poses", "--lead-ticks", "0"])
             .err()
@@ -441,10 +471,13 @@ fn main() -> Result<()> {
             out,
             lead_ticks,
             align_poses,
+            with_bystanders,
         } => {
-            use plan::fights::Clock;
-            let clock = if align_poses {
-                Clock::Aligned
+            use plan::fights::{Clock, Participants};
+            let clock = if with_bystanders {
+                Clock::Aligned(Participants::PairAndEligibleBystanders)
+            } else if align_poses {
+                Clock::Aligned(Participants::Pair)
             } else {
                 Clock::Fixed(lead_ticks)
             };
