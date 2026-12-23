@@ -12,6 +12,8 @@ pub(crate) mod queue;
 #[derive(Deserialize)]
 struct Motion {
     schema: u32,
+    #[serde(default)]
+    verify_repeats: bool,
     match_id: u32,
     demo: String,
     source: install::Source,
@@ -26,6 +28,11 @@ struct Sample {
     net: u32,
     entity: u32,
     serial: u32,
+    kind: Option<String>,
+    repeated_from: Option<crate::replay::motion::RecipeSource>,
+    prefix_u32: Option<u32>,
+    net_minus_prefix: Option<i64>,
+    graph_update_enabled: Option<bool>,
     playback_hold: Option<String>,
     measurement_hold: Option<String>,
     projection_hold: Option<String>,
@@ -42,6 +49,26 @@ struct Projection {
     measured_actor_sightlines: Option<Peers>,
     map_sightlines: Option<World>,
     actor_sightlines: Option<Peers>,
+}
+
+#[test]
+fn repeat_provenance_needs_both_clocks_and_an_explicit_study() -> Result<()> {
+    let mut row: Sample = serde_json::from_value(json!({
+        "entity":10,"serial":4,"tick":40,"net":103,"kind":"CNPC_Trooper","graph_update_enabled":true,
+        "prefix_u32":102,"net_minus_prefix":1,"repeated_from":{"tick":39,"net":102}
+    }))?;
+    row.check_stamp(true)?;
+    assert!(row.check_stamp(false).is_err());
+    row.tick += 1;
+    assert!(row.check_stamp(true).is_err());
+    row.tick -= 1;
+    row.net += 1;
+    assert!(row.check_stamp(true).is_err());
+    row.net -= 1;
+    row.repeated_from = None;
+    assert!(row.check_stamp(true).is_err());
+    row.playback_hold = Some("different_network_tick".into());
+    row.check_stamp(true)
 }
 
 #[derive(Deserialize)]
@@ -109,6 +136,32 @@ fn check_group(group: &[(&Sample, Option<&Projection>)]) -> Result<usize> {
 }
 
 impl Sample {
+    fn check_stamp(&self, verify: bool) -> Result<()> {
+        if let Some(old) = self.repeated_from {
+            ensure!(
+                verify
+                    && matches!(
+                        self.kind.as_deref(),
+                        Some("CNPC_Trooper" | "CNPC_TrooperNeutral")
+                    )
+                    && old.tick.checked_add(1) == Some(self.tick)
+                    && old.net.checked_add(1) == Some(self.net)
+                    && self.prefix_u32 == Some(old.net)
+                    && self.net_minus_prefix == Some(1)
+                    && self.graph_update_enabled == Some(true),
+                "Invalid previous animation clock"
+            );
+        } else if verify && self.playback_hold.is_none() {
+            ensure!(
+                self.prefix_u32 == Some(self.net)
+                    && self.net_minus_prefix == Some(0)
+                    && self.graph_update_enabled == Some(true),
+                "Unverified animation clock"
+            );
+        }
+        Ok(())
+    }
+
     fn at(&self, camera: pose::Camera) -> Result<Option<&Projection>> {
         ensure!(
             self.tick == camera.tick && self.net == camera.engine,
@@ -162,6 +215,7 @@ fn additions(views: &[FightView], motion: &Motion, plan: &pose::Request) -> Resu
     }
     let mut by_tick = BTreeMap::new();
     for s in &motion.snapshots {
+        s.check_stamp(motion.verify_repeats)?;
         ensure!(
             expected.remove(&(s.tick, s.entity, s.serial)),
             "Unexpected or repeated actor sample"
@@ -228,8 +282,9 @@ pub(super) fn summarize(views: &[FightView], study: &Value, dir: &Path) -> Resul
 }
 
 fn validated(views: &[FightView], study: &Value, dir: &Path) -> Result<(Motion, Value)> {
+    let verify = study["schema"] == 4 && study["verify_repeats"] == true;
     ensure!(
-        study["schema"] == 3
+        (verify || (study["schema"] == 3 && study.get("verify_repeats").is_none()))
             && study["selection"] == "pair_and_eligible_bystanders"
             && study["labels_produced"] == 0
             && study["views"] == views.len()
@@ -237,13 +292,15 @@ fn validated(views: &[FightView], study: &Value, dir: &Path) -> Result<(Motion, 
         "Expected an aligned fight study with bystanders"
     );
     let motion: Motion = read(&dir.join("motion.json"))?;
-    let plan = request(
+    let mut plan = request(
         motion.match_id,
         views,
         Participants::PairAndEligibleBystanders,
     );
+    plan.verify_repeats = verify;
     ensure!(
-        motion.schema == 7
+        motion.schema == (if verify { 9 } else { 7 })
+            && motion.verify_repeats == verify
             && motion.labels_produced == 0
             && study["match_id"] == motion.match_id
             && study["demo"] == motion.demo

@@ -134,6 +134,9 @@ enum Action {
         /// Measure eligible bystanders, including edge candidates, in every camera at their tick.
         #[arg(long, requires = "align_poses", conflicts_with = "lead_ticks")]
         with_bystanders: bool,
+        /// Check for a byte-identical trooper or neutral animation on the preceding tick.
+        #[arg(long, requires = "with_bystanders")]
+        verify_repeats: bool,
     },
     /// Find offline free-camera views of neutral counterattacks.
     Fights {
@@ -431,6 +434,18 @@ fn fight_study_clocks_are_mutually_exclusive_even_at_zero_lead() {
         parse(&["--with-bystanders"]).err().unwrap().kind(),
         clap::error::ErrorKind::MissingRequiredArgument
     );
+    assert!(parse(&["--verify-repeats"]).is_err());
+    assert!(parse(&["--verify-repeats", "--align-poses"]).is_err());
+    assert!(parse(&["--verify-repeats", "--with-bystanders"]).is_err());
+    assert!(matches!(
+        parse(&["--verify-repeats", "--align-poses", "--with-bystanders"])
+            .unwrap()
+            .command,
+        Action::FightStudy {
+            verify_repeats: true,
+            ..
+        }
+    ));
     for lead in ["0", "1", "128"] {
         assert_eq!(
             parse(&["--align-poses", "--with-bystanders", "--lead-ticks", lead])
@@ -481,6 +496,7 @@ fn main() -> Result<()> {
             pose::Request {
                 match_id,
                 neutral_pose_lag: None,
+                verify_repeats: false,
                 cameras: vec![],
                 map_sightlines: false,
                 actors: vec![replay::motion::Selection {
@@ -611,6 +627,7 @@ fn main() -> Result<()> {
             lead_ticks,
             align_poses,
             with_bystanders,
+            verify_repeats,
         } => {
             use plan::fights::{Clock, Participants};
             let clock = if with_bystanders {
@@ -620,7 +637,7 @@ fn main() -> Result<()> {
             } else {
                 Clock::Fixed(lead_ticks)
             };
-            plan::fights::study(&dir, match_id, &out, clock, prepared)?;
+            plan::fights::study(&dir, match_id, &out, clock, prepared, verify_repeats)?;
         }
         Action::Fights {
             index,

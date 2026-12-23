@@ -147,6 +147,20 @@ For the verified animation library shared by clients 6938 and 6950, **inferred_t
 
 **playback** contains the inferred clip inputs, unsigned 16-bit phase, nominal time, 8-bit blend weights and mask operations. The source clip duration is printed with limited precision. For a mesh measurement the phase selects a fraction of the interval from the first source keyframe to the last. Bit offsets start after the leading four bytes. A shorter sequence can leave stale bytes at the end of the buffer. Playback is withheld when the animation library changes, the graph stops updating, the leading word differs from the network tick, a required resource fails to resolve or the graph context is unsupported. See **playback_hold**. A current timestamp alone cannot establish that the camera saw this pose.
 
+### Check a one-tick animation repeat
+
+```powershell
+& $lab fight-study 159579780 .\crowd-repeats --align-poses --with-bystanders --verify-repeats
+& $lab fight-review .\crowd-repeats .\repeat-review.json
+& $lab fight-queue .\crowd-repeats .\repeat-edges.json --edges-only --per-zone 3 --min-gap 128 --pause-after 2
+```
+
+Some lane troopers and small neutral creatures keep the same animation while moving or turning. **--verify-repeats** asks ReplayLab to examine the preceding replay tick in the same pass. Both samples must refer to the same live entity and serial. Both clocks must advance by exactly one tick. The preceding stamp must be current at that tick. The model, mesh selection, graph, interpolation state, topology and every animation byte must agree. Missing history, disabled graph updates and stale data from two or more ticks ago keep the normal hold. Later checks can still reject the pose.
+
+The flag leaves the cameras and encounter selection unchanged. It produces study schema 4 and motion schema 9. In the motion report, **repeated_from** gives the earlier tick and engine clock. The row preserves the current transform, the recorded stamp and the difference between that stamp and the current network clock. The earlier origin and rotation are never substituted. The timing check explains the data in the recording. It cannot certify which pose appears in an image.
+
+In a **motion-batch** plan the same option is **"verify_repeats": true**. Use **--measure** and omit **neutral_pose_lag**. The default continues to hold mismatched stamps. For a comparison, use the same recording and prepared data for both runs and compare their **motion.json** files.
+
 ### Measure replay samples
 
 ```powershell

@@ -12,6 +12,13 @@ const CONTROLLER: &str = "CBodyComponent.m_animationController";
 const MODEL: &str = "CBodyComponent.m_skeletonInstance.m_modelState";
 const DYNAMIC: &str = "CBodyComponent.m_animationController.m_SerializePoseRecipeAG2Dynamic.";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecipeSource {
+    pub tick: u32,
+    pub net: u32,
+}
+
 #[derive(Clone, serde::Serialize)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct Snapshot {
@@ -28,6 +35,8 @@ pub(crate) struct Snapshot {
     pub slot: u32,
     pub topology: Vec<u8>,
     pub dynamic: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeated_from: Option<RecipeSource>,
     pub kind: String,
     pub origin: Option<[f32; 3]>,
     pub eye_angles: Option<[f32; 3]>,
@@ -48,6 +57,48 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     pub(crate) fn network_stamp(&self) -> Option<u32> {
         Some(u32::from_le_bytes(*self.dynamic.first_chunk()?))
+    }
+
+    fn repeat_source(&self, prev: &Self) -> Option<RecipeSource> {
+        let fresh = prev.net.checked_add(1) == Some(self.net)
+            && prev.tick.checked_add(1) == Some(self.tick)
+            && prev.repeated_from.is_none()
+            && prev.network_stamp() == Some(prev.net)
+            && prev.graph_update_enabled == Some(true)
+            && self.graph_update_enabled == Some(true)
+            && self.graph_iteration.is_some()
+            && self.interpolation_frame.is_some()
+            && self.context_iteration == Some(1)
+            && !prev.external_resources
+            && !self.external_resources;
+        if !fresh || !matches!(self.kind.as_str(), "CNPC_Trooper" | "CNPC_TrooperNeutral") {
+            return None;
+        }
+        let same = prev.entity == self.entity
+            && prev.serial == self.serial
+            && prev.kind == self.kind
+            && prev.model == self.model
+            && prev.graph == self.graph
+            && self.primary_graph_id.as_deref() == Some(format!("{:016x}", self.graph).as_str())
+            && self.primary_graph_id == prev.primary_graph_id
+            && prev.interpolation_frame == self.interpolation_frame
+            && prev.graph_iteration == self.graph_iteration
+            && prev.context_iteration == self.context_iteration
+            && self.mesh_group_mask.is_some()
+            && self.mesh_group_mask == prev.mesh_group_mask
+            && self.material_group == prev.material_group
+            && self.scale == prev.scale
+            && self.parent_handle == prev.parent_handle
+            && self.root_bone_offset == prev.root_bone_offset
+            && prev.slot == self.slot
+            && prev.algorithm == self.algorithm
+            && prev.version == self.version
+            && prev.dynamic == self.dynamic
+            && prev.topology == self.topology;
+        same.then_some(RecipeSource {
+            tick: prev.tick,
+            net: prev.net,
+        })
     }
 }
 
@@ -121,6 +172,7 @@ fn snapshot(x: &Entity, tick: u32, net: u32) -> Result<Snapshot> {
     };
     let offset = |axis| time(x, &format!("{MODEL}.m_flRootBoneOffset_{axis}"));
     Ok(Snapshot {
+        repeated_from: None,
         entity: x.index(),
         serial: x.serial(),
         tick,
@@ -177,6 +229,8 @@ pub(crate) struct Selection {
 struct Motion {
     at: BTreeMap<u32, BTreeSet<(u32, u32)>>,
     snapshots: Vec<Snapshot>,
+    verify_repeats: bool,
+    previous: BTreeMap<(u32, u32), Snapshot>,
 }
 impl Motion {
     fn select(actors: &[Selection]) -> Result<Self> {
@@ -205,29 +259,41 @@ impl Observer for Motion {
     }
     fn on_tick_end(&mut self, c: &Context) -> ObserverResult {
         let tick = c.tick();
-        let Some(actors) = self.at.get_mut(&tick) else {
-            return Ok(());
+        let active = |entity: u32, serial: u32| {
+            c.entities().get_by_index(entity as usize).ok().filter(|x| {
+                x.index() == entity
+                    && x.serial() == serial
+                    && !x.left_stream()
+                    && integer(x, "m_iHealth").is_some_and(|hp| hp > 0)
+            })
         };
-        ensure!(!actors.is_empty(), "Repeated demo tick {tick}");
-        for (entity, serial) in std::mem::take(actors) {
-            let x = c
-                .entities()
-                .get_by_index(entity as usize)
-                .ok()
-                .filter(|x| {
-                    x.index() == entity
-                        && x.serial() == serial
-                        && !x.left_stream()
-                        && integer(x, "m_iHealth").is_some_and(|hp| hp > 0)
-                })
-                .with_context(|| {
+        if let Some(actors) = self.at.get_mut(&tick) {
+            ensure!(!actors.is_empty(), "Repeated demo tick {tick}");
+            for (entity, serial) in std::mem::take(actors) {
+                let x = active(entity, serial).with_context(|| {
                     format!("Missing or inactive actor {entity}:{serial} at tick {tick}")
                 })?;
-            self.snapshots.push(
-                snapshot(x, tick, c.net_tick()).with_context(|| {
+                let mut s = snapshot(x, tick, c.net_tick()).with_context(|| {
                     format!("Invalid pose for {entity}:{serial} at tick {tick}")
-                })?,
-            );
+                })?;
+                if let Some(old) = self.previous.get(&(entity, serial)) {
+                    s.repeated_from = s.repeat_source(old);
+                }
+                self.snapshots.push(s);
+            }
+        }
+        if self.verify_repeats {
+            self.previous.clear();
+            if let Some(actors) = tick.checked_add(1).and_then(|next| self.at.get(&next)) {
+                for &(entity, serial) in actors {
+                    // A missing preceding sample leaves the normal timestamp hold in place.
+                    if let Some(s) =
+                        active(entity, serial).and_then(|x| snapshot(x, tick, c.net_tick()).ok())
+                    {
+                        self.previous.insert((entity, serial), s);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -239,7 +305,18 @@ pub(crate) fn sample(
     client: u32,
     actors: &[Selection],
 ) -> Result<Vec<Snapshot>> {
-    let plan = Motion::select(actors)?;
+    sample_with_history(demo, mid, client, actors, false)
+}
+
+pub(crate) fn sample_with_history(
+    demo: &Path,
+    mid: u32,
+    client: u32,
+    actors: &[Selection],
+    verify_repeats: bool,
+) -> Result<Vec<Snapshot>> {
+    let mut plan = Motion::select(actors)?;
+    plan.verify_repeats = verify_repeats;
     let mut p = Parser::from_reader(BufReader::new(File::open(demo)?))?;
     let rules = p.register_observer::<Rules>();
     let motion = p.register_observer::<Motion>();
@@ -251,10 +328,17 @@ pub(crate) fn sample(
         "Unexpected client in recording"
     );
     let play = rules.borrow().finish(mid)?;
-    let motion = std::mem::take(&mut *motion.borrow_mut());
+    let mut motion = std::mem::take(&mut *motion.borrow_mut());
     for (tick, missing) in motion.at {
         play.check(tick)?;
         ensure!(missing.is_empty(), "Missing demo tick {tick}");
+    }
+    if verify_repeats {
+        for sample in &mut motion.snapshots {
+            sample.repeated_from = sample
+                .repeated_from
+                .filter(|source| play.check(source.tick).is_ok());
+        }
     }
     Ok(motion.snapshots)
 }
@@ -262,6 +346,104 @@ pub(crate) fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn adjacent() -> (Snapshot, Snapshot) {
+        let prior = Snapshot {
+            entity: 91,
+            serial: 82,
+            model: 27,
+            graph: 43,
+            kind: "CNPC_TrooperNeutral".to_owned(),
+            graph_iteration: Some(1),
+            context_iteration: Some(1),
+            interpolation_frame: Some(2),
+            graph_update_enabled: Some(true),
+            mesh_group_mask: Some("0000000000000001".to_owned()),
+            primary_graph_id: Some("000000000000002b".to_owned()),
+            tick: 8,
+            net: 64,
+            dynamic: vec![64, 0, 0, 0, 65],
+            topology: vec![3, 4],
+            algorithm: 2,
+            version: 3,
+            origin: Some([10., 1., 2.]),
+            root_angles: Some([1., 2., 3.]),
+            scale: Some(1.0),
+            ..Default::default()
+        };
+        let current = Snapshot {
+            tick: 9,
+            net: 65,
+            origin: Some([10., 1., 3.]),
+            root_angles: Some([1., 8., 3.]),
+            ..prior.clone()
+        };
+        (prior, current)
+    }
+
+    #[test]
+    fn only_a_proven_recipe_can_repeat_while_the_actor_moves_and_turns() {
+        let (mut prior, mut current) = adjacent();
+        for kind in ["CNPC_TrooperNeutral", "CNPC_Trooper"] {
+            prior.kind = kind.into();
+            current.kind = kind.into();
+            assert_eq!(
+                current.repeat_source(&prior),
+                Some(RecipeSource { tick: 8, net: 64 })
+            );
+            assert_ne!(current.origin, prior.origin);
+            assert_ne!(current.root_angles, prior.root_angles);
+        }
+        prior.kind = "CCitadelPlayerPawn".into();
+        current.kind = prior.kind.clone();
+        assert_eq!(current.repeat_source(&prior), None);
+    }
+
+    #[test]
+    fn changes_in_recorded_bytes_identity_clocks_or_context_keep_the_hold() {
+        let (prior, current) = adjacent();
+        for edit in [
+            (|s: &mut Snapshot| s.tick = 7) as fn(&mut Snapshot),
+            |s| s.net = 63,
+            |s| s.entity += 1,
+            |s| s.serial += 1,
+            |s| s.model += 1,
+            |s| s.graph += 1,
+            |s| s.primary_graph_id = None,
+            |s| s.mesh_group_mask = None,
+            |s| s.scale = None,
+            |s| s.root_bone_offset = Some([0.; 3]),
+            |s| s.material_group = Some(1),
+            |s| s.parent_handle = Some(2),
+            |s| s.graph_update_enabled = Some(false),
+            |s| s.interpolation_frame = None,
+            |s| s.graph_iteration = None,
+            |s| s.external_resources = true,
+            |s| s.context_iteration = Some(2),
+            |s| s.dynamic[4] += 1,
+            |s| s.dynamic.truncate(3),
+            |s| s.dynamic[0] -= 1,
+            |s| s.topology.push(0),
+            |s| s.slot += 1,
+            |s| s.algorithm += 1,
+            |s| s.version += 1,
+        ] {
+            let mut s = prior.clone();
+            edit(&mut s);
+            assert!(current.repeat_source(&s).is_none());
+            let mut s = current.clone();
+            edit(&mut s);
+            assert!(s.repeat_source(&prior).is_none());
+        }
+        let mut old = prior.clone();
+        old.repeated_from = Some(RecipeSource { tick: 7, net: 63 });
+        assert!(current.repeat_source(&old).is_none());
+        let mut next = current.clone();
+        next.tick += 1;
+        next.net += 1;
+        assert!(next.repeat_source(&current).is_none());
+        assert!(next.repeat_source(&prior).is_none());
+    }
 
     #[test]
     fn unknown_recipe_formats_cannot_reach_the_decoder() {

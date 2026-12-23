@@ -121,6 +121,7 @@ fn request(mid: u32, views: &[FightView], participants: Participants) -> pose::R
     pose::Request {
         match_id: mid,
         neutral_pose_lag: None,
+        verify_repeats: false,
         actors,
         cameras,
         map_sightlines: true,
@@ -515,7 +516,16 @@ pub(crate) fn study(
     out: &Path,
     clock: Clock,
     prepared: Option<install::Generation>,
+    verify_repeats: bool,
 ) -> Result<()> {
+    ensure!(
+        !verify_repeats
+            || matches!(
+                clock,
+                Clock::Aligned(Participants::PairAndEligibleBystanders)
+            ),
+        "Checking repeated recipes requires aligned bystanders"
+    );
     ensure!(!out.exists(), "Choose a new study directory");
     let parent = out
         .parent()
@@ -575,7 +585,8 @@ pub(crate) fn study(
         Clock::Aligned(Participants::Pair) => (2, None),
         Clock::Aligned(participants) => (3, Some(participants)),
     };
-    let plan = request(mid, &views, selection.unwrap_or(Participants::Pair));
+    let mut plan = request(mid, &views, selection.unwrap_or(Participants::Pair));
+    plan.verify_repeats = verify_repeats;
     let dir = stage.path();
     write(&dir.join("exchanges.json"), &pairs)?;
     write(&dir.join("views.json"), &views)?;
@@ -603,6 +614,10 @@ pub(crate) fn study(
         "labels_produced":0,"note":"Numerical study of selected participants. Other actors and effects may hide them. No rendered image or label."
     });
     if let Some(participants) = selection {
+        if verify_repeats {
+            summary["schema"] = json!(4);
+            summary["verify_repeats"] = json!(true);
+        }
         summary["selection"] = json!(participants);
         summary["cross_view"] = review::summarize(&views, &summary, dir)?;
     }

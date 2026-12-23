@@ -34,6 +34,8 @@ pub(crate) struct Request {
     pub map_sightlines: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neutral_pose_lag: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_repeats: bool,
 }
 
 #[derive(Serialize)]
@@ -75,6 +77,8 @@ struct Report<'a> {
     schema: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     neutral_pose_lag: Option<std::num::NonZeroU32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    verify_repeats: bool,
     match_id: u32,
     demo: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -427,6 +431,10 @@ pub(crate) fn analyze(
 ) -> Result<Counts> {
     ensure!(!out.exists(), "Choose a new report");
     ensure!(
+        !request.verify_repeats || (measure && request.neutral_pose_lag.is_none()),
+        "Checking repeated recipes needs --measure without a neutral timing offset"
+    );
+    ensure!(
         request.neutral_pose_lag.is_none() || (measure && !request.cameras.is_empty()),
         "A neutral timing comparison needs cameras and --measure"
     );
@@ -445,7 +453,13 @@ pub(crate) fn analyze(
         study.check().context("Study inputs changed")?;
         ensure!(digest == recording.digest(), "Study recording changed");
     }
-    let samples = motion::sample(&recording.path, mid, source.client, &request.actors)?;
+    let samples = motion::sample_with_history(
+        &recording.path,
+        mid,
+        source.client,
+        &request.actors,
+        request.verify_repeats,
+    )?;
     for (i, camera) in request.cameras.iter().enumerate() {
         camera.check(&samples)?;
         ensure!(!request.cameras[..i].contains(camera), "Duplicate camera");
@@ -522,7 +536,7 @@ pub(crate) fn analyze(
             if sample.graph_update_enabled != Some(true) {
                 return Err("graph_disabled_or_unknown");
             }
-            if stamp != Some(sample.net) {
+            if stamp != Some(sample.net) && sample.repeated_from.is_none() {
                 return Err("different_network_tick");
             }
             if sample.primary_graph_id.as_deref() != Some(pair.1.as_str())
@@ -594,12 +608,15 @@ pub(crate) fn analyze(
         _ => None,
     };
     let body = Report {
-        schema: if request.neutral_pose_lag.is_some() {
+        schema: if request.verify_repeats {
+            9
+        } else if request.neutral_pose_lag.is_some() {
             8
         } else {
             7
         },
         neutral_pose_lag: request.neutral_pose_lag,
+        verify_repeats: request.verify_repeats,
         match_id: mid,
         demo: recording.digest().to_owned(),
         entity: single.map(|a| a.entity),
@@ -620,7 +637,9 @@ pub(crate) fn analyze(
         measured_samples,
         cameras: &request.cameras,
         map_geometry,
-        note: if request.neutral_pose_lag.is_some() {
+        note: if request.verify_repeats {
+            "Research only. A repeated_from row uses the current transform and the identical recipe verified on the preceding tick. Final in-game poses and pixel alignment are unverified."
+        } else if request.neutral_pose_lag.is_some() {
             "Timing experiment only. A neutral's animation is from its row tick. Its position, rotation and camera clocks are from placement. Simultaneous visibility and image alignment are unverified."
         } else {
             "Research only. Source clip tracks mapped to glTF joints in scene coordinates. Unmapped joints follow their model parents at rest. Limb distances describe each reach when applied. Later tasks can move the limb. No cloth simulation. Final in-game poses and pixel alignment are unverified."
