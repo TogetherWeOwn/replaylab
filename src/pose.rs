@@ -1,5 +1,5 @@
 use crate::animation::{Skeleton, TrackRecord};
-use crate::geo::clip::original_pose::{self, Step};
+use crate::geo::clip::original_pose::{self, Control, Mix, Step};
 use crate::keyframes::Keyframes;
 use crate::{
     animation::Animation, assets::Library, content, geo::clip, install, playback, read,
@@ -115,20 +115,23 @@ fn steps<'a>(
     {
         return Err("unlinked_actor_graph");
     }
-    let mut plan = Vec::new();
-    let first = &data.samples.first().ok_or("missing_sample")?.clip;
-    let clip_meta = &library.clips[first];
-    let rig = &library.skeletons[&clip_meta.skeleton];
-    let time = (tasks.len() == 1).then(|| (data.samples[0].seconds, clip_meta.seconds));
+    let mut plan = Vec::with_capacity(tasks.len());
+    let first = data.samples.first().ok_or("missing_sample")?;
+    let clip_meta = library.clips.get(&first.clip).ok_or("missing_sample")?;
+    let rig = library
+        .skeletons
+        .get(&clip_meta.skeleton)
+        .ok_or("unlinked_skeleton")?;
+    let time = (tasks.len() == 1).then_some((first.seconds, clip_meta.seconds));
     for (i, t) in tasks.iter().enumerate() {
-        let next = match t.kind {
-            1 => {
+        let next = match (t.kind, t.inputs.as_slice()) {
+            (1, []) => {
                 let sample = data
                     .samples
                     .iter()
                     .find(|s| s.task == i)
                     .ok_or("missing_sample")?;
-                let meta = &library.clips[&sample.clip];
+                let meta = library.clips.get(&sample.clip).ok_or("missing_sample")?;
                 if !model.skeletons.contains(&meta.skeleton) {
                     return Err("unlinked_skeleton");
                 }
@@ -147,87 +150,62 @@ fn steps<'a>(
                     additive: meta.additive,
                 }
             }
-            4 => {
+            (4, &[input]) => {
                 let limb = data
                     .reaches
                     .iter()
                     .find(|f| f.task == i)
                     .ok_or("missing_reach")?;
-                let [input] = t.inputs.as_slice() else {
-                    return Err("unknown_reach");
-                };
-                let from = usize::from(*input);
-                if limb.target.is_none()
-                    || limb.twist_u8 != 0
-                    || limb.blend_pose
-                    || from + 1 != i
-                    || !tasks[i + 1..].iter().all(|t| matches!(t.kind, 4 | 11))
-                {
-                    return Err("unsupported_reach");
+                Step::Adjust {
+                    from: usize::from(input),
+                    control: Control::Reach(limb),
                 }
-                Step::Reach { from, limb }
             }
-            6 | 7 | 9 => {
+            (6..=9, &[a, b]) => {
                 let blend = data
                     .blends
                     .iter()
                     .find(|v| v.task == i)
                     .ok_or("missing_blend")?;
-                let supported = match t.kind {
-                    9 => blend.full_layer(),
-                    _ => !blend.masked(),
+                let mask = blend.bone_weights(rig)?;
+                let kind = match (t.kind, mask) {
+                    (6, None) => Mix::Local,
+                    (7, mask) => Mix::Additive(mask),
+                    (8, mask) => Mix::Overlay(mask),
+                    (9, Some(mask)) => Mix::Model(mask),
+                    (9, None) => return Err("missing_model_mask"),
+                    _ => return Err("masked_blend"),
                 };
-                if !supported {
-                    return Err("masked_blend");
-                }
-                let [a, b] = t.inputs.as_slice() else {
-                    return Err("unknown_blend");
-                };
-                let (from, to, weight) = (
-                    usize::from(*a),
-                    usize::from(*b),
-                    f64::from(blend.weight_u8) / 255.,
-                );
-                if t.kind == 7 {
-                    Step::Add { from, to, weight }
-                } else {
-                    Step::Blend { from, to, weight }
+                Step::Mix {
+                    from: usize::from(a),
+                    to: usize::from(b),
+                    weight: f64::from(blend.weight_u8) / 255.,
+                    kind,
                 }
             }
-            10 => {
+            (10, &[input]) => {
                 let turn = data
                     .looks
                     .iter()
                     .find(|f| f.task == i)
                     .ok_or("missing_look")?;
-                let [input] = t.inputs.as_slice() else {
-                    return Err("unknown_look");
-                };
-                let from = usize::from(*input);
-                if turn.offset.is_some() || i + 1 != tasks.len() || from + 1 != i {
-                    return Err("unsupported_look");
+                Step::Adjust {
+                    from: usize::from(input),
+                    control: Control::Look(turn),
                 }
-                Step::Look { from, turn }
             }
-            11 => {
+            (11, &[input]) => {
                 let f = data
                     .follows
                     .iter()
                     .find(|f| f.task == i)
                     .ok_or("missing_follow")?;
-                let [input] = t.inputs.as_slice() else {
-                    return Err("unknown_follow");
-                };
-                let from = usize::from(*input);
-                if f.mode != 0 || i + 1 != tasks.len() || from + 1 != i {
-                    return Err("unsupported_follow");
-                }
-                Step::Follow {
-                    from,
-                    driven: &f.driven,
-                    reference: &f.reference,
+                Step::Adjust {
+                    from: usize::from(input),
+                    control: Control::Follow(f),
                 }
             }
+            (12, []) => Step::Zero,
             _ => return Err("unsupported_pose_modifier"),
         };
         plan.push(next);
@@ -257,7 +235,9 @@ fn measure_rows(
             if keys.contains_key(&sample.clip) {
                 continue;
             }
-            let meta = &animations.clips[&sample.clip];
+            let Some(meta) = animations.clips.get(&sample.clip) else {
+                continue;
+            };
             if let Some(record @ TrackRecord::Packed { .. }) = &meta.tracks {
                 let track = record
                     .read(&mut tracks, meta.frames)
@@ -619,7 +599,7 @@ pub(crate) fn analyze(
         measured_samples,
         cameras: &request.cameras,
         map_geometry,
-        note: "Research only. Source clip tracks mapped to glTF joints in scene coordinates. Unmapped joints follow their model parents at rest. No cloth simulation. Final in-game poses and pixel alignment are unverified.",
+        note: "Research only. Source clip tracks mapped to glTF joints in scene coordinates. Unmapped joints follow their model parents at rest. Limb distances describe each reach when applied. Later tasks can move the limb. No cloth simulation. Final in-game poses and pixel alignment are unverified.",
     };
     let parent = out.parent().context("missing parent")?;
     let mut file = tempfile::NamedTempFile::new_in(if parent.as_os_str().is_empty() {

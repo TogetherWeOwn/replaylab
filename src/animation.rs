@@ -227,8 +227,8 @@ impl Skeleton {
 pub(crate) struct Mask {
     pub name: String,
     skeleton: String,
-    bones: Vec<String>,
-    weights: Vec<f32>,
+    pub(crate) bones: Vec<String>,
+    pub(crate) weights: Vec<f32>,
 }
 
 fn field<'a>(body: &'a str, indent: &str, key: &str) -> Result<&'a str> {

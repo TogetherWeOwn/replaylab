@@ -4,6 +4,9 @@ use crate::{
 };
 use serde::Serialize;
 
+#[path = "mask.rs"]
+mod mask;
+
 pub(crate) fn supported(client: u32, library: Option<&str>) -> bool {
     client == 6938
         && library == Some("8f7384c82cd0a12bab92a96e3c982dcfbd84c0cc54c3a0f34780db191374fa17")
@@ -36,23 +39,6 @@ pub(crate) struct Blend {
     pub weight_u8: u8,
     pub weight: f32,
     masks: Vec<MaskOp>,
-}
-impl Blend {
-    pub fn full_layer(&self) -> bool {
-        self.weight_u8 == 255
-            && matches!(
-                self.masks.as_slice(),
-                [MaskOp {
-                    operation: 1,
-                    weight_u8: Some(255),
-                    ..
-                }]
-            )
-    }
-
-    pub fn masked(&self) -> bool {
-        !self.masks.is_empty()
-    }
 }
 
 #[derive(Serialize, Debug)]
@@ -464,7 +450,7 @@ mod tests {
         assert!(decode(&tasks, &body[..5], &["a"], "actor", &anim).is_none());
     }
     #[test]
-    fn full_layer_requires_both_weights_and_a_single_constant() {
+    fn encoded_layer_weight_is_independent_of_mask_strength() {
         let task = |weight: u8, mask: u8, code: u8| {
             let packet = 3u32 | (u32::from(code) << 6) | (u32::from(mask) << 9);
             Blend {
@@ -481,13 +467,18 @@ mod tests {
                 .unwrap(),
             }
         };
-        assert!(task(255, 255, 1).full_layer());
-        assert!(!task(254, 255, 1).full_layer());
-        assert!(!task(255, 254, 1).full_layer());
-        assert!(!task(255, 0, 0).full_layer());
+        let anim = animations();
+        let rig = &anim.skeletons["actor"];
+        for (outer, mask) in [(255, 255), (254, 255), (255, 254), (0, 128)] {
+            let item = task(outer, mask, 1);
+            assert_eq!(
+                item.bone_weights(rig).unwrap(),
+                Some(vec![f64::from(mask) / 255.])
+            );
+        }
         let mut pair = task(255, 255, 1);
         pair.masks.extend(task(255, 255, 1).masks);
-        assert!(!pair.full_layer());
+        assert!(pair.bone_weights(rig).is_err());
     }
 
     #[test]
