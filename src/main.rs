@@ -478,6 +478,7 @@ fn main() -> Result<()> {
             &dir,
             pose::Request {
                 match_id,
+                neutral_pose_lag: None,
                 cameras: vec![],
                 map_sightlines: false,
                 actors: vec![replay::motion::Selection {

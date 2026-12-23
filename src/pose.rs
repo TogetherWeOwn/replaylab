@@ -18,6 +18,8 @@ use std::{
 };
 #[path = "placement.rs"]
 mod placement;
+#[path = "pose_timing.rs"]
+mod timing;
 pub(crate) use placement::Camera;
 use placement::{Projection, Views};
 
@@ -30,12 +32,16 @@ pub(crate) struct Request {
     pub cameras: Vec<Camera>,
     #[serde(default)]
     pub map_sightlines: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_pose_lag: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Serialize)]
 struct Row {
     #[serde(flatten)]
     sample: motion::Snapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement: Option<motion::Snapshot>,
     assets: String,
     lod0_mesh_indices: Option<Vec<usize>>,
     inferred_tasks: Option<Vec<crate::recipe::Task>>,
@@ -53,9 +59,22 @@ struct Row {
     net_minus_prefix: Option<i64>,
 }
 
+impl Row {
+    fn anchor(&self) -> &motion::Snapshot {
+        self.placement.as_ref().unwrap_or(&self.sample)
+    }
+
+    fn clock(&self) -> (u32, u32) {
+        let body = self.anchor();
+        (body.tick, body.net)
+    }
+}
+
 #[derive(Serialize)]
 struct Report<'a> {
     schema: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    neutral_pose_lag: Option<std::num::NonZeroU32>,
     match_id: u32,
     demo: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -271,7 +290,7 @@ fn measure_rows(
         }
         let mut groups = Map::<_, Vec<&mut Row>>::new();
         for row in &mut *rows {
-            let key = (row.sample.tick, row.sample.net);
+            let key = row.clock();
             if active.contains_key(&key) || (first && !scheduled.contains(&key)) {
                 groups.entry(row.sample.model).or_default().push(row);
             }
@@ -299,14 +318,11 @@ fn measure_rows(
                     .as_deref()
                     .context("Missing selected meshes")?;
                 let mut hold = None;
-                let mut views =
-                    active
-                        .get(&(row.sample.tick, row.sample.net))
-                        .and_then(|cameras| {
-                            Views::new(&row.sample, cameras, map)
-                                .map_err(|why| hold = Some(why))
-                                .ok()
-                        });
+                let mut views = active.get(&row.clock()).and_then(|cameras| {
+                    Views::new(row.anchor(), cameras, map)
+                        .map_err(|why| hold = Some(why))
+                        .ok()
+                });
                 let measurement =
                     original_pose::solve(plan.rig, plan.steps).and_then(
                         |solved| match &mut views {
@@ -350,10 +366,7 @@ fn measure_rows(
                 let mut missing = 0;
                 let mut comparable: Vec<Vec<&mut Projection>> =
                     (0..group.len()).map(|_| vec![]).collect();
-                for row in rows
-                    .iter_mut()
-                    .filter(|row| (row.sample.tick, row.sample.net) == key)
-                {
+                for row in rows.iter_mut().filter(|row| row.clock() == key) {
                     if row.measurement_hold.is_some() || row.projection_hold.is_some() {
                         missing += 1;
                     } else {
@@ -414,6 +427,10 @@ pub(crate) fn analyze(
 ) -> Result<Counts> {
     ensure!(!out.exists(), "Choose a new report");
     ensure!(
+        request.neutral_pose_lag.is_none() || (measure && !request.cameras.is_empty()),
+        "A neutral timing comparison needs cameras and --measure"
+    );
+    ensure!(
         measure || request.cameras.is_empty(),
         "Camera measurements require --measure"
     );
@@ -433,6 +450,7 @@ pub(crate) fn analyze(
         camera.check(&samples)?;
         ensure!(!request.cameras[..i].contains(camera), "Duplicate camera");
     }
+    let samples = timing::pair(samples, &request.cameras, request.neutral_pose_lag)?;
     let installed;
     let index = match &study.origin {
         install::Origin::Installed(game) => {
@@ -445,7 +463,7 @@ pub(crate) fn analyze(
     let graph_index = index.graphs()?;
     let animations = index.animation()?;
     let supported = playback::supported(index.animation_library());
-    let ids = samples.iter().map(|s| s.model).collect();
+    let ids = samples.iter().map(|(s, _)| s.model).collect();
     let models = match &study.origin {
         install::Origin::Installed(game) => rig::recorded(study.home, game, index, &library, ids)?,
         install::Origin::Prepared(saved) => saved.actors.recorded(&library, ids)?,
@@ -453,7 +471,7 @@ pub(crate) fn analyze(
     let mut assets = Map::new();
     let mut dictionaries = Map::new();
     let mut rows = Vec::new();
-    for sample in samples {
+    for (sample, placement) in samples {
         let evidence = &models[&sample.model];
         let pair = (
             format!("{:016x}", sample.model),
@@ -528,6 +546,7 @@ pub(crate) fn analyze(
         };
         rows.push(Row {
             assets: key,
+            placement,
             lod0_mesh_indices: sample
                 .mesh_group_mask
                 .as_deref()
@@ -575,7 +594,12 @@ pub(crate) fn analyze(
         _ => None,
     };
     let body = Report {
-        schema: 7,
+        schema: if request.neutral_pose_lag.is_some() {
+            8
+        } else {
+            7
+        },
+        neutral_pose_lag: request.neutral_pose_lag,
         match_id: mid,
         demo: recording.digest().to_owned(),
         entity: single.map(|a| a.entity),
@@ -596,7 +620,11 @@ pub(crate) fn analyze(
         measured_samples,
         cameras: &request.cameras,
         map_geometry,
-        note: "Research only. Source clip tracks mapped to glTF joints in scene coordinates. Unmapped joints follow their model parents at rest. Limb distances describe each reach when applied. Later tasks can move the limb. No cloth simulation. Final in-game poses and pixel alignment are unverified.",
+        note: if request.neutral_pose_lag.is_some() {
+            "Timing experiment only. A neutral's animation is from its row tick. Its position, rotation and camera clocks are from placement. Simultaneous visibility and image alignment are unverified."
+        } else {
+            "Research only. Source clip tracks mapped to glTF joints in scene coordinates. Unmapped joints follow their model parents at rest. Limb distances describe each reach when applied. Later tasks can move the limb. No cloth simulation. Final in-game poses and pixel alignment are unverified."
+        },
     };
     let parent = out.parent().context("missing parent")?;
     let mut file = tempfile::NamedTempFile::new_in(if parent.as_os_str().is_empty() {

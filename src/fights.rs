@@ -120,6 +120,7 @@ fn request(mid: u32, views: &[FightView], participants: Participants) -> pose::R
     }
     pose::Request {
         match_id: mid,
+        neutral_pose_lag: None,
         actors,
         cameras,
         map_sightlines: true,

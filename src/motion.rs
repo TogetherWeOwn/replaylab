@@ -12,7 +12,7 @@ const CONTROLLER: &str = "CBodyComponent.m_animationController";
 const MODEL: &str = "CBodyComponent.m_skeletonInstance.m_modelState";
 const DYNAMIC: &str = "CBodyComponent.m_animationController.m_SerializePoseRecipeAG2Dynamic.";
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct Snapshot {
     pub entity: u32,

@@ -164,6 +164,35 @@ The camera must match both demo and network ticks. Use the same calibrated 2560 
 
 For each measured actor at a requested tick, **projections** lists the bounds of the indexed triangles. **unbounded_xyxy** can extend beyond the image. **inset_xyxy_in_source** clips each triangle to the HUD-free inset before measuring the bounds. Both use full source pixels. The two numbers in each corner are horizontal and vertical positions from the top left. Both bounds include hidden geometry. Never treat them as reviewed boxes.
 
+### Compare a neutral animation to a later placement
+
+Save this as **timing.json**. Match 159583117 was recorded on client 6950. The fly camera was read at pause tick 37763. Here we test the hero and both actors' locations at 37761 and the neutral's limb motion at 37757.
+
+```json
+{
+  "match_id": 159583117,
+  "actors": [
+    {"entity":76,"serial":549,"ticks":[37761]},
+    {"entity":3261,"serial":909,"ticks":[37757,37761]}
+  ],
+  "cameras": [
+    {"tick":37761,"engine":42978,"pose":[1754.125,795.15625,300.0625,-22.5625,0,0]}
+  ],
+  "map_sightlines": true,
+  "neutral_pose_lag": 4
+}
+```
+
+```powershell
+& $lab motion-batch .\timing.json .\timing-result.json --measure
+```
+
+For a saved build add **--prepared** with its generation name. **neutral_pose_lag** is a positive number of replay ticks relative to the camera tick in the plan. For each neutral include both the camera tick and the earlier tick under the same entity and serial. Include other actors at the camera tick. A tick may serve both roles. Every selected tick must be used. To try a lag of six here, change 37757 to 37755 and 4 to 6.
+
+Both clocks must advance by the requested interval. ReplayLab checks the two endpoints for changes in model, selected mesh, graph and interpolation history. It cannot certify what happened between them. The placement needs a current animation update. Unsupported poses still carry their hold reasons.
+
+In schema 8, the neutral's main row records the earlier animation sample. Its **placement** records the later sample used to position and rotate the actor and choose cameras. The hero uses a single clock. Omitting **neutral_pose_lag** keeps schema 7 and the original single-clock behavior. Use separate output files when comparing the two. The experiment provides projections for review and never generates labels.
+
 ### Check the map between a camera and the actor
 
 Add **"map_sightlines": true** alongside **match_id** in the plan above. Use **motion-batch** with **--measure** and a fresh output name. The command checks the prepared map against the installation. **map_geometry** records the geometry version and both BVH file hashes. Omitting the option avoids loading the map for a pose study.
