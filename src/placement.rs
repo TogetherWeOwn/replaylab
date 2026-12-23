@@ -341,6 +341,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reading_a_saved_camera_preserves_the_projection_inputs() -> Result<()> {
+        let shot = Camera {
+            tick: 9602,
+            engine: 9624,
+            pose: [501.13848876953125, -127.25, 125., 18., 23., 0.],
+        };
+        let saved = serde_json::to_vec_pretty(&shot)?;
+        let loaded: Camera = serde_json::from_reader(&saved[..])?;
+        assert_eq!(loaded.pose, shot.pose);
+        Ok(())
+    }
+
+    #[test]
     fn oblique_sightline_recovers_the_projected_world_point() {
         for (pose, point) in [
             ([0.; 6], DVec3::new(960., -120., 60.)),
