@@ -38,6 +38,16 @@ pub(super) struct ActorSight {
     front_centers_xyxy_in_source: Option<[u32; 4]>,
 }
 
+impl ActorSight {
+    pub(super) fn held(peer_count: usize, held_peers: usize) -> Self {
+        Self {
+            peer_count,
+            held_peers,
+            ..Self::default()
+        }
+    }
+}
+
 struct Nearest {
     depth: f64,
     tied: bool,
@@ -91,24 +101,15 @@ impl ActorDepths {
         }
     }
 
-    pub(super) fn measure(
-        &self,
-        map: &mut Sight,
-        peer_count: usize,
-        held_peers: usize,
-    ) -> Option<ActorSight> {
+    pub(super) fn measure(&self, map: &mut Sight, peer_count: usize) -> Option<ActorSight> {
         let depths = std::mem::take(&mut map.clear_depths);
         if peer_count == 0 {
             return None;
         }
         let mut result = ActorSight {
             peer_count,
-            held_peers,
             ..ActorSight::default()
         };
-        if held_peers > 0 {
-            return Some(result);
-        }
         let grid = Grid::new();
         let mut nearer = 0;
         let mut tied = 0;
@@ -208,15 +209,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn comparisons_release_sparse_depths_even_when_held_or_alone() {
+    fn comparisons_release_sparse_depths_even_without_measured_peers() {
         let mut grid = Footprint::new();
         grid.observe([[128., 72., 3.], [132., 72., 3.], [128., 76., 3.]]);
-        for (peers, held) in [(0, 0), (1, 1), (1, 0)] {
+        for peers in [0, 1] {
             let mut map = grid.measure(|_| Hits::default());
             assert_eq!(map.clear_depths, [(0, 3.)]);
             let mut depths = ActorDepths::default();
             depths.observe(&map);
-            let _ = depths.measure(&mut map, peers, held);
+            let _ = depths.measure(&mut map, peers);
             assert_eq!(map.clear_depths.capacity(), 0);
         }
     }

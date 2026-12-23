@@ -190,6 +190,8 @@ pub(crate) struct Projection {
     map_sightlines: Option<sight::Sight>,
     #[serde(skip_serializing_if = "Option::is_none")]
     actor_sightlines: Option<sight::ActorSight>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measured_actor_sightlines: Option<sight::ActorSight>,
     hold: Option<&'static str>,
 }
 
@@ -200,15 +202,22 @@ pub(super) fn compare_actors(projections: &mut [&mut Projection], missing: usize
             .iter()
             .filter(|p| p.map_sightlines.is_none())
             .count();
+    let measured_peers = peer_count.saturating_sub(held_peers);
     let mut depths = sight::ActorDepths::default();
-    if peer_count > 0 && held_peers == 0 {
+    if measured_peers > 0 {
         for map in projections.iter().filter_map(|p| p.map_sightlines.as_ref()) {
             depths.observe(map);
         }
     }
     for projection in projections {
         if let Some(map) = &mut projection.map_sightlines {
-            projection.actor_sightlines = depths.measure(map, peer_count, held_peers);
+            let measured = depths.measure(map, measured_peers);
+            if held_peers == 0 {
+                projection.actor_sightlines = measured;
+            } else {
+                projection.actor_sightlines = Some(sight::ActorSight::held(peer_count, held_peers));
+                projection.measured_actor_sightlines = measured;
+            }
         }
     }
 }
@@ -312,6 +321,7 @@ impl<'a> Views<'a> {
                     })
                 }),
                 actor_sightlines: None,
+                measured_actor_sightlines: None,
                 hold: if state.failed {
                     Some("near_plane_or_invalid_point")
                 } else if state.inside.0.is_none() {
@@ -410,6 +420,7 @@ mod tests {
             inset_xyxy_in_source: bounds,
             map_sightlines: Some(grid.measure(trace)),
             actor_sightlines: None,
+            measured_actor_sightlines: None,
             hold: depths.is_empty().then_some("no_area_in_inset"),
         }
     }
@@ -432,6 +443,7 @@ mod tests {
             compare_actors(&mut actors, 0);
             assert_eq!(json!(a)["actor_sightlines"], expected(130, 78));
             assert_eq!(json!(b)["actor_sightlines"], expected(130, 74));
+            assert!(json!(a).get("measured_actor_sightlines").is_none());
             assert_eq!(
                 json!(c)["actor_sightlines"],
                 json!({
@@ -450,6 +462,9 @@ mod tests {
         compare_actors(&mut [&mut a, &mut b], 0);
         assert_eq!(json!(a)["actor_sightlines"]["front_samples"], 1);
         assert_eq!(json!(b)["actor_sightlines"]["nearer_actor_samples"], 1);
+        for actor in [a, b] {
+            assert!(json!(actor).get("measured_actor_sightlines").is_none());
+        }
     }
 
     #[test]
@@ -487,6 +502,42 @@ mod tests {
     }
 
     #[test]
+    fn missing_poses_preserve_ties_and_count_empty_projections_among_measured_peers() {
+        let mut a = projection(&[1., 3., 2.], |_| Hits::default());
+        let mut b = projection(&[1., 2., 4.], |_| Hits::default());
+        let mut empty = projection(&[], |_| unreachable!());
+        compare_actors(&mut [&mut a, &mut empty, &mut b], 2);
+        for actor in [&a, &b, &empty] {
+            assert_eq!(
+                json!(actor)["actor_sightlines"],
+                json!({
+                    "peer_count": 4, "held_peers": 2,
+                    "nearer_actor_samples": null, "tied_samples": null,
+                    "front_samples": null, "front_centers_xyxy_in_source": null
+                })
+            );
+        }
+        for (actor, x, y) in [(&a, 130, 78), (&b, 134, 74)] {
+            assert_eq!(
+                json!(actor)["measured_actor_sightlines"],
+                json!({
+                    "peer_count": 2, "held_peers": 0,
+                    "nearer_actor_samples": 1, "tied_samples": 1, "front_samples": 1,
+                    "front_centers_xyxy_in_source": [x, y, x, y]
+                })
+            );
+        }
+        assert_eq!(
+            json!(empty)["measured_actor_sightlines"],
+            json!({
+                "peer_count": 2, "held_peers": 0,
+                "nearer_actor_samples": 0, "tied_samples": 0, "front_samples": 0,
+                "front_centers_xyxy_in_source": null
+            })
+        );
+    }
+
+    #[test]
     fn off_inset_peers_are_empty_but_failed_or_missing_peers_hold_the_comparison() {
         let mut a = projection(&[2.], |_| Hits::default());
         let mut empty = projection(&[], |_| unreachable!());
@@ -503,6 +554,7 @@ mod tests {
 
         let mut alone = projection(&[2.], |_| Hits::default());
         compare_actors(&mut [&mut alone], 1);
+        assert!(json!(alone).get("measured_actor_sightlines").is_none());
         assert_eq!(
             json!(alone)["actor_sightlines"],
             json!({
@@ -527,6 +579,16 @@ mod tests {
             assert_eq!(json!(a)["actor_sightlines"], held);
             assert_eq!(json!(b)["actor_sightlines"], held);
             assert!(json!(failed).get("actor_sightlines").is_none());
+            assert!(json!(failed).get("measured_actor_sightlines").is_none());
+            assert_eq!(
+                json!(a)["measured_actor_sightlines"],
+                json!({
+                    "peer_count": 1, "held_peers": 0,
+                    "nearer_actor_samples": 1, "tied_samples": 0, "front_samples": 0,
+                    "front_centers_xyxy_in_source": null
+                })
+            );
+            assert_eq!(json!(b)["measured_actor_sightlines"]["front_samples"], 1);
         }
     }
 
@@ -537,6 +599,7 @@ mod tests {
         compare_actors(&mut [&mut a], 0);
         assert_eq!(json!(a), before);
         assert!(before.get("actor_sightlines").is_none());
+        assert!(before.get("measured_actor_sightlines").is_none());
 
         let mut b = projection(&[1.], |_| Hits::default());
         a.map_sightlines = None;
@@ -544,6 +607,8 @@ mod tests {
         compare_actors(&mut [&mut a, &mut b], 0);
         assert!(json!(a).get("actor_sightlines").is_none());
         assert!(json!(b).get("actor_sightlines").is_none());
+        assert!(json!(a).get("measured_actor_sightlines").is_none());
+        assert!(json!(b).get("measured_actor_sightlines").is_none());
     }
 
     #[test]
