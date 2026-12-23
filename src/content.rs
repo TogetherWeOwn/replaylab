@@ -154,9 +154,8 @@ fn copy_from(f: &mut File, offset: u64, len: u64, data: &mut Vec<u8>) -> Result<
     );
     Ok(())
 }
-fn scan(root: &Path, source: &Source, installation: Installation, dir: &Path) -> Result<Summary> {
-    let mut writer = BufWriter::new(File::create(dir.join(LEDGER))?);
-    let mut summary = Summary {
+fn empty_summary(source: &Source, installation: Installation) -> Summary {
+    Summary {
         schema: SCHEMA,
         source: source.clone(),
         installation,
@@ -182,7 +181,12 @@ fn scan(root: &Path, source: &Source, installation: Installation, dir: &Path) ->
         node_count: 0,
         control_count: 0,
         resource_slots: 0,
-    };
+    }
+}
+
+fn scan(root: &Path, source: &Source, installation: Installation, dir: &Path) -> Result<Summary> {
+    let mut writer = BufWriter::new(File::create(dir.join(LEDGER))?);
+    let mut summary = empty_summary(source, installation);
     let mut available = Set::new();
     let mut external = Set::new();
     let mut bytes = Vec::new();
@@ -367,18 +371,29 @@ fn validated(dir: &Path, source: &Source, installation: &Installation) -> Result
     Ok(summary)
 }
 
-pub(crate) fn prepare(home: &Path, game: &Path, source: &Source, verify: bool) -> Result<Index> {
-    let root = game.parent().context("missing game root")?;
-    let cache = home.join("content");
-    fs::create_dir_all(&cache)?;
-    let lock = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(cache.join("inventory.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock).context("Content scan in progress")?;
-    let state = installed(root)?;
-    let key = format!(
+pub(crate) enum CacheLock {
+    Shared,
+    Exclusive,
+}
+
+impl CacheLock {
+    pub(crate) fn open(self, path: &Path) -> std::io::Result<File> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match self {
+            Self::Shared => fs2::FileExt::try_lock_shared(&file)?,
+            Self::Exclusive => fs2::FileExt::try_lock_exclusive(&file)?,
+        }
+        Ok(file)
+    }
+}
+
+fn inventory_key(source: &Source, state: &Installation) -> Result<String> {
+    Ok(format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(
             SCHEMA,
@@ -386,7 +401,29 @@ pub(crate) fn prepare(home: &Path, game: &Path, source: &Source, verify: bool) -
             &state.archives,
             &state.libraries
         ))?)
-    );
+    ))
+}
+
+pub(crate) fn prepare(home: &Path, game: &Path, source: &Source, verify: bool) -> Result<Index> {
+    let root = game.parent().context("missing game root")?;
+    let cache = home.join("content");
+    fs::create_dir_all(&cache)?;
+    let lock = cache.join("inventory.lock");
+    if !verify {
+        let _reader = CacheLock::Shared
+            .open(&lock)
+            .context("Content scan in progress")?;
+        let state = installed(root)?;
+        let dir = cache.join(inventory_key(source, &state)?);
+        if let Ok(summary) = validated(&dir, source, &state) {
+            return Ok(Index { dir, summary });
+        }
+    }
+    let _writer = CacheLock::Exclusive
+        .open(&lock)
+        .context("Content scan in progress")?;
+    let state = installed(root)?;
+    let key = inventory_key(source, &state)?;
     let dir = cache.join(&key);
     if !verify && let Ok(summary) = validated(&dir, source, &state) {
         return Ok(Index { dir, summary });
@@ -440,5 +477,64 @@ pub(crate) fn run(home: &Path, verify: bool) -> Result<()> {
         "packed_clips":s.packed_clips, "tracks":index.tracks(),
         "inventory":index.dir.join(REPORT),"entries":index.dir.join(LEDGER),"graphs":index.dir.join(GRAPHS)})
     );
+    Ok(())
+}
+
+#[test]
+fn sealed_inventory_allows_readers_but_excludes_scans_and_repairs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let game = home.join("game/citadel");
+    fs::create_dir_all(game.join("maps"))?;
+    fs::write(game.join("pak01_dir.vpk"), b"base")?;
+    fs::write(game.join("maps/dl_midtown.vpk"), b"map")?;
+    let source = Source {
+        build: 1,
+        client: 1,
+        hashes: Map::new(),
+        revision: 1,
+    };
+    let state = installed(game.parent().unwrap())?;
+    let cache = home.join("content");
+    let dir = cache.join(inventory_key(&source, &state)?);
+    fs::create_dir_all(&dir)?;
+    let mut summary = empty_summary(&source, state);
+    summary.entries = 1;
+    summary.compiled = 1;
+    summary.references = 1;
+    summary.graph_count = 1;
+    summary.clips = 1;
+    summary.packed_clips = 1;
+    for (name, hash) in [
+        (LEDGER, &mut summary.ledger_sha256),
+        (GRAPHS, &mut summary.graph_sha256),
+        (ANIMATION, &mut summary.animation_sha256),
+        (TRACKS, &mut summary.tracks_sha256),
+    ] {
+        fs::write(dir.join(name), name)?;
+        *hash = install::sha(&dir.join(name))?;
+    }
+    write(&dir.join(REPORT), &summary)?;
+    write(&dir.join("seal.json"), &install::sha(&dir.join(REPORT))?)?;
+
+    let path = cache.join("inventory.lock");
+    let reader = CacheLock::Shared.open(&path)?;
+    assert_eq!(prepare(home, &game, &source, false)?.dir, dir);
+    let assert_busy = |verify| {
+        let err = prepare(home, &game, &source, verify)
+            .err()
+            .expect("lock conflict");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            fs2::lock_contended_error().raw_os_error()
+        );
+    };
+    assert_busy(true);
+    fs::write(dir.join(TRACKS), b"corrupt")?;
+    assert_busy(false);
+    drop(reader);
+    fs::write(dir.join(TRACKS), TRACKS)?;
+    let _writer = CacheLock::Exclusive.open(&path)?;
+    assert_busy(false);
     Ok(())
 }

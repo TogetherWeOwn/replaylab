@@ -1,6 +1,6 @@
 use crate::{
     assets::{Asset, Library},
-    content,
+    content::{self, CacheLock},
     install::{self, Source},
     npc, read, resource, roster,
     shape::Layout,
@@ -339,7 +339,7 @@ struct Roster {
     models: Map<String, String>,
 }
 
-fn locked_root(home: &Path, index: &content::Index) -> Result<(PathBuf, File)> {
+fn locked_root(home: &Path, index: &content::Index, mode: CacheLock) -> Result<(PathBuf, File)> {
     let key = Sha256::digest(serde_json::to_vec(&(
         VERSION,
         &index.summary.source,
@@ -347,12 +347,9 @@ fn locked_root(home: &Path, index: &content::Index) -> Result<(PathBuf, File)> {
     ))?);
     let root = home.join("actors").join(format!("{key:x}"));
     fs::create_dir_all(&root)?;
-    let lock = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join("actors.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock).context("Actor cache is in use")?;
+    let lock = mode
+        .open(&root.join("actors.lock"))
+        .context("Actor cache is in use")?;
     Ok((root, lock))
 }
 
@@ -364,7 +361,7 @@ pub(crate) fn prepare(
     units: &npc::Catalog,
 ) -> Result<PathBuf> {
     let index = content::prepare(home, game, source, false)?;
-    let (root, _lock) = locked_root(home, &index)?;
+    let (root, _lock) = locked_root(home, &index, CacheLock::Exclusive)?;
     let library = Library::load(&index)?;
     let mut classes = roster::models(cache)?;
     units.target_models(&mut classes)?;
@@ -470,6 +467,22 @@ pub(crate) struct Evidence {
     pub digest: String,
 }
 
+fn evidence(root: &Path, model: Model) -> Result<Evidence> {
+    let dir = root.join(&model.id);
+    Ok(Evidence {
+        glb: dir.join("data").join(&model.glb),
+        graphs: model.graphs,
+        skeletons: model.skeletons,
+        digest: model
+            .hashes
+            .get(&model.glb)
+            .context("No sealed GLB")?
+            .clone(),
+        record: dir.join("model.json"),
+        layout: model.layout,
+    })
+}
+
 pub(crate) fn recorded(
     home: &Path,
     game: &Path,
@@ -477,28 +490,28 @@ pub(crate) fn recorded(
     library: &Library,
     ids: Set<u64>,
 ) -> Result<Map<u64, Evidence>> {
-    let (root, _lock) = locked_root(home, index)?;
+    {
+        let (root, _reader) = locked_root(home, index, CacheLock::Shared)?;
+        let mut records = Map::new();
+        for &id in &ids {
+            let asset = library.asset(id, ".vmdl")?;
+            let key = format!("{id:016x}");
+            let Ok(model) = validated(&root.join(&key), asset, &key) else {
+                break;
+            };
+            records.insert(id, evidence(&root, model)?);
+        }
+        if records.len() == ids.len() {
+            return Ok(records);
+        }
+    }
+    let (root, _writer) = locked_root(home, index, CacheLock::Exclusive)?;
     let tool = install::vrf()?;
     let mut records = Map::new();
     for id in ids {
         let asset = library.asset(id, ".vmdl")?;
         let ready = prepare_one(&root, game, &tool, asset, library)?;
-        let model = ready.model;
-        records.insert(
-            id,
-            Evidence {
-                glb: root.join(&model.id).join("data").join(&model.glb),
-                graphs: model.graphs,
-                skeletons: model.skeletons,
-                digest: model
-                    .hashes
-                    .get(&model.glb)
-                    .context("No sealed GLB")?
-                    .clone(),
-                record: root.join(model.id).join("model.json"),
-                layout: model.layout,
-            },
-        );
+        records.insert(id, evidence(&root, ready.model)?);
     }
     Ok(records)
 }
@@ -515,7 +528,7 @@ pub(crate) fn inspect(
     );
     let (game, source) = install::identity()?;
     let index = content::prepare(home, &game, &source, false)?;
-    let (root, _lock) = locked_root(home, &index)?;
+    let (root, _lock) = locked_root(home, &index, CacheLock::Exclusive)?;
     let library = Library::load(&index)?;
     let asset = library.asset(u64::from_str_radix(id, 16)?, ".vmdl")?;
     let ready = prepare_one(&root, &game, &install::vrf()?, asset, &library)?;
