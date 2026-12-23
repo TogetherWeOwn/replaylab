@@ -15,6 +15,18 @@ impl Handle {
         })
     }
 }
+
+#[derive(Serialize)]
+struct Bystander {
+    actor: [u32; 2],
+    class: String,
+    clear: usize,
+    edge_check: bool,
+    transitioning: bool,
+    surface_mask: u32,
+    class_in_scope: bool,
+}
+
 #[derive(Serialize)]
 struct FightView {
     zone: usize,
@@ -31,6 +43,8 @@ struct FightView {
     rays: [usize; 2],
     depth: f32,
     other_candidates: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bystanders: Option<Vec<Bystander>>,
 }
 
 fn earlier_tick(shot: u32, retaliation: u32, lead: u32) -> Option<u32> {
@@ -210,6 +224,7 @@ struct Window<'a> {
     pair: &'a Exchange,
     response: &'a Frame,
     sample: &'a Frame,
+    clock: Clock,
 }
 
 fn windows<'a>(idx: &'a Index, exchange: &'a [Exchange], clock: Clock) -> Result<Vec<Window<'a>>> {
@@ -252,6 +267,7 @@ fn windows<'a>(idx: &'a Index, exchange: &'a [Exchange], clock: Clock) -> Result
             pair,
             response,
             sample,
+            clock,
         });
     }
     Ok(windows)
@@ -267,6 +283,54 @@ struct Alignment {
 type Samples = BTreeMap<(Handle, u32), Snapshot>;
 
 impl<'a> Window<'a> {
+    fn view(&self, zone: usize, pose: [f64; 6], scene: &[Projected]) -> Option<FightView> {
+        let pair = self.pair;
+        let f = self.sample;
+        let n = scene.iter().find(|x| x.id == pair.unit.id)?;
+        let h = scene.iter().find(|x| x.id == pair.hero.id)?;
+        let mut bystanders = Vec::new();
+        for x in scene.iter().filter(|x| x.watch) {
+            // Projections carry an entity index only. Resolve it at the chosen tick.
+            let mut actors = f.actors.iter().filter(|a| a.entity == x.id);
+            let actor = actors.next()?;
+            if actors.next().is_some() {
+                return None;
+            }
+            if x.id == n.id || x.id == h.id {
+                continue;
+            }
+            bystanders.push(Bystander {
+                actor: [actor.entity, actor.serial],
+                class: x.class.clone(),
+                clear: x.clear,
+                edge_check: x.edge_check,
+                transitioning: x.transitioning,
+                surface_mask: x.surface_mask,
+                class_in_scope: npc::target(&x.class),
+            });
+        }
+        bystanders.sort_unstable_by_key(|x| x.actor);
+        Some(FightView {
+            zone,
+            class: pair.kind.clone(),
+            hero_shot: pair.shot,
+            camera: pose::Camera {
+                tick: f.tick,
+                engine: f.net,
+                pose,
+            },
+            retaliation: (f.tick != pair.retaliation).then_some(pair.retaliation),
+            hero: [pair.hero.id, pair.hero.serial],
+            unit: [pair.unit.id, pair.unit.serial],
+            neutral_xy: [n.x, n.y],
+            hero_xy: [h.x, h.y],
+            rays: [n.clear, h.clear],
+            depth: n.depth_m,
+            other_candidates: bystanders.iter().filter(|x| x.clear > 0).count(),
+            bystanders: matches!(self.clock, Clock::Aligned).then_some(bystanders),
+        })
+    }
+
     fn aligned(&self, samples: &Samples) -> Option<&'a Frame> {
         let at = |actor, frame: &Frame| {
             samples
@@ -413,30 +477,7 @@ fn candidates(windows: &[Window<'_>], map: &Map, area: Viewport) -> Result<Vec<F
             }
             let pose = best?;
             let scene = inspect_candidates(map, f, pose, target.entity, area, false);
-            let n = scene.iter().find(|x| x.id == target.entity)?;
-            let h = scene.iter().find(|x| x.id == hero.entity)?;
-            let others = scene
-                .iter()
-                .filter(|x| x.clear > 0 && x.id != target.entity && x.id != hero.entity)
-                .count();
-            Some(FightView {
-                zone,
-                class: pair.kind.clone(),
-                hero_shot: pair.shot,
-                camera: pose::Camera {
-                    tick: f.tick,
-                    engine: f.net,
-                    pose,
-                },
-                retaliation: (f.tick != pair.retaliation).then_some(pair.retaliation),
-                hero: [hero.entity, hero.serial],
-                unit: [target.entity, target.serial],
-                neutral_xy: [n.x, n.y],
-                hero_xy: [h.x, h.y],
-                rays: [n.clear, h.clear],
-                depth: n.depth_m,
-                other_candidates: others,
-            })
+            window.view(zone, pose, &scene)
         };
         let chosen: Vec<_> = targets.par_iter().enumerate().map(choose).collect();
         views.extend(chosen.into_iter().flatten());
@@ -591,6 +632,97 @@ mod tests {
             "play":{"start":100,"end_exclusive":103,"winner":2}
         }))
         .unwrap()
+    }
+
+    fn projected(id: u32, class: &str, clear: usize, edge_check: bool) -> Projected {
+        Projected {
+            id,
+            class: class.into(),
+            clear,
+            edge_check,
+            watch: clear > 0 || edge_check,
+            transitioning: false,
+            surface_mask: 0,
+            hero_model: None,
+            zipline_lane: None,
+            x: 0.,
+            y: 0.,
+            depth_m: 1.,
+            on_screen: 10,
+            tip_only: false,
+            hand_only: false,
+            shrine_only: false,
+            primary: id == 9,
+        }
+    }
+
+    #[test]
+    fn aligned_views_keep_edge_only_and_out_of_scope_bystanders() -> Result<()> {
+        let mut idx = index();
+        let pairs = [exchange()];
+        let mut edge = projected(10, "hero_12", 0, true);
+        edge.transitioning = true;
+        edge.surface_mask = 5;
+        let scene = [
+            projected(8, "hero_11", 10, false),
+            projected(9, "neutral_plant", 6, false),
+            projected(11, "guardian_amber", 3, false),
+            edge,
+            projected(12, "hero_13", 0, false),
+        ];
+        idx.frames[1]
+            .actors
+            .extend(serde_json::from_value::<Vec<Actor>>(json!([
+                {"entity":10,"serial":4,"kind":"CCitadelPlayerPawn","hero":12,"hp":0,"pos":[0,0,0]},
+                {"entity":11,"serial":7,"kind":"CNPC_BarrackBoss","pos":[1,1,1]}
+            ]))?);
+        let view = |clock| {
+            windows(&idx, &pairs, clock).unwrap()[0]
+                .view(0, [0.; 6], &scene)
+                .unwrap()
+        };
+        let mut aligned = json!(view(Clock::Aligned));
+        assert_eq!(aligned["other_candidates"], 1);
+        assert_eq!(
+            aligned["bystanders"],
+            json!([
+                {"actor":[10,4],"class":"hero_12","clear":0,"edge_check":true,
+                 "transitioning":true,"surface_mask":5,"class_in_scope":true},
+                {"actor":[11,7],"class":"guardian_amber","clear":3,"edge_check":false,
+                 "transitioning":false,"surface_mask":0,"class_in_scope":false}
+            ])
+        );
+        aligned.as_object_mut().unwrap().remove("bystanders");
+        assert_eq!(json!(view(Clock::Fixed(1))), aligned);
+        Ok(())
+    }
+
+    #[test]
+    fn watched_identity_must_be_unique_at_the_chosen_tick() -> Result<()> {
+        let mut idx = index();
+        let pairs = [exchange()];
+        let scene = [
+            projected(8, "hero_11", 10, false),
+            projected(9, "neutral_plant", 6, false),
+            projected(10, "hero_12", 2, false),
+        ];
+        let view =
+            |idx: &Index| windows(idx, &pairs, Clock::Aligned).unwrap()[0].view(0, [0.; 6], &scene);
+        let actor = |serial: u32| {
+            serde_json::from_value::<Actor>(json!({
+                "entity":10,"serial":serial,"kind":"CCitadelPlayerPawn","hero":12,"hp":50,"pos":[0,0,0]
+            }))
+        };
+        idx.frames[2].actors.push(actor(6)?);
+        assert!(view(&idx).is_none());
+        idx.frames[1].actors.push(actor(5)?);
+        assert_eq!(
+            json!(view(&idx).unwrap())["bystanders"][0]["actor"],
+            json!([10, 5])
+        );
+        idx.frames[1].actors.push(actor(6)?);
+        assert!(view(&idx).is_none());
+        Ok(())
     }
 
     #[test]
