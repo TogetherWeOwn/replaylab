@@ -12,9 +12,11 @@ $lab = '.\target\release\replaylab.exe'
 & $lab prepare
 ```
 
-Run **prepare** again after an update. One command prepares Midtown and its visibility BVH, hero and unit definitions, the package inventory, animation graphs, skeletons, clip metadata and the selected actors. It checks the source again before publishing the map. A completed actor has its own receipt. A repeat checks every file digest and reuses intact exports, including after an interruption. If a model fails validation, a successful replacement leaves the old folder under a separate damaged directory. Resolve extraction warnings before relying on the affected material or animation.
+Run **prepare** again after an update. One command prepares Midtown and its visibility BVH, hero and unit definitions, the package inventory, animation graphs, skeletons, clip metadata, packed keyframes and the selected actors. It checks the source again before publishing the map. A completed actor has its own receipt. A repeat checks every file digest and reuses intact exports, including after an interruption. If a model fails validation, a successful replacement leaves the old folder under a separate damaged directory. Resolve extraction warnings before relying on the affected material or animation.
 
 Use **prepare --extract-only** to stop after staging map inputs on a fresh build. A later **prepare** resumes from verified inputs. An already prepared build can take the reuse path.
+
+Separate studies can read the same verified inventory and models concurrently. Use different output directories. A scan or repair needs exclusive access. If the cache is busy, finish that operation and rerun the study. A repair rechecks the affected inputs after acquiring the lock.
 
 The following commands inspect parts of the same preparation separately.
 
@@ -31,6 +33,66 @@ $roster.ability_models
 - **entries.jsonl** records each package path, data location, size, CRC, compiled block names and declared references. Multiple archives can contain the same name. An unresolved reference means there is no exact matching name. Some references are optional.
 - **graphs.json** preserves graph-specific node and resource order. The list includes child graphs, variants and empty assignments. **animation.json** contains the clip and skeleton inventory with bone hierarchies, reference transforms and sparse bone masks. Repeated bone names, unknown bones and empty weight lists remain as authored. A resource slot in one graph is local to that graph.
 - **actors** exports one record per distinct selected model, including ability forms. The returned manifest maps class keys and ability definitions to asset names and names to resource IDs. Each model folder has a model.json record of its assets, warnings, dependencies and mesh layout. Ability forms do not add classes. Physical hitboxes are recorded separately from visual extents.
+
+## Keep a recording usable across updates
+
+Import an uncompressed recording while its matching client is installed. This copies the recording into the library and parses the match identity from the file. The original stays in place. The default library budget is 12 GiB. Adjust **--budget-gib** for a larger library. An identical verified recording is safe to import again. A different recording or a damaged receipt under the same ID stops the import and leaves that directory untouched.
+
+```powershell
+& $lab import-replay 'D:\Recordings\159057119.dem'
+$prepared = (Get-Content -Raw (Join-Path $env:REPLAYLAB_HOME 'current')).Trim()
+$prepared
+```
+
+In this example **REPLAYLAB_HOME** points to your prepared data folder. Save the printed name with the recording before the next update. Keep that folder's content inventory, models, unit catalogs, map generation and replay library together. A map folder alone is insufficient.
+
+By default, **fight-study**, **motion** and **motion-batch** verify the installed client and reject a mismatched recording. For an older verified recording, add **--prepared** with its saved name. This reads the corresponding generation without using Steam or the extractor. It does not repair files, select a different generation or change **current**. The argument must be a name of the form **build-<build>-<generation>** under the same ReplayLab home.
+
+```powershell
+& $lab fight-study 159057119 .\archive --prepared $prepared --align-poses --with-bystanders
+& $lab motion-batch .\archive\plan.json .\archive-motion.json --prepared $prepared --measure
+& $lab motion 159057119 3331 973 .\archive-unit.json --ticks 9602 --prepared $prepared --measure
+```
+
+## Study a fight from a single recording
+
+After importing match **159057119**, use the matching client for the following examples or append **--prepared $prepared** to each study command.
+
+```powershell
+& $lab fight-study 159057119 .\fight-at-response
+Get-Content -Raw .\fight-at-response\study.json | ConvertFrom-Json
+& $lab fight-study 159057119 .\fight-one-tick-earlier --lead-ticks 1
+& $lab fight-study 159057119 .\fight-paired --align-poses
+& $lab fight-study 159057119 .\fight-crowd --align-poses --with-bystanders
+```
+
+With a fresh data directory the first study prepares missing local assets. A later study reuses verified files. Give every study a new output directory. The command stages its results and only publishes the directory after validating the inputs and completing all four reports.
+
+Each exchange begins with a bullet hit that cost a neutral health. The same neutral has to hurt the same hero within 128 ticks. ReplayLab checks both participants by their entity and serial at the shot, study tick and response. By default the study tick is the response. A positive lead moves the entire camera and both actors earlier, never before the hero's shot. An actor can have old animation data on one tick and fresh data on the next. Inspect the other tick independently. Combining data from different clocks can move a limb or shift an outline.
+
+Use **--align-poses** when both actors need a shared animation tick. The planner tries the response first. If an animation is one tick old, it checks that the stored instructions carried over unchanged and that both actors have fresh records at the preceding tick. It then plans that earlier view from scratch. Schema 2 counts these choices in **alignment.response**, **alignment.one_tick_earlier** and **alignment.held** before selecting cameras. A valid clock can still lack a usable camera or measurable pose. This option and **--lead-ticks** are mutually exclusive. Fixed timing retains schema 1.
+
+Each aligned view records **bystanders** with their entity number and serial, class, number of clear rays and flags for edge checks, transitions, surface types and class scope. **other_candidates** counts only those with a clear ray. An edge check can reveal a hand or tip even when no main body ray succeeds.
+
+The default motion plan covers the two fighters. Add **--with-bystanders** to an aligned study to measure every in-scope bystander outside a transition, including edge candidates. ReplayLab collects distinct actors across the cameras at each tick and projects those same actors into every view at that tick. A different angle can reveal a creature that the first camera's body rays missed. Schema 3 records this choice as **selection**. Actors outside the chosen classes and those in transition remain in the view report as possible obstructions. Even an empty list cannot establish an empty scene.
+
+- **exchanges.json** lists recorded exchanges. **views.json** lists selected free cameras in nine interior positions and at each of the four edges of the HUD-free area. Some positions fail the geometry or separation checks.
+- **plan.json** contains distinct camera requests and actor ticks for **motion-batch**. **motion.json** records each sample or its hold reason, mesh measurements and projected sightlines.
+- **study.json** records the source build, recording digest, counts, viewport and hashes of the other files. The views are numerical camera plans. Producing a training frame still requires the image and a complete check of all visible eligible actors, including bystanders.
+
+### Check all angles for additional actors
+
+New schema 3 studies include a **cross_view** section in **study.json**. For an existing schema 3 study, run the following command against its directory. It verifies all four hashes, the plan, actor identities and both recording clocks. It reads no game files. An existing output path is never replaced.
+
+```powershell
+& $lab fight-review .\fight-crowd .\additional-actors.json
+$review = Get-Content -Raw .\additional-actors.json | ConvertFrom-Json
+$review.cross_view.review | Select-Object -First 3
+```
+
+Each entry identifies the zero-based **view** in **views.json**, the camera and the actors found by other angles at the same tick. The report retains an actor when at least one sampled point clears the map and the initial view omitted that actor. **additional_projections** counts appearances across views. Several appearances can belong to one actor.
+
+**front_samples** is unknown if any selected actor could not be measured in this camera. An actor outside the inset with a verified empty footprint contributes zero samples. The clear sample centers describe a sparse grid. They cannot establish an object's precise outline. An empty review can still miss a participant absent from every camera's watch list. Never treat it as proof of a negative frame.
 
 ## Inspect a recording
 
@@ -59,9 +121,9 @@ To sample several actors in a single pass, save the following as plan.json.
 
 Each row is an end-of-tick sample. The assets key joins the sample to an installed model and graph. The raw topology and dynamic byte arrays are preserved. The diagnostic rejects unsupported algorithms, incomplete samples, inactive actors, duplicate requests and changes to recording identity. Keep unresolved samples out of training, including negative frames.
 
-For the verified animation library on client 6938, **inferred_tasks** describes the observed dependency structure of version 3 recipes. Each input refers to a previous task by zero-based index. **resource_slots** gives the inferred dictionary of the recorded graph, including nested graphs. Some slots may point to unresolved names. Unknown task layouts leave the interpretation empty.
+For the verified animation library shared by clients 6938 and 6950, **inferred_tasks** describes the observed dependency structure of version 3 recipes. Each input refers to a previous task by zero-based index. **resource_slots** gives the inferred dictionary of the recorded graph, including nested graphs. Some slots may point to unresolved names. Unknown task layouts leave the interpretation empty.
 
-**playback** contains the inferred clip inputs, unsigned 16-bit phase, nominal time, 8-bit blend weights and mask operations. The source clip duration is printed with limited precision. For a mesh measurement the same phase is applied to the exported track duration after checking the two durations agree within 0.0001 seconds. Bit offsets start after the leading four bytes. A shorter sequence can leave stale bytes at the end of the buffer. Playback is withheld when the animation library changes, the graph stops updating, the leading word differs from the network tick, a required resource fails to resolve or the graph context is unsupported. See **playback_hold**. A current timestamp alone cannot establish that the camera saw this pose.
+**playback** contains the inferred clip inputs, unsigned 16-bit phase, nominal time, 8-bit blend weights and mask operations. The source clip duration is printed with limited precision. For a mesh measurement the phase selects a fraction of the interval from the first source keyframe to the last. Bit offsets start after the leading four bytes. A shorter sequence can leave stale bytes at the end of the buffer. Playback is withheld when the animation library changes, the graph stops updating, the leading word differs from the network tick, a required resource fails to resolve or the graph context is unsupported. See **playback_hold**. A current timestamp alone cannot establish that the camera saw this pose.
 
 ### Measure replay samples
 
@@ -72,9 +134,13 @@ For the verified animation library on client 6938, **inferred_tasks** describes 
 
 With **--measure**, supported rows include joint transforms stored in column-major order, selected mesh bounds and vertex displacement from the rest pose. All use the glTF scene coordinate system. Read **measurement_hold** for each unsupported row. **pose_reconstructed** stays false until a final in-game pose has been established.
 
-Schema 6 separates ordinary samples from additive tracks. ReplayLab interpolates ordinary poses with one another and deltas with one another. It can add a weighted local delta to a base. A missing delta contributes no translation or rotation. For a full-weight replacement the layer weight and the single constant mask must both be 255. A partial bone mask or look adjustment can still hold the row. A delta on its own cannot define the actor.
+Use motion schema 7 or later. Older measurements applied some clip offsets in the exported model's reference frame. That can move a foot by metres. Regenerate those reports. Current measurements use the packed clip tracks in **tracks.bin**, with metadata and offsets in **animation.json**. Keep the matching content directory and hashes together.
 
-Use the raw tracks that **prepare** extracts. Composing a delta over the reference pose during export would apply the base twice. The sampler preserves the base scale and morph weights. It rejects a non-unit delta scale or a delta morph channel. It does not simulate cloth. Helper joints outside the animation skeleton can diverge from the game even when all skeleton transforms match.
+The solver samples keyframes on the original animation skeleton. It handles local interpolation, additive layers, masked overlays and rotations blended in model space. It can start a delta at zero and apply supported head turns, arm or leg targets and attachment adjustments in task order. Each mask selects and combines bone weights from that skeleton. A missing bone, conflicting authored weights, unknown action or incompatible input holds the sample. A pose made entirely of deltas cannot stand on its own.
+
+A cache write passes its input through unchanged. A cache read depends on prior animation state that a single tick does not establish. ReplayLab holds those samples.
+
+**measurement.binding** counts source bones mapped into the skin. Unmapped model joints keep their local rest transform relative to their moving parent. **limb_distances** measures the reach when that step runs. A later step can move the limb again. The solver does not simulate cloth or certify the final rendered shape. Keep using the actual game images as an independent test.
 
 The example at tick 9578 uses two inputs, deployment and idle. Tick 9580 includes an extra adjustment. Tick 9602 has one melee clip. The examples exercise three different decisions in the same recorded encounter.
 
@@ -93,7 +159,7 @@ Save this example as views.json and run **motion-batch views.json views-result.j
 }
 ```
 
-Schema 5 adds scale, parent, material group and interpolation frame, and corrects the signed root angle. Regenerate older motion reports. The camera must match both demo and network ticks. Use the same calibrated 2560 × 1440 lens and zero roll. The projection uses the actor's scale, yaw and root position. Unresolved parenting, nonzero bone offsets, missing scale or unsupported tilt prevent placement. A near-plane crossing withholds the projection. No neighboring pose is substituted.
+The camera must match both demo and network ticks. Use the same calibrated 2560 × 1440 lens and zero roll. The projection uses the actor's scale, yaw and root position. Unresolved parenting, nonzero bone offsets, missing scale or unsupported tilt prevent placement. A near-plane crossing withholds the projection. No neighboring pose is substituted.
 
 For each measured actor at a requested tick, **projections** lists the bounds of the indexed triangles. **unbounded_xyxy** can extend beyond the image. **inset_xyxy_in_source** clips each triangle to the HUD-free inset before measuring the bounds. Both use full source pixels. The two numbers in each corner are horizontal and vertical positions from the top left. Both bounds include hidden geometry. Never treat them as reviewed boxes.
 
@@ -107,7 +173,9 @@ For each view, **map_sightlines** samples the inset at the centers of four-by-fo
 - **uncertain_samples** counts other intervening surfaces, such as glass or a movable prop, when no solid face blocked the ray.
 - **clear_samples** counts rays with no recorded map hit. **clear_centers_xyxy_in_source** encloses only these sample centers. Thin parts can fall between centers. If **covered_samples** is zero the grid gives no evidence about occlusion.
 
-The check ignores other actors and effects. A clear ray cannot verify the rendered pixels, the animation time or whether a shot would do damage. A failed view gets no sightline counts. The diagnostic writes no training labels.
+For multiple requested actors at the same tick, **actor_sightlines** compares their map-clear depths at the same grid centers. It separates front, nearer-actor and tied samples. An unresolved peer makes these counts unavailable. If at least two actors still have measurements, **measured_actor_sightlines** compares just that subset. Its front count can overestimate what remains visible. Check **actor_sightlines.held_peers** before interpreting it.
+
+These comparisons cover only the requested actors. Other actors and effects may hide more. A clear ray cannot establish animation time, pixel visibility or whether a shot would do damage. A failed view gets no sightline counts. The diagnostic writes no training labels.
 
 ## Measure a named clip
 
@@ -132,3 +200,6 @@ A named clip is a controlled test. This command has no camera, depth test, parti
 - [Export fidelity](https://s2v.app/ValveResourceFormat/guides/format-support.html)
 - [Esoterica task serialization](https://github.com/BobbyAnguelov/Esoterica/blob/main/Code/Engine/Animation/TaskSystem/Animation_TaskSerializer.h) describes the related task format. Check any interpretation against actual recordings.
 - [Esoterica blend tasks](https://github.com/BobbyAnguelov/Esoterica/blob/main/Code/Engine/Animation/TaskSystem/Tasks/Animation_Task_Blend.cpp) illustrates local pose interpolation. The installed build and its recordings are needed to check the task numbers and resource order.
+- [Clip decoding](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/ValveResourceFormat/Resource/ResourceTypes/ModelAnimation2/AnimationClip.cs) and [skeleton remapping](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/ValveResourceFormat/Resource/ResourceTypes/ModelAnimation/SkeletonRetargeter.cs) distinguish source tracks from exported animation.
+- [Sparse mask expansion](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/ValveResourceFormat/Animation/Runtime/Skeleton.cs) and [mask operations](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/ValveResourceFormat/Animation/Runtime/BoneMaskNodes.cs) explain the reader's weight calculation.
+- [Model space blending](https://github.com/BobbyAnguelov/Esoterica/blob/main/Code/Engine/Animation/AnimationBlender.cpp) shows how to combine global rotations with local translations.
