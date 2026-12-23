@@ -1,6 +1,7 @@
 //! Candidate camera poses for offline study. No game input or labels.
 use super::*;
 use crate::replay::combat::{self, Exchange, Handle};
+use crate::replay::motion::{self, Selection, Snapshot};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,27 +40,51 @@ fn earlier_tick(shot: u32, retaliation: u32, lead: u32) -> Option<u32> {
     retaliation.checked_sub(lead).filter(|t| *t >= shot)
 }
 
-fn request(mid: u32, views: &[FightView]) -> pose::Request {
+#[derive(Clone, Copy)]
+pub(crate) enum Clock {
+    Fixed(u32),
+    Aligned,
+}
+
+impl Clock {
+    fn probe_lead(self) -> u32 {
+        match self {
+            Self::Fixed(lead) => lead,
+            Self::Aligned => 1,
+        }
+    }
+}
+
+fn selections(rows: impl Iterator<Item = ([u32; 2], u32)>) -> Vec<Selection> {
     let mut by_actor = BTreeMap::<_, BTreeSet<u32>>::new();
+    for (actor, tick) in rows {
+        by_actor.entry(actor).or_default().insert(tick);
+    }
+    by_actor
+        .into_iter()
+        .map(|([entity, serial], ticks)| Selection {
+            entity,
+            serial,
+            ticks: ticks.into_iter().collect(),
+        })
+        .collect()
+}
+
+fn request(mid: u32, views: &[FightView]) -> pose::Request {
+    let actors = selections(
+        views
+            .iter()
+            .flat_map(|v| [v.unit, v.hero].map(|actor| (actor, v.camera.tick))),
+    );
     let mut cameras = vec![];
     for v in views {
-        for actor in [v.unit, v.hero] {
-            by_actor.entry(actor).or_default().insert(v.camera.tick);
-        }
         if !cameras.contains(&v.camera) {
             cameras.push(v.camera);
         }
     }
     pose::Request {
         match_id: mid,
-        actors: by_actor
-            .into_iter()
-            .map(|([entity, serial], ticks)| replay::motion::Selection {
-                entity,
-                serial,
-                ticks: ticks.into_iter().collect(),
-            })
-            .collect(),
+        actors,
         cameras,
         map_sightlines: true,
     }
@@ -170,7 +195,9 @@ pub fn run(
     let map = Map::open(&cache)?;
     let area = viewport::HudView::InsetClear.viewport([2560, 1440])?;
     let exchange: Vec<Exchange> = read(pairs)?;
-    let (eligible, views) = candidates(&idx, &exchange, &map, area, 0)?;
+    let windows = windows(&idx, &exchange, Clock::Fixed(0))?;
+    let eligible = windows.len();
+    let views = candidates(&windows, &map, area)?;
     let report = json!({"purpose":"Offline candidates only. No visual verification, commands, labels or game input.","match":idx.match_id,"demo":idx.demo,"index":install::sha(&source)?,"pairs":install::sha(pairs)?,"build":source_build.build,"reference":reference,"viewport":area,"eligible":eligible,"views":views});
     let mut tmp = tempfile::NamedTempFile::new_in(out.parent().context("Missing parent")?)?;
     serde_json::to_writer_pretty(&mut tmp, &report)?;
@@ -179,34 +206,30 @@ pub fn run(
     Ok(())
 }
 
-fn candidates(
-    idx: &Index,
-    exchange: &[Exchange],
-    map: &Map,
-    area: Viewport,
-    lead: u32,
-) -> Result<(usize, Vec<FightView>)> {
+struct Window<'a> {
+    pair: &'a Exchange,
+    response: &'a Frame,
+    sample: &'a Frame,
+}
+
+fn windows<'a>(idx: &'a Index, exchange: &'a [Exchange], clock: Clock) -> Result<Vec<Window<'a>>> {
     let play = idx.play.context("No active period")?;
-    let targets = zones(area);
     let frames: BTreeMap<_, _> = idx.frames.iter().map(|f| (f.tick, f)).collect();
     ensure!(frames.len() == idx.frames.len(), "Duplicate recording tick");
-    let mut views = vec![];
-    let mut eligible = 0;
+    let mut windows = vec![];
     for pair in exchange
         .iter()
         .filter(|x| x.mid == idx.match_id && npc::target(&x.kind))
     {
-        let Some(tick) = earlier_tick(pair.shot, pair.retaliation, lead) else {
+        let Some(tick) = earlier_tick(pair.shot, pair.retaliation, clock.probe_lead()) else {
             continue;
         };
-        let (Some(&start), Some(&end), Some(&f)) = (
-            frames.get(&pair.shot),
-            frames.get(&pair.retaliation),
-            frames.get(&tick),
-        ) else {
+        let (Some(&start), Some(&response)) =
+            (frames.get(&pair.shot), frames.get(&pair.retaliation))
+        else {
             continue;
         };
-        if ![start, f, end].iter().all(|fr| {
+        let valid = |fr: &Frame| {
             play.contains(fr.tick)
                 && fr.net.checked_sub(start.net) == Some(fr.tick - start.tick)
                 && pair.hero.resolve(fr).is_some_and(Actor::living_hero)
@@ -216,10 +239,120 @@ fn candidates(
                             .as_ref()
                             .is_some_and(|u| u.in_stream && u.class.as_deref() == Some(&pair.kind))
                 })
-        }) {
+        };
+        if !valid(start) || !valid(response) {
             continue;
         }
-        eligible += 1;
+        let sample = match frames.get(&tick) {
+            Some(&f) if valid(f) => f,
+            _ if matches!(clock, Clock::Aligned) => response,
+            _ => continue,
+        };
+        windows.push(Window {
+            pair,
+            response,
+            sample,
+        });
+    }
+    Ok(windows)
+}
+
+#[derive(Default, Serialize)]
+struct Alignment {
+    response: usize,
+    one_tick_earlier: usize,
+    held: usize,
+}
+
+type Samples = BTreeMap<(Handle, u32), Snapshot>;
+
+impl<'a> Window<'a> {
+    fn aligned(&self, samples: &Samples) -> Option<&'a Frame> {
+        let at = |actor, frame: &Frame| {
+            samples
+                .get(&(actor, frame.tick))
+                .filter(|s| s.net == frame.net && s.graph_update_enabled == Some(true))
+        };
+        let actors = [self.pair.hero, self.pair.unit];
+        let [Some(hero), Some(unit)] = actors.map(|actor| at(actor, self.response)) else {
+            return None;
+        };
+        if [hero, unit]
+            .iter()
+            .all(|s| s.network_stamp() == Some(s.net))
+        {
+            return Some(self.response);
+        }
+        for (actor, now) in actors.into_iter().zip([hero, unit]) {
+            let prev = at(actor, self.sample)?;
+            if prev.network_stamp() != Some(prev.net)
+                || prev.kind != now.kind
+                || prev.model != now.model
+                || prev.graph != now.graph
+                || prev.primary_graph_id != now.primary_graph_id
+                || prev.graph_iteration != now.graph_iteration
+                || prev.context_iteration != now.context_iteration
+                || prev.external_resources != now.external_resources
+            {
+                return None;
+            }
+            // A stale stamp alone cannot prove that the recorded recipe was held over.
+            if now.network_stamp() != Some(now.net)
+                && (prev.dynamic != now.dynamic
+                    || prev.topology != now.topology
+                    || prev.slot != now.slot
+                    || prev.algorithm != now.algorithm
+                    || prev.version != now.version)
+            {
+                return None;
+            }
+        }
+        Some(self.sample)
+    }
+}
+
+fn probes(windows: &[Window<'_>]) -> Vec<Selection> {
+    selections(windows.iter().flat_map(|w| {
+        [w.response.tick, w.sample.tick]
+            .into_iter()
+            .flat_map(move |tick| [w.pair.hero, w.pair.unit].map(|h| ([h.id, h.serial], tick)))
+    }))
+}
+
+fn align(windows: &mut Vec<Window<'_>>, snapshots: Vec<Snapshot>) -> Alignment {
+    let samples: Samples = snapshots
+        .into_iter()
+        .map(|s| {
+            let actor = Handle {
+                id: s.entity,
+                serial: s.serial,
+            };
+            ((actor, s.tick), s)
+        })
+        .collect();
+    let mut counts = Alignment::default();
+    windows.retain_mut(|w| {
+        let Some(frame) = w.aligned(&samples) else {
+            counts.held += 1;
+            return false;
+        };
+        if frame.tick == w.response.tick {
+            counts.response += 1;
+        } else {
+            counts.one_tick_earlier += 1;
+        }
+        w.sample = frame;
+        true
+    });
+    counts
+}
+
+fn candidates(windows: &[Window<'_>], map: &Map, area: Viewport) -> Result<Vec<FightView>> {
+    let targets = zones(area);
+    let mut views = vec![];
+    for window in windows {
+        let pair = window.pair;
+        let f = window.sample;
         let target = pair.unit.resolve(f).context("Actor changed")?;
         let pivot = Vec3::from(target.pos) + Vec3::Z * pivot_height(target) * M;
         let hero = pair.hero.resolve(f).context("Hero changed")?;
@@ -289,13 +422,13 @@ fn candidates(
             Some(FightView {
                 zone,
                 class: pair.kind.clone(),
-                hero_shot: start.tick,
+                hero_shot: pair.shot,
                 camera: pose::Camera {
                     tick: f.tick,
                     engine: f.net,
                     pose,
                 },
-                retaliation: (lead > 0).then_some(end.tick),
+                retaliation: (f.tick != pair.retaliation).then_some(pair.retaliation),
                 hero: [hero.entity, hero.serial],
                 unit: [target.entity, target.serial],
                 neutral_xy: [n.x, n.y],
@@ -309,10 +442,10 @@ fn candidates(
         views.extend(chosen.into_iter().flatten());
     }
     ensure!(!views.is_empty(), "No usable paired views");
-    Ok((eligible, views))
+    Ok(views)
 }
 
-pub(crate) fn study(home: &Path, mid: u32, out: &Path, lead: u32) -> Result<()> {
+pub(crate) fn study(home: &Path, mid: u32, out: &Path, clock: Clock) -> Result<()> {
     ensure!(!out.exists(), "Choose a new study directory");
     let parent = out
         .parent()
@@ -336,7 +469,7 @@ pub(crate) fn study(home: &Path, mid: u32, out: &Path, lead: u32) -> Result<()> 
         .pairs
         .iter()
         .filter_map(|pair| {
-            let tick = earlier_tick(pair.shot, pair.retaliation, lead)?;
+            let tick = earlier_tick(pair.shot, pair.retaliation, clock.probe_lead())?;
             Some([pair.shot, tick, pair.retaliation])
         })
         .flatten()
@@ -346,7 +479,7 @@ pub(crate) fn study(home: &Path, mid: u32, out: &Path, lead: u32) -> Result<()> 
         "No qualifying neutral exchanges at this lead time"
     );
     let area = viewport::HudView::InsetClear.viewport([2560, 1440])?;
-    let (eligible, views) = {
+    let (eligible, views, alignment) = {
         let temp = tempfile::tempdir_in(parent)?;
         let src = temp.path().join("input");
         replay::run_with_units(
@@ -362,8 +495,18 @@ pub(crate) fn study(home: &Path, mid: u32, out: &Path, lead: u32) -> Result<()> 
             idx.match_id == mid && idx.demo == events.demo && idx.client == events.client,
             "Recording changed before planning"
         );
+        let mut windows = windows(&idx, &events.pairs, clock)?;
+        let alignment = match clock {
+            Clock::Fixed(_) => None,
+            Clock::Aligned => {
+                let actors = probes(&windows);
+                ensure!(!actors.is_empty(), "No eligible neutral exchanges");
+                let snapshots = motion::sample(&demo, mid, build.client, &actors)?;
+                Some(align(&mut windows, snapshots))
+            }
+        };
         let map = Map::open(&install::active(home, &build)?)?;
-        candidates(&idx, &events.pairs, &map, area, lead)?
+        (windows.len(), candidates(&windows, &map, area)?, alignment)
     };
     let plan = request(mid, &views);
     let dir = stage.path();
@@ -382,8 +525,12 @@ pub(crate) fn study(home: &Path, mid: u32, out: &Path, lead: u32) -> Result<()> 
     for name in ["exchanges.json", "views.json", "plan.json", "motion.json"] {
         files.insert(name, install::sha(&dir.join(name))?);
     }
+    let (schema, key, timing) = match alignment {
+        Some(counts) => (2, "alignment", json!(counts)),
+        None => (1, "lead_ticks", json!(clock.probe_lead())),
+    };
     let summary = json!({
-        "schema":1,"match_id":mid,"demo":events.demo,"source":build,"lead_ticks":lead,
+        "schema":schema,"match_id":mid,"demo":events.demo,"source":build,(key):timing,
         "eligible":eligible,"exchanges":events.pairs.len(),"views":views.len(),
         "cameras":camera_count,"viewport":area,"counts":counts,"sha256":files,
         "labels_produced":0,"note":"Numerical study of selected participants. Other actors and effects may hide them. No rendered image or label."
@@ -408,4 +555,129 @@ fn lead_is_measured_from_the_response_and_cannot_precede_the_shot() {
     assert_eq!(earlier_tick(100, 100, 0), None);
     assert_eq!(earlier_tick(100, 229, 1), None);
     assert_eq!(earlier_tick(0, 1, 2), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exchange() -> Exchange {
+        Exchange {
+            mid: 7,
+            kind: "neutral_plant".into(),
+            hero: Handle { id: 8, serial: 2 },
+            unit: Handle { id: 9, serial: 3 },
+            shot: 100,
+            retaliation: 102,
+        }
+    }
+
+    fn index() -> Index {
+        let frames: Vec<_> = (100..=102)
+            .map(|tick| {
+                json!({
+                    "tick":tick, "net":900 + tick, "actors":[
+                        {"entity":8,"serial":2,"kind":"CCitadelPlayerPawn","hero":11,
+                         "pos":[0,0,0],"hp":100,"in_stream":true},
+                        {"entity":9,"serial":3,"kind":"CNPC_Neutral","team":4,
+                         "pos":[1,1,1],"hp":70,"in_stream":true,
+                         "unit":{"in_stream":true,"class":"neutral_plant"}}
+                    ]
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "match_id":7,"client":1,"demo":"test","frames":frames,"pauses":{},
+            "play":{"start":100,"end_exclusive":103,"winner":2}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn probe_only_valid_windows_and_deduplicate_shared_ticks() -> Result<()> {
+        let mut idx = index();
+        let pairs = [exchange(), exchange()];
+        let requests = |idx: &Index| -> Result<Vec<Vec<u32>>> {
+            Ok(probes(&windows(idx, &pairs, Clock::Aligned)?)
+                .into_iter()
+                .map(|actor| actor.ticks)
+                .collect())
+        };
+        assert_eq!(requests(&idx)?, [[101, 102], [101, 102]]);
+        idx.frames[1].net = 1000;
+        assert_eq!(requests(&idx)?, [[102], [102]]);
+        assert!(windows(&idx, &pairs, Clock::Fixed(1))?.is_empty());
+        idx.frames[1].net = 1001;
+        idx.frames[1].actors[1].in_stream = Some(false);
+        assert_eq!(requests(&idx)?, [[102], [102]]);
+        idx.frames[2].net = 1003;
+        assert!(requests(&idx)?.is_empty());
+        idx.frames[2].net = 1002;
+        idx.frames[0].actors[0].serial += 1;
+        assert!(requests(&idx)?.is_empty());
+        Ok(())
+    }
+
+    fn choose(stamps: [u32; 2], edit: impl FnOnce(&mut [Snapshot])) -> Option<(u32, u32)> {
+        let idx = index();
+        let pairs = [exchange()];
+        let mut windows = windows(&idx, &pairs, Clock::Aligned).unwrap();
+        let sample = |actor: Handle, tick: u32, stamp: u32| Snapshot {
+            entity: actor.id,
+            serial: actor.serial,
+            tick,
+            net: tick + 900,
+            model: 4,
+            graph: 5,
+            graph_update_enabled: Some(true),
+            dynamic: stamp.to_le_bytes().to_vec(),
+            topology: vec![6],
+            ..Default::default()
+        };
+        let mut rows = vec![
+            sample(pairs[0].hero, 102, stamps[0]),
+            sample(pairs[0].unit, 102, stamps[1]),
+            sample(pairs[0].hero, 101, 1001),
+            sample(pairs[0].unit, 101, 1001),
+        ];
+        edit(&mut rows);
+        let counts = align(&mut windows, rows);
+        let chosen = windows.first().map(|w| (w.sample.tick, w.sample.net));
+        assert_eq!(counts.response, usize::from(chosen == Some((102, 1002))));
+        assert_eq!(
+            counts.one_tick_earlier,
+            usize::from(chosen == Some((101, 1001)))
+        );
+        assert_eq!(counts.held, usize::from(chosen.is_none()));
+        chosen
+    }
+
+    #[test]
+    fn prefer_response_or_shift_both_actors_to_the_same_fresh_tick() {
+        assert_eq!(choose([1002, 1002], |_| {}), Some((102, 1002)));
+        for stamps in [[1001, 1002], [1002, 1001], [1001, 1001]] {
+            assert_eq!(choose(stamps, |_| {}), Some((101, 1001)));
+        }
+    }
+
+    #[test]
+    fn hold_when_there_is_no_shared_verified_pose_tick() {
+        assert_eq!(choose([1002, 1000], |_| {}), None);
+        assert_eq!(choose([1002, 1003], |_| {}), None);
+        let check = |edit: fn(&mut [Snapshot])| {
+            assert_eq!(choose([1002, 1001], edit), None);
+        };
+        check(|s| s[2].dynamic = 1000u32.to_le_bytes().to_vec());
+        check(|s| s[1].dynamic.truncate(3));
+        check(|s| s[1].dynamic.push(1));
+        check(|s| s[1].topology.push(2));
+        check(|s| s[1].serial += 1);
+        check(|s| s[3].entity += 1);
+        check(|s| s[3].graph += 1);
+        check(|s| s[3].model += 1);
+        check(|s| s[1].net += 1);
+        check(|s| s[2].net += 1);
+        check(|s| s[0].graph_update_enabled = None);
+        check(|s| s[3].graph_update_enabled = Some(false));
+    }
 }

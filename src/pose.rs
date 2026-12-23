@@ -489,10 +489,7 @@ pub(crate) fn analyze(
                 "available_clips":clips,"unresolved":unresolved,"resource_slots":dictionary
             }));
         }
-        let stamp = sample
-            .dynamic
-            .get(..4)
-            .map(|p| u32::from_le_bytes(p.try_into().unwrap()));
+        let stamp = sample.network_stamp();
         let inferred_tasks = supported
             .then(|| crate::recipe::topology(&sample.topology))
             .flatten();

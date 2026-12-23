@@ -13,6 +13,7 @@ const MODEL: &str = "CBodyComponent.m_skeletonInstance.m_modelState";
 const DYNAMIC: &str = "CBodyComponent.m_animationController.m_SerializePoseRecipeAG2Dynamic.";
 
 #[derive(serde::Serialize)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Snapshot {
     pub entity: u32,
     pub serial: u32,
@@ -42,6 +43,12 @@ pub(crate) struct Snapshot {
     pub primary_graph_id: Option<String>,
     pub mesh_group_mask: Option<String>,
     pub root_bone_offset: Option<[f32; 3]>,
+}
+
+impl Snapshot {
+    pub(crate) fn network_stamp(&self) -> Option<u32> {
+        Some(u32::from_le_bytes(*self.dynamic.first_chunk()?))
+    }
 }
 
 fn dynamic_bytes<'a>(

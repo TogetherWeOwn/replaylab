@@ -112,6 +112,9 @@ enum Action {
         /// Sample this many ticks before each counterattack, no earlier than the hero's shot.
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=128))]
         lead_ticks: u32,
+        /// Use the counterattack or one tick earlier when both recorded poses agree on that tick.
+        #[arg(long, conflicts_with = "lead_ticks")]
+        align_poses: bool,
     },
     /// Find offline free-camera views of neutral counterattacks.
     Fights {
@@ -251,6 +254,48 @@ enum Action {
     },
 }
 use replaylab::home;
+#[test]
+fn fight_study_clocks_are_mutually_exclusive_even_at_zero_lead() {
+    let parse = |extra: &[&str]| {
+        Args::try_parse_from(
+            ["replaylab", "fight-study", "123", "output"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+    };
+    assert!(matches!(
+        parse(&[]).unwrap().command,
+        Action::FightStudy {
+            lead_ticks: 0,
+            align_poses: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse(&["--lead-ticks", "128"]).unwrap().command,
+        Action::FightStudy {
+            lead_ticks: 128,
+            align_poses: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse(&["--align-poses"]).unwrap().command,
+        Action::FightStudy {
+            align_poses: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        parse(&["--align-poses", "--lead-ticks", "0"])
+            .err()
+            .unwrap()
+            .kind(),
+        clap::error::ErrorKind::ArgumentConflict
+    );
+    assert!(parse(&["--lead-ticks", "129"]).is_err());
+}
+
 fn main() -> Result<()> {
     let cmd = Args::parse().command;
     let dir = home()?;
@@ -395,7 +440,16 @@ fn main() -> Result<()> {
             match_id,
             out,
             lead_ticks,
-        } => plan::fights::study(&dir, match_id, &out, lead_ticks)?,
+            align_poses,
+        } => {
+            use plan::fights::Clock;
+            let clock = if align_poses {
+                Clock::Aligned
+            } else {
+                Clock::Fixed(lead_ticks)
+            };
+            plan::fights::study(&dir, match_id, &out, clock)?;
+        }
         Action::Fights {
             index,
             pairs,
