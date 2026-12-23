@@ -130,12 +130,27 @@ pub(crate) struct Skeleton {
     pub names: Vec<String>,
     pub masks: Vec<Mask>,
     pub has_secondary: bool,
-    parents: Vec<i32>,
+    pub parents: Vec<i32>,
     local: Vec<[f32; 8]>,
     world: Vec<[f32; 8]>,
     coarse: usize,
     prop: bool,
     game_bones: Vec<usize>,
+}
+
+impl Skeleton {
+    pub fn reference(&self, name: &str) -> Option<[f32; 8]> {
+        let mut hits = self
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.eq_ignore_ascii_case(name));
+        let (i, _) = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        self.world.get(i).copied()
+    }
 }
 
 #[derive(Serialize, Deserialize)]

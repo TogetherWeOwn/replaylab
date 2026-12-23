@@ -1,5 +1,5 @@
 use crate::{
-    animation::Animation,
+    animation::{Animation, Skeleton},
     recipe::{Bits, Task},
 };
 use serde::Serialize;
@@ -64,11 +64,66 @@ pub(crate) struct Follow {
 }
 
 #[derive(Serialize, Debug)]
+pub(crate) struct Look {
+    pub task: usize,
+    pub bones_tip_first: Vec<String>,
+    pub weights_u8: Vec<u8>,
+    pub forward: [f64; 3],
+    pub offset: Option<[f64; 3]>,
+    pub influence_u16: u16,
+    pub target: [f64; 3],
+}
+
+impl Look {
+    fn read(task: usize, bits: &mut Bits<'_>, rig: &Skeleton) -> Option<Self> {
+        fn vector(bits: &mut Bits<'_>, range: f64) -> Option<[f64; 3]> {
+            let raw = [bits.word(16)?, bits.word(16)?, bits.word(16)?];
+            Some(raw.map(|v| (2. * f64::from(v) / 65535. - 1.) * range))
+        }
+        let mut bone = index(bits, rig.names.len())?;
+        let count = usize::from(bits.take(3)?);
+        let forward = vector(bits, 1.)?;
+        let offset = if bits.take(1)? != 0 {
+            Some(vector(bits, 64.)?)
+        } else {
+            None
+        };
+        if count == 0 || count != usize::from(bits.take(3)?) {
+            return None;
+        }
+        let mut bones_tip_first = Vec::with_capacity(count);
+        let mut weights_u8 = Vec::with_capacity(count);
+        for i in 0..count {
+            if i != 0 {
+                let parent = usize::try_from(*rig.parents.get(bone)?).ok()?;
+                if parent >= bone {
+                    return None;
+                }
+                bone = parent;
+            }
+            bones_tip_first.push(rig.names[bone].clone());
+            weights_u8.push(bits.take(8)?);
+        }
+        Some(Self {
+            task,
+            bones_tip_first,
+            weights_u8,
+            forward,
+            offset,
+            influence_u16: bits.word(16)?,
+            target: vector(bits, 2000.)?,
+        })
+    }
+}
+
+#[derive(Serialize, Debug)]
 pub(crate) struct Playback {
     pub samples: Vec<Sample>,
     pub blends: Vec<Blend>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub follows: Vec<Follow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub looks: Vec<Look>,
     task_bit_offsets: Vec<usize>,
     bits_consumed: usize,
 }
@@ -144,15 +199,6 @@ fn skip_modifier(kind: u8, bits: &mut Bits<'_>, bones: usize) -> Option<()> {
                 bits.skip(8)?;
             }
         }
-        10 => {
-            index(bits, bones)?;
-            bits.skip(3 + 48)?;
-            if bits.take(1)? != 0 {
-                bits.skip(48)?;
-            }
-            let n = usize::from(bits.take(3)?);
-            bits.skip(8 * n + 64)?;
-        }
         _ => return None,
     }
     Some(())
@@ -176,6 +222,7 @@ pub(crate) fn decode(
     let mut samples = Vec::new();
     let mut blends = Vec::new();
     let mut follows = Vec::new();
+    let mut looks = Vec::new();
     let mut task_bit_offsets = Vec::with_capacity(tasks.len());
     for (task, entry) in tasks.iter().enumerate() {
         task_bit_offsets.push(bits.offset);
@@ -208,6 +255,7 @@ pub(crate) fn decode(
                     masks,
                 });
             }
+            10 => looks.push(Look::read(task, &mut bits, rig)?),
             11 => {
                 let driven = index(&mut bits, rig.names.len())?;
                 let reference = index(&mut bits, rig.names.len())?;
@@ -226,6 +274,7 @@ pub(crate) fn decode(
         samples,
         blends,
         follows,
+        looks,
         task_bit_offsets,
         bits_consumed: bits.offset,
     })
@@ -259,6 +308,59 @@ mod tests {
         assert!(!supported(6938, None));
         assert!(!supported(6938, Some("unknown")));
     }
+    #[test]
+    fn reads_look_bones_and_raw_weights_across_byte_boundaries() {
+        let mut library = animations();
+        let rig = library.skeletons.get_mut("actor").unwrap();
+        rig.names.extend(["neck".into(), "eye".into()]);
+        rig.parents.extend([0, 1]);
+        let mut packet = vec![];
+        let mut write = |v: u16, n: u8| {
+            packet.extend((0..n).map(|i| (v >> i & 1) as u8));
+        };
+        write(2, 2);
+        write(2, 3);
+        for x in [65535, 0, 32768] {
+            write(x, 16);
+        }
+        write(1, 1);
+        for x in [0, 65535, 32767] {
+            write(x, 16);
+        }
+        write(2, 3);
+        write(64, 8);
+        write(191, 8);
+        write(34567, 16);
+        for x in [65535, 0, 32768] {
+            write(x, 16);
+        }
+        let mut bytes = vec![0u8; packet.len().div_ceil(8)];
+        for (i, b) in packet.iter().enumerate() {
+            bytes[i / 8] |= b << (i % 8);
+        }
+        let parse = |bytes: &[u8]| {
+            let mut reader = Bits { bytes, offset: 0 };
+            let look = Look::read(3, &mut reader, rig)?;
+            assert_eq!(reader.offset, packet.len());
+            Some(look)
+        };
+        let look = parse(&bytes).unwrap();
+        assert_eq!(look.bones_tip_first, ["eye", "neck"]);
+        assert_eq!(look.weights_u8, [64, 191]);
+        assert_eq!(look.influence_u16, 34567);
+        assert_eq!(look.forward[..2], [1., -1.]);
+        assert_eq!(look.offset.unwrap()[..2], [-64., 64.]);
+        assert_eq!(look.target[..2], [2000., -2000.]);
+        for n in 0..bytes.len() {
+            assert!(parse(&bytes[..n]).is_none());
+        }
+        for first in [3 | 2 << 2, 2 << 2, 2 | 3 << 2, 2] {
+            let mut bad = bytes.clone();
+            bad[0] = (bad[0] & !31) | first;
+            assert!(parse(&bad).is_none());
+        }
+    }
+
     #[test]
     fn reads_follow_endpoints_in_order_and_checks_both_indices() {
         let mut anim = animations();

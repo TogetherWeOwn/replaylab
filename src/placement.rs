@@ -1,4 +1,9 @@
-use crate::{geo::Map, plan, replay::motion::Snapshot, viewport::HudView};
+use crate::{
+    geo::{METERS_PER_UNIT, Map},
+    plan,
+    replay::motion::Snapshot,
+    viewport::HudView,
+};
 use anyhow::{Result, ensure};
 use glam::{DQuat, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
@@ -7,7 +12,6 @@ use serde::{Deserialize, Serialize};
 mod sight;
 
 const SOURCE: [u32; 2] = [2560, 1440];
-const METERS_PER_UNIT: f64 = 0.0254;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]

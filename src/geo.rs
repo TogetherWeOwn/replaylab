@@ -23,6 +23,7 @@ pub(crate) mod clip;
 #[path = "skinning.rs"]
 mod skinning;
 pub(crate) const GEOMETRY_VERSION: u32 = 2;
+pub(crate) const METERS_PER_UNIT: f64 = 0.0254;
 const LEAF: u32 = 1 << 31;
 // Retain the underlying material layer in the low bits. This flag
 // distinguishes the tracked actor itself from a different dynamic prop.

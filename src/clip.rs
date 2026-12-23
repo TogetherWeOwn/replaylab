@@ -7,6 +7,10 @@ use gltf::scene::Transform;
 use serde::Serialize;
 use std::{borrow::Cow, collections::BTreeSet, path::Path};
 
+#[path = "look.rs"]
+mod look;
+pub(crate) use look::LookHold;
+
 #[derive(Serialize)]
 pub(crate) struct Measurement {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -493,6 +497,11 @@ pub(crate) enum Step<'a> {
         to: usize,
         weight: f32,
     },
+    Look {
+        from: usize,
+        turn: &'a crate::playback::Look,
+        rig: &'a crate::animation::Skeleton,
+    },
     Follow {
         from: usize,
         driven: &'a str,
@@ -578,17 +587,32 @@ impl Sampler {
         })
     }
 
+    fn bone(&self, name: &str, reference: Option<[f32; 8]>) -> Option<usize> {
+        let mut nodes = self.glb.nodes().filter(|n| {
+            n.name().is_some_and(|s| {
+                if reference.is_some() {
+                    s.eq_ignore_ascii_case(name)
+                } else {
+                    s == name
+                }
+            })
+        });
+        let index = nodes.next()?.index();
+        let rest = self.rest[index]?;
+        if name.is_empty()
+            || nodes.next().is_some()
+            || reference.is_some_and(|r| !look::same_reference(r, rest))
+        {
+            return None;
+        }
+        Some(index)
+    }
+
     fn follow(&self, driven: &str, reference: &str) -> Result<Follow> {
-        let resolve = |name: &str| -> Result<usize> {
-            ensure!(!name.is_empty(), "Empty follow bone name");
-            let mut nodes = self.glb.nodes().filter(|n| n.name() == Some(name));
-            let index = nodes.next().context("Missing follow bone")?.index();
-            ensure!(nodes.next().is_none(), "Ambiguous follow bone");
-            ensure!(self.rest[index].is_some(), "Follow bone outside scene");
-            Ok(index)
-        };
-        let driven = resolve(driven)?;
-        let reference = resolve(reference)?;
+        let driven = self.bone(driven, None).context("Unresolved driven bone")?;
+        let reference = self
+            .bone(reference, None)
+            .context("Unresolved reference bone")?;
         let mut ancestor = Some(reference);
         while let Some(index) = ancestor {
             ensure!(index != driven, "Follow reference depends on driven bone");
@@ -625,8 +649,18 @@ impl Sampler {
         let mut outputs: Vec<Pose> = Vec::with_capacity(steps.len());
         let mut time = None;
         let mut follow = None;
+        let mut look = None;
         for step in steps {
             let pose = match *step {
+                Step::Look { from, turn, rig } => {
+                    ensure!(
+                        outputs.len() + 1 == steps.len()
+                            && from.checked_add(1) == Some(outputs.len()),
+                        "Look requires the preceding pose as final input"
+                    );
+                    look = Some((turn, rig));
+                    break;
+                }
                 Step::Follow {
                     from,
                     driven,
@@ -712,6 +746,12 @@ impl Sampler {
         let mut posed = skinning::globals_with(&scene, count, &locals)?;
         if let Some(follow) = follow {
             locals[follow.driven] = Some(follow.local(&posed)?);
+            posed = skinning::globals_with(&scene, count, &locals)?;
+        }
+        if let Some((turn, rig)) = look {
+            look::apply(turn, &self.parents, &posed, &mut locals, |name| {
+                self.bone(name, Some(rig.reference(name)?))
+            })?;
             posed = skinning::globals_with(&scene, count, &locals)?;
         }
         let mut joints = BTreeSet::new();

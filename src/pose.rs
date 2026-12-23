@@ -90,7 +90,7 @@ struct Geometry {
 fn steps<'a>(
     row: &'a Row,
     model: &rig::Evidence,
-    library: &Animation,
+    library: &'a Animation,
 ) -> Result<Vec<clip::Step<'a>>, &'static str> {
     let data = row.playback.as_ref().ok_or("playback_unavailable")?;
     let tasks = row.inferred_tasks.as_ref().ok_or("missing_tasks")?;
@@ -154,6 +154,23 @@ fn steps<'a>(
                 } else {
                     clip::Step::Blend { from, to, weight }
                 }
+            }
+            10 => {
+                let turn = data
+                    .looks
+                    .iter()
+                    .find(|f| f.task == i)
+                    .ok_or("missing_look")?;
+                let [input] = t.inputs.as_slice() else {
+                    return Err("unknown_look");
+                };
+                let from = usize::from(*input);
+                if turn.offset.is_some() || i + 1 != tasks.len() || from + 1 != i {
+                    return Err("unsupported_look");
+                }
+                let clip = &data.samples.first().ok_or("missing_sample")?.clip;
+                let rig = &library.skeletons[&library.clips[clip].skeleton];
+                clip::Step::Look { from, turn, rig }
             }
             11 => {
                 let f = data
@@ -256,8 +273,14 @@ fn measure_rows(
                         Some(&mut |points, indices| v.observe(points, indices)),
                     ),
                     None => sampler.evaluate(&plan, selected, true, None),
+                };
+                if let Err(e) = &measurement
+                    && let Some(reason) = e.downcast_ref::<clip::LookHold>()
+                {
+                    row.measurement_hold = Some(reason.0);
+                    continue;
                 }
-                .with_context(|| {
+                let measurement = measurement.with_context(|| {
                     format!(
                         "Measure actor {} at tick {}",
                         row.sample.entity, row.sample.tick
