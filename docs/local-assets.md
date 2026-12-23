@@ -95,7 +95,19 @@ Save this example as views.json and run **motion-batch views.json views-result.j
 
 Schema 5 adds scale, parent, material group and interpolation frame, and corrects the signed root angle. Regenerate older motion reports. The camera must match both demo and network ticks. Use the same calibrated 2560 × 1440 lens and zero roll. The projection uses the actor's scale, yaw and root position. Unresolved parenting, nonzero bone offsets, missing scale or unsupported tilt prevent placement. A near-plane crossing withholds the projection. No neighboring pose is substituted.
 
-For each measured actor at a requested tick, **projections** lists the bounds of the indexed triangles. **unbounded_xyxy** can extend beyond the image. **inset_xyxy_in_source** clips each triangle to the HUD-free inset before measuring the bounds. Both use full source pixels. The two numbers in each corner are horizontal and vertical positions from the top left. The result ignores depth occlusion by scenery and actors, alpha, effects, and differences between recorded motion and the rendered frame. It is a geometry diagnostic. Never treat it as a reviewed box or a visibility test.
+For each measured actor at a requested tick, **projections** lists the bounds of the indexed triangles. **unbounded_xyxy** can extend beyond the image. **inset_xyxy_in_source** clips each triangle to the HUD-free inset before measuring the bounds. Both use full source pixels. The two numbers in each corner are horizontal and vertical positions from the top left. Both bounds include hidden geometry. Never treat them as reviewed boxes.
+
+### Check the map between a camera and the actor
+
+Add **"map_sightlines": true** alongside **match_id** in the plan above. Use **motion-batch** with **--measure** and a fresh output name. The command checks the prepared map against the installation. **map_geometry** records the geometry version and both BVH file hashes. Omitting the option avoids loading the map for a pose study.
+
+For each view, **map_sightlines** samples the inset at the centers of four-by-four source pixel cells. It traces a ray to the nearest point of the selected triangles at each covered center. Each sample falls in one category.
+
+- **blocked_samples** counts an intervening solid map face.
+- **uncertain_samples** counts other intervening surfaces, such as glass or a movable prop, when no solid face blocked the ray.
+- **clear_samples** counts rays with no recorded map hit. **clear_centers_xyxy_in_source** encloses only these sample centers. Thin parts can fall between centers. If **covered_samples** is zero the grid gives no evidence about occlusion.
+
+The check ignores other actors and effects. A clear ray cannot verify the rendered pixels, the animation time or whether a shot would do damage. A failed view gets no sightline counts. The diagnostic writes no training labels.
 
 ## Measure a named clip
 

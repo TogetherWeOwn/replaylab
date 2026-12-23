@@ -1,7 +1,10 @@
-use crate::{plan, replay::motion::Snapshot, viewport::HudView};
+use crate::{geo::Map, plan, replay::motion::Snapshot, viewport::HudView};
 use anyhow::{Result, ensure};
 use glam::{DQuat, DVec3, Vec2};
 use serde::{Deserialize, Serialize};
+
+#[path = "sight.rs"]
+mod sight;
 
 const SOURCE: [u32; 2] = [2560, 1440];
 
@@ -137,17 +140,32 @@ pub(crate) struct Projection {
     inset_rect: [f32; 4],
     unbounded_xyxy: Option<[f32; 4]>,
     inset_xyxy_in_source: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    map_sightlines: Option<sight::Sight>,
     hold: Option<&'static str>,
 }
 
-pub(crate) struct Views {
-    actor: Transform,
-    inset: [f32; 4],
-    cameras: Vec<(Camera, plan::View, Bounds, Bounds, bool)>,
+struct CameraState<'a> {
+    camera: Camera,
+    view: plan::View,
+    raw: Bounds,
+    inside: Bounds,
+    footprint: Option<(&'a Map, sight::Footprint)>,
+    failed: bool,
 }
 
-impl Views {
-    pub fn new(s: &Snapshot, cameras: &[Camera]) -> Result<Self, &'static str> {
+pub(crate) struct Views<'a> {
+    actor: Transform,
+    inset: [f32; 4],
+    cameras: Vec<CameraState<'a>>,
+}
+
+impl<'a> Views<'a> {
+    pub fn new(
+        s: &Snapshot,
+        cameras: &[Camera],
+        map: Option<&'a Map>,
+    ) -> Result<Self, &'static str> {
         let actor = Transform::new(
             s.origin,
             s.root_angles,
@@ -162,15 +180,13 @@ impl Views {
         let [w, h] = area.size;
         let cameras = cameras
             .iter()
-            .filter(|c| (c.tick, c.engine) == (s.tick, s.net))
-            .map(|&c| {
-                (
-                    c,
-                    plan::recorded_view(c.pose),
-                    Bounds::default(),
-                    Bounds::default(),
-                    false,
-                )
+            .map(|&camera| CameraState {
+                camera,
+                view: plan::recorded_view(camera.pose),
+                raw: Bounds::default(),
+                inside: Bounds::default(),
+                footprint: map.map(|m| (m, sight::Footprint::new())),
+                failed: false,
             })
             .collect();
         Ok(Self {
@@ -185,31 +201,39 @@ impl Views {
             .iter()
             .map(|&v| self.actor.place(v).as_vec3())
             .collect();
-        for (_, view, raw, inside, failed) in &mut self.cameras {
-            if *failed {
+        for state in &mut self.cameras {
+            if state.failed {
                 continue;
             }
-            let xy: Vec<_> = world
+            let projected: Vec<_> = world
                 .iter()
                 .map(|&v| {
-                    let [x, y, _] = view.project(v, SOURCE[0], SOURCE[1])?;
-                    let p = Vec2::new(x, y);
-                    p.is_finite().then_some(p)
+                    state
+                        .view
+                        .project(v, SOURCE[0], SOURCE[1])
+                        .filter(|p| p.iter().all(|n| n.is_finite()))
                 })
                 .collect();
             for tri in indices.chunks_exact(3) {
-                let [Some(a), Some(b), Some(c)] = [tri[0], tri[1], tri[2]].map(|i| xy[i as usize])
+                let [Some(a), Some(b), Some(c)] =
+                    [tri[0], tri[1], tri[2]].map(|i| projected[i as usize])
                 else {
-                    *failed = true;
+                    state.failed = true;
+                    state.footprint = None;
                     break;
                 };
+                let vertices = [a, b, c];
+                let [a, b, c] = vertices.map(|[x, y, _]| Vec2::new(x, y));
                 if (b - a).perp_dot(c - a) == 0. {
                     continue;
                 }
                 for p in [a, b, c] {
-                    raw.add(p);
+                    state.raw.add(p);
                 }
-                inside.clipped_triangle([a, b, c], self.inset);
+                state.inside.clipped_triangle([a, b, c], self.inset);
+                if let Some((_, grid)) = &mut state.footprint {
+                    grid.observe(vertices);
+                }
             }
         }
         Ok(())
@@ -218,15 +242,21 @@ impl Views {
     pub fn finish(self) -> Vec<Projection> {
         self.cameras
             .into_iter()
-            .map(|(camera, _, raw, inside, failed)| Projection {
-                camera,
+            .map(|state| Projection {
+                camera: state.camera,
                 source_size: SOURCE,
                 inset_rect: self.inset,
-                unbounded_xyxy: if failed { None } else { raw.0 },
-                inset_xyxy_in_source: if failed { None } else { inside.0 },
-                hold: if failed {
+                unbounded_xyxy: if state.failed { None } else { state.raw.0 },
+                inset_xyxy_in_source: if state.failed { None } else { state.inside.0 },
+                map_sightlines: state.footprint.map(|(map, grid)| {
+                    grid.measure(|sample| {
+                        let (eye, point) = state.view.sightline(sample, SOURCE[0], SOURCE[1]);
+                        map.trace(eye, point)
+                    })
+                }),
+                hold: if state.failed {
                     Some("near_plane_or_invalid_point")
-                } else if inside.0.is_none() {
+                } else if state.inside.0.is_none() {
                     Some("no_area_in_inset")
                 } else {
                     None

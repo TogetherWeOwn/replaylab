@@ -267,6 +267,7 @@ fn main() -> Result<()> {
             pose::Request {
                 match_id,
                 cameras: vec![],
+                map_sightlines: false,
                 actors: vec![replay::motion::Selection {
                     entity,
                     serial,

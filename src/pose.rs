@@ -26,6 +26,8 @@ pub(crate) struct Request {
     pub actors: Vec<motion::Selection>,
     #[serde(default)]
     pub cameras: Vec<Camera>,
+    #[serde(default)]
+    pub map_sightlines: bool,
 }
 
 #[derive(Serialize)]
@@ -72,7 +74,16 @@ struct Report<'a> {
     measurements_requested: bool,
     measured_samples: usize,
     cameras: &'a [Camera],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    map_geometry: Option<Geometry>,
     note: &'static str,
+}
+
+#[derive(Serialize)]
+struct Geometry {
+    version: u32,
+    triangles_sha256: String,
+    nodes_sha256: String,
 }
 
 fn steps<'a>(
@@ -155,17 +166,11 @@ fn measure_rows(
     models: &Map<u64, rig::Evidence>,
     animations: &Animation,
     cameras: &[Camera],
+    map: Option<&crate::geo::Map>,
 ) -> Result<()> {
     for (&id, model) in models {
         let mut sampler = None;
         for row in rows.iter_mut().filter(|row| row.sample.model == id) {
-            let mut views = if cameras.iter().any(|c| c.tick == row.sample.tick) {
-                Views::new(&row.sample, cameras)
-                    .map_err(|why| row.projection_hold = Some(why))
-                    .ok()
-            } else {
-                None
-            };
             let plan = match steps(row, model, animations) {
                 Ok(plan) => plan,
                 Err(reason) => {
@@ -178,8 +183,21 @@ fn measure_rows(
             }
             let sampler = sampler.as_ref().unwrap();
             let selected = row.lod0_mesh_indices.as_deref();
-            row.measurement = Some(
-                match &mut views {
+            let active: Vec<_> = cameras
+                .iter()
+                .copied()
+                .filter(|c| (c.tick, c.engine) == (row.sample.tick, row.sample.net))
+                .collect();
+            let mut batches = active.chunks(if map.is_some() { 64 } else { usize::MAX });
+            let mut projections = Vec::new();
+            let mut hold = None;
+            let measurement = loop {
+                let mut views = batches.next().and_then(|batch| {
+                    Views::new(&row.sample, batch, map)
+                        .map_err(|why| hold = Some(why))
+                        .ok()
+                });
+                let result = match &mut views {
                     Some(v) => sampler.evaluate(
                         &plan,
                         selected,
@@ -193,11 +211,17 @@ fn measure_rows(
                         "Measure actor {} at tick {}",
                         row.sample.entity, row.sample.tick
                     )
-                })?,
-            );
-            if let Some(v) = views {
-                row.projections = v.finish();
-            }
+                })?;
+                if let Some(v) = views {
+                    projections.extend(v.finish());
+                }
+                if batches.len() == 0 || hold.is_some() {
+                    break result;
+                }
+            };
+            row.measurement = Some(measurement);
+            row.projections = projections;
+            row.projection_hold = hold;
         }
         if sampler.is_some() {
             ensure!(
@@ -214,6 +238,10 @@ pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -
     ensure!(
         measure || request.cameras.is_empty(),
         "Camera measurements require --measure"
+    );
+    ensure!(
+        !request.map_sightlines || !request.cameras.is_empty(),
+        "Map sightlines require at least one camera"
     );
     let mid = request.match_id;
     let dir = home.join("library").join(mid.to_string());
@@ -341,8 +369,28 @@ pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -
             sample,
         });
     }
+    let mut map_geometry = None;
     if measure {
-        measure_rows(&mut rows, &models, &animations, &request.cameras)?;
+        let map = if request.map_sightlines {
+            let dir = install::active(home, &source)?;
+            let bvh = crate::geo::Map::open(&dir)?;
+            let seal = install::valid(&dir, &source)?;
+            map_geometry = Some(Geometry {
+                version: seal.geometry_version,
+                triangles_sha256: seal.artifacts["triangles"].clone(),
+                nodes_sha256: seal.artifacts["nodes"].clone(),
+            });
+            Some(bvh)
+        } else {
+            None
+        };
+        measure_rows(
+            &mut rows,
+            &models,
+            &animations,
+            &request.cameras,
+            map.as_ref(),
+        )?;
     }
     let measured_samples = rows.iter().filter(|row| row.measurement.is_some()).count();
     ensure!(
@@ -373,6 +421,7 @@ pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -
         measurements_requested: measure,
         measured_samples,
         cameras: &request.cameras,
+        map_geometry,
         note: "Research only. Inferred inputs and optional glTF joint matrices and mesh bounds in scene coordinates. No cloth simulation. Final in-game poses and pixel alignment are unverified.",
     };
     let parent = out.parent().context("missing parent")?;

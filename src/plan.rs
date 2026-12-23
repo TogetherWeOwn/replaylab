@@ -988,20 +988,46 @@ fn hands_can_enter_when_the_neighbouring_tower_is_offscreen() {
 }
 
 impl View {
+    const FOCAL_WIDTH_RATIO: f32 = 0.375;
+
     pub(crate) fn project(&self, p: Vec3, width: u32, height: u32) -> Option<[f32; 3]> {
         let q = p - self.eye;
         let z = q.dot(self.dir);
         if z < 8. {
             return None;
         }
-        let lens = width as f32 * 0.375;
+        let lens = width as f32 * Self::FOCAL_WIDTH_RATIO;
         Some([
             width as f32 * 0.5 + lens * q.dot(self.right) / z,
             height as f32 * 0.5 + lens * q.dot(self.down) / z,
             z / M,
         ])
     }
+
+    pub(crate) fn sightline(
+        &self,
+        [x, y, depth_m]: [f32; 3],
+        width: u32,
+        height: u32,
+    ) -> (Vec3, Vec3) {
+        let lens = width as f32 * Self::FOCAL_WIDTH_RATIO;
+        let dx = (x - width as f32 * 0.5) / lens;
+        let dy = (y - height as f32 * 0.5) / lens;
+        let ray = self.dir + self.right * dx + self.down * dy;
+        (self.eye, self.eye + ray * (depth_m * M))
+    }
 }
+
+#[test]
+fn oblique_sightline_recovers_the_projected_world_point() {
+    let view = recorded_view([-103., 223.5, 121., 24., 137., 0.]);
+    let point = Vec3::new(-510., 418., 30.);
+    let sample = view.project(point, 2560, 1440).unwrap();
+    let (eye, end) = view.sightline(sample, 2560, 1440);
+    assert_eq!(eye, Vec3::new(-103., 223.5, 121.));
+    assert!(end.distance(point) < 0.001);
+}
+
 pub(crate) fn recorded_view(pose: [f64; 6]) -> View {
     fly_view(
         [pose[0] as f32, pose[1] as f32, pose[2] as f32],
