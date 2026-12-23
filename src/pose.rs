@@ -168,36 +168,59 @@ fn measure_rows(
     cameras: &[Camera],
     map: Option<&crate::geo::Map>,
 ) -> Result<()> {
-    for (&id, model) in models {
-        let mut sampler = None;
-        for row in rows.iter_mut().filter(|row| row.sample.model == id) {
-            let plan = match steps(row, model, animations) {
-                Ok(plan) => plan,
-                Err(reason) => {
-                    row.measurement_hold = Some(reason);
+    let scheduled: Set<_> = cameras.iter().map(|c| (c.tick, c.engine)).collect();
+    let mut remaining = cameras;
+    let mut first = true;
+    loop {
+        let n = if map.is_some() {
+            remaining.len().min(64)
+        } else {
+            remaining.len()
+        };
+        let (batch, tail) = remaining.split_at(n);
+        let mut active = Map::<_, Vec<Camera>>::new();
+        for &camera in batch {
+            active
+                .entry((camera.tick, camera.engine))
+                .or_default()
+                .push(camera);
+        }
+        let mut groups = Map::<_, Vec<&mut Row>>::new();
+        for row in &mut *rows {
+            let key = (row.sample.tick, row.sample.net);
+            if active.contains_key(&key) || (first && !scheduled.contains(&key)) {
+                groups.entry(row.sample.model).or_default().push(row);
+            }
+        }
+        for (id, group) in groups {
+            let model = &models[&id];
+            let mut sampler = None;
+            for row in group {
+                if row.measurement_hold.is_some() || row.projection_hold.is_some() {
                     continue;
                 }
-            };
-            if sampler.is_none() {
-                sampler = Some(clip::Sampler::open(&model.glb)?);
-            }
-            let sampler = sampler.as_ref().unwrap();
-            let selected = row.lod0_mesh_indices.as_deref();
-            let active: Vec<_> = cameras
-                .iter()
-                .copied()
-                .filter(|c| (c.tick, c.engine) == (row.sample.tick, row.sample.net))
-                .collect();
-            let mut batches = active.chunks(if map.is_some() { 64 } else { usize::MAX });
-            let mut projections = Vec::new();
-            let mut hold = None;
-            let measurement = loop {
-                let mut views = batches.next().and_then(|batch| {
-                    Views::new(&row.sample, batch, map)
-                        .map_err(|why| hold = Some(why))
-                        .ok()
-                });
-                let result = match &mut views {
+                let plan = match steps(row, model, animations) {
+                    Ok(plan) => plan,
+                    Err(reason) => {
+                        row.measurement_hold = Some(reason);
+                        continue;
+                    }
+                };
+                if sampler.is_none() {
+                    sampler = Some(clip::Sampler::open(&model.glb)?);
+                }
+                let sampler = sampler.as_ref().unwrap();
+                let selected = row.lod0_mesh_indices.as_deref();
+                let mut hold = None;
+                let mut views =
+                    active
+                        .get(&(row.sample.tick, row.sample.net))
+                        .and_then(|cameras| {
+                            Views::new(&row.sample, cameras, map)
+                                .map_err(|why| hold = Some(why))
+                                .ok()
+                        });
+                let measurement = match &mut views {
                     Some(v) => sampler.evaluate(
                         &plan,
                         selected,
@@ -213,24 +236,53 @@ fn measure_rows(
                     )
                 })?;
                 if let Some(v) = views {
-                    projections.extend(v.finish());
+                    row.projections.extend(v.finish());
                 }
-                if batches.len() == 0 || hold.is_some() {
-                    break result;
+                row.measurement = Some(measurement);
+                row.projection_hold = hold;
+            }
+            if sampler.is_some() {
+                ensure!(
+                    install::sha(&model.glb)? == model.digest,
+                    "Model changed during measurement"
+                );
+            }
+        }
+        if map.is_some() {
+            for (key, group) in active {
+                let mut missing = 0;
+                let mut comparable: Vec<Vec<&mut Projection>> =
+                    (0..group.len()).map(|_| vec![]).collect();
+                for row in rows
+                    .iter_mut()
+                    .filter(|row| (row.sample.tick, row.sample.net) == key)
+                {
+                    if row.measurement_hold.is_some() || row.projection_hold.is_some() {
+                        missing += 1;
+                    } else {
+                        let start = row
+                            .projections
+                            .len()
+                            .checked_sub(group.len())
+                            .context("Incomplete camera batch")?;
+                        for (scene, view) in
+                            comparable.iter_mut().zip(&mut row.projections[start..])
+                        {
+                            scene.push(view);
+                        }
+                    }
                 }
-            };
-            row.measurement = Some(measurement);
-            row.projections = projections;
-            row.projection_hold = hold;
+                for mut views in comparable {
+                    placement::compare_actors(&mut views, missing);
+                }
+            }
         }
-        if sampler.is_some() {
-            ensure!(
-                install::sha(&model.glb)? == model.digest,
-                "Model changed during measurement"
-            );
+        if tail.is_empty() {
+            return Ok(());
         }
+        first = false;
+        remaining = tail;
     }
-    Ok(())
 }
 
 pub(crate) fn report(home: &Path, request: Request, out: &Path, measure: bool) -> Result<()> {

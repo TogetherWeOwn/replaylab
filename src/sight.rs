@@ -1,12 +1,17 @@
 use crate::{geo::Hits, viewport::HudView};
 use glam::DVec3;
 use serde::Serialize;
+use std::collections::HashMap;
 
 const STEP: u32 = 4;
 
-pub(super) struct Footprint {
+struct Grid {
     first: [u32; 2],
     size: [u32; 2],
+}
+
+pub(super) struct Footprint {
+    grid: Grid,
     depth: Vec<f32>,
 }
 
@@ -19,18 +24,117 @@ pub(crate) struct Sight {
     pub(crate) clear_samples: u32,
     pub(crate) surface_mask: u32,
     pub(crate) clear_centers_xyxy_in_source: Option<[u32; 4]>,
+    #[serde(skip)]
+    clear_depths: Vec<(u32, f32)>,
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct ActorSight {
+    peer_count: usize,
+    held_peers: usize,
+    nearer_actor_samples: Option<u32>,
+    tied_samples: Option<u32>,
+    front_samples: Option<u32>,
+    front_centers_xyxy_in_source: Option<[u32; 4]>,
+}
+
+struct Nearest {
+    depth: f32,
+    tied: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ActorDepths {
+    nearest: HashMap<u32, Nearest>,
+}
+
+impl Grid {
+    fn new() -> Self {
+        let inset = HudView::InsetClear
+            .viewport(super::SOURCE)
+            .expect("fixed replay inset");
+        Self {
+            first: inset.offset.map(|n| n + STEP / 2),
+            size: inset.size.map(|n| n / STEP),
+        }
+    }
+
+    fn center(&self, index: u32) -> [u32; 2] {
+        [
+            self.first[0] + (index % self.size[0]) * STEP,
+            self.first[1] + (index / self.size[0]) * STEP,
+        ]
+    }
+}
+
+fn include(bounds: &mut Option<[u32; 4]>, [x, y]: [u32; 2]) {
+    let [l, t, r, b] = bounds.get_or_insert([x, y, x, y]);
+    *l = (*l).min(x);
+    *t = (*t).min(y);
+    *r = (*r).max(x);
+    *b = (*b).max(y);
+}
+
+impl ActorDepths {
+    pub(super) fn observe(&mut self, map: &Sight) {
+        for &(index, depth) in &map.clear_depths {
+            self.nearest
+                .entry(index)
+                .and_modify(|front| {
+                    if depth < front.depth {
+                        *front = Nearest { depth, tied: false };
+                    } else if depth == front.depth {
+                        front.tied = true;
+                    }
+                })
+                .or_insert(Nearest { depth, tied: false });
+        }
+    }
+
+    pub(super) fn measure(
+        &self,
+        map: &mut Sight,
+        peer_count: usize,
+        held_peers: usize,
+    ) -> Option<ActorSight> {
+        let depths = std::mem::take(&mut map.clear_depths);
+        if peer_count == 0 {
+            return None;
+        }
+        let mut result = ActorSight {
+            peer_count,
+            held_peers,
+            ..ActorSight::default()
+        };
+        if held_peers > 0 {
+            return Some(result);
+        }
+        let grid = Grid::new();
+        let mut nearer = 0;
+        let mut tied = 0;
+        for (index, depth) in depths {
+            let front = &self.nearest[&index];
+            if front.depth < depth {
+                nearer += 1;
+            } else if front.tied {
+                tied += 1;
+            } else {
+                include(&mut result.front_centers_xyxy_in_source, grid.center(index));
+            }
+        }
+        result.nearer_actor_samples = Some(nearer);
+        result.tied_samples = Some(tied);
+        result.front_samples = Some(map.clear_samples - nearer - tied);
+        Some(result)
+    }
 }
 
 impl Footprint {
     pub(super) fn new() -> Self {
-        let inset = HudView::InsetClear
-            .viewport(super::SOURCE)
-            .expect("fixed replay inset");
-        let size = inset.size.map(|n| n / STEP);
+        let grid = Grid::new();
         Self {
-            first: inset.offset.map(|n| n + STEP / 2),
-            size,
-            depth: vec![0.; (size[0] * size[1]) as usize],
+            depth: vec![0.; (grid.size[0] * grid.size[1]) as usize],
+            grid,
         }
     }
 
@@ -46,26 +150,26 @@ impl Footprint {
         let lo = a.min(b).min(c);
         let hi = a.max(b).max(c);
         let span = |axis: usize| {
-            let index = |v: f64| (v - f64::from(self.first[axis])) / f64::from(STEP);
+            let index = |v: f64| (v - f64::from(self.grid.first[axis])) / f64::from(STEP);
             let start = index(lo[axis]).ceil() as u32;
             let end = (index(hi[axis]).floor() + 1.) as u32;
-            start..end.min(self.size[axis])
+            start..end.min(self.grid.size[axis])
         };
         let columns = span(0);
         if columns.is_empty() {
             return;
         }
         for j in span(1) {
-            let y = self.first[1] + j * STEP;
+            let y = self.grid.first[1] + j * STEP;
             for i in columns.clone() {
-                let x = self.first[0] + i * STEP;
+                let x = self.grid.first[0] + i * STEP;
                 let p = DVec3::new(x.into(), y.into(), 1.);
                 let w = DVec3::from_array(edges.map(|e| e.dot(p)));
                 if w.min_element() < 0. || w == DVec3::ZERO {
                     continue;
                 }
                 let depth = (w.element_sum() / w.dot(inv_depth)) as f32;
-                let nearest = &mut self.depth[(j * self.size[0] + i) as usize];
+                let nearest = &mut self.depth[(j * self.grid.size[0] + i) as usize];
                 if *nearest == 0. || depth < *nearest {
                     *nearest = depth;
                 }
@@ -82,8 +186,7 @@ impl Footprint {
             if depth == 0. {
                 continue;
             }
-            let x = self.first[0] + (index as u32 % self.size[0]) * STEP;
-            let y = self.first[1] + (index as u32 / self.size[0]) * STEP;
+            let [x, y] = self.grid.center(index as u32);
             let hit = trace([x as f32, y as f32, depth]);
             sight.covered_samples += 1;
             sight.surface_mask |= hit.surface_mask;
@@ -93,13 +196,8 @@ impl Footprint {
                 sight.uncertain_samples += 1;
             } else {
                 sight.clear_samples += 1;
-                let [l, t, r, b] = sight
-                    .clear_centers_xyxy_in_source
-                    .get_or_insert([x, y, x, y]);
-                *l = (*l).min(x);
-                *t = (*t).min(y);
-                *r = (*r).max(x);
-                *b = (*b).max(y);
+                sight.clear_depths.push((index as u32, depth));
+                include(&mut sight.clear_centers_xyxy_in_source, [x, y]);
             }
         }
         sight
@@ -109,6 +207,20 @@ impl Footprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparisons_release_sparse_depths_even_when_held_or_alone() {
+        let mut grid = Footprint::new();
+        grid.observe([[128., 72., 3.], [132., 72., 3.], [128., 76., 3.]]);
+        for (peers, held) in [(0, 0), (1, 1), (1, 0)] {
+            let mut map = grid.measure(|_| Hits::default());
+            assert_eq!(map.clear_depths, [(0, 3.)]);
+            let mut depths = ActorDepths::default();
+            depths.observe(&map);
+            let _ = depths.measure(&mut map, peers, held);
+            assert_eq!(map.clear_depths.capacity(), 0);
+        }
+    }
 
     #[test]
     fn trace_only_the_nearest_surface_at_each_center_in_either_order() {

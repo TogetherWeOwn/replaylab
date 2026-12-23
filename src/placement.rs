@@ -142,7 +142,29 @@ pub(crate) struct Projection {
     inset_xyxy_in_source: Option<[f32; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     map_sightlines: Option<sight::Sight>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actor_sightlines: Option<sight::ActorSight>,
     hold: Option<&'static str>,
+}
+
+pub(super) fn compare_actors(projections: &mut [&mut Projection], missing: usize) {
+    let peer_count = projections.len().saturating_sub(1) + missing;
+    let held_peers = missing
+        + projections
+            .iter()
+            .filter(|p| p.map_sightlines.is_none())
+            .count();
+    let mut depths = sight::ActorDepths::default();
+    if peer_count > 0 && held_peers == 0 {
+        for map in projections.iter().filter_map(|p| p.map_sightlines.as_ref()) {
+            depths.observe(map);
+        }
+    }
+    for projection in projections {
+        if let Some(map) = &mut projection.map_sightlines {
+            projection.actor_sightlines = depths.measure(map, peer_count, held_peers);
+        }
+    }
 }
 
 struct CameraState<'a> {
@@ -254,6 +276,7 @@ impl<'a> Views<'a> {
                         map.trace(eye, point)
                     })
                 }),
+                actor_sightlines: None,
                 hold: if state.failed {
                     Some("near_plane_or_invalid_point")
                 } else if state.inside.0.is_none() {
@@ -269,6 +292,159 @@ impl<'a> Views<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geo::Hits;
+    use serde_json::json;
+
+    fn projection(depths: &[f32], trace: impl FnMut([f32; 3]) -> Hits) -> Projection {
+        let mut grid = sight::Footprint::new();
+        let centers = [[130., 74.], [134., 74.], [130., 78.]];
+        for ([x, y], &z) in centers.into_iter().zip(depths) {
+            grid.observe([
+                [x - 2., y - 2., z],
+                [x + 2., y - 2., z],
+                [x - 2., y + 2., z],
+            ]);
+        }
+        let bounds = (!depths.is_empty()).then_some([128., 72., 136., 80.]);
+        Projection {
+            camera: Camera {
+                tick: 1,
+                engine: 1,
+                pose: [0.; 6],
+            },
+            source_size: SOURCE,
+            inset_rect: [128., 72., 2432., 1368.],
+            unbounded_xyxy: bounds,
+            inset_xyxy_in_source: bounds,
+            map_sightlines: Some(grid.measure(trace)),
+            actor_sightlines: None,
+            hold: depths.is_empty().then_some("no_area_in_inset"),
+        }
+    }
+
+    #[test]
+    fn only_a_tie_at_the_nearest_depth_counts_in_any_actor_order() {
+        let expected = |x, y| {
+            json!({
+                "peer_count": 2, "held_peers": 0,
+                "nearer_actor_samples": 1, "tied_samples": 1, "front_samples": 1,
+                "front_centers_xyxy_in_source": [x, y, x, y]
+            })
+        };
+        for shift in 0..3 {
+            let mut a = projection(&[2., 2., 2.], |_| Hits::default());
+            let mut b = projection(&[1., 2., 4.], |_| Hits::default());
+            let mut c = projection(&[2., 3., 5.], |_| Hits::default());
+            let mut actors = [&mut a, &mut c, &mut b];
+            actors.rotate_left(shift);
+            compare_actors(&mut actors, 0);
+            assert_eq!(json!(a)["actor_sightlines"], expected(130, 78));
+            assert_eq!(json!(b)["actor_sightlines"], expected(130, 74));
+            assert_eq!(
+                json!(c)["actor_sightlines"],
+                json!({
+                    "peer_count": 2, "held_peers": 0,
+                    "nearer_actor_samples": 3, "tied_samples": 0, "front_samples": 0,
+                    "front_centers_xyxy_in_source": null
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn only_map_clear_samples_can_hide_a_peer_even_one_float_step_behind() {
+        let mut a = projection(&[5.; 3], |[x, y, _]| {
+            let mut hit = Hits::default();
+            if x == 134. {
+                hit.wall = Some(1.);
+            } else if y == 74. {
+                hit.surface_mask = 8;
+            }
+            hit
+        });
+        let mut b = projection(&[5_f32.next_up(); 3], |_| Hits::default());
+        let map = json!(a)["map_sightlines"].clone();
+        assert_eq!(
+            map,
+            json!({
+                "step_px": 4, "covered_samples": 3, "blocked_samples": 1,
+                "uncertain_samples": 1, "clear_samples": 1, "surface_mask": 8,
+                "clear_centers_xyxy_in_source": [130, 78, 130, 78]
+            })
+        );
+        compare_actors(&mut [&mut a, &mut b], 0);
+        assert_eq!(json!(a)["map_sightlines"], map);
+        assert_eq!(json!(a)["actor_sightlines"]["front_samples"], 1);
+        assert_eq!(
+            json!(b)["actor_sightlines"],
+            json!({
+                "peer_count": 1, "held_peers": 0,
+                "nearer_actor_samples": 1, "tied_samples": 0, "front_samples": 2,
+                "front_centers_xyxy_in_source": [130, 74, 134, 74]
+            })
+        );
+    }
+
+    #[test]
+    fn off_inset_peers_are_empty_but_failed_or_missing_peers_hold_the_comparison() {
+        let mut a = projection(&[2.], |_| Hits::default());
+        let mut empty = projection(&[], |_| unreachable!());
+        compare_actors(&mut [&mut a, &mut empty], 0);
+        assert_eq!(json!(a)["actor_sightlines"]["front_samples"], 1);
+        assert_eq!(
+            json!(empty)["actor_sightlines"],
+            json!({
+                "peer_count": 1, "held_peers": 0,
+                "nearer_actor_samples": 0, "tied_samples": 0, "front_samples": 0,
+                "front_centers_xyxy_in_source": null
+            })
+        );
+
+        let mut alone = projection(&[2.], |_| Hits::default());
+        compare_actors(&mut [&mut alone], 1);
+        assert_eq!(
+            json!(alone)["actor_sightlines"],
+            json!({
+                "peer_count": 1, "held_peers": 1,
+                "nearer_actor_samples": null, "tied_samples": null,
+                "front_samples": null, "front_centers_xyxy_in_source": null
+            })
+        );
+
+        let mut failed = projection(&[], |_| unreachable!());
+        failed.map_sightlines = None;
+        failed.hold = Some("near_plane_or_invalid_point");
+        for missing in 0..=1 {
+            let mut a = projection(&[2.], |_| Hits::default());
+            let mut b = projection(&[1.], |_| Hits::default());
+            compare_actors(&mut [&mut a, &mut b, &mut failed], missing);
+            let held = json!({
+                "peer_count": 2 + missing, "held_peers": 1 + missing,
+                "nearer_actor_samples": null, "tied_samples": null,
+                "front_samples": null, "front_centers_xyxy_in_source": null
+            });
+            assert_eq!(json!(a)["actor_sightlines"], held);
+            assert_eq!(json!(b)["actor_sightlines"], held);
+            assert!(json!(failed).get("actor_sightlines").is_none());
+        }
+    }
+
+    #[test]
+    fn a_single_subject_or_no_map_keeps_the_existing_projection() {
+        let mut a = projection(&[2.], |_| Hits::default());
+        let before = json!(a);
+        compare_actors(&mut [&mut a], 0);
+        assert_eq!(json!(a), before);
+        assert!(before.get("actor_sightlines").is_none());
+
+        let mut b = projection(&[1.], |_| Hits::default());
+        a.map_sightlines = None;
+        b.map_sightlines = None;
+        compare_actors(&mut [&mut a, &mut b], 0);
+        assert!(json!(a).get("actor_sightlines").is_none());
+        assert!(json!(b).get("actor_sightlines").is_none());
+    }
+
     #[test]
     fn scale_precedes_rotation_and_translation() {
         let ready = |s, parent, offset| {
