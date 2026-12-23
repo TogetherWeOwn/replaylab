@@ -1,21 +1,15 @@
 //! Offline damage evidence. A missing message is never a negative label.
 use super::{
+    Recording,
     play::{Play, Rules},
     uint,
 };
-use crate::{install, npc, read};
+use crate::{install, npc};
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use source2_demo::{prelude::*, proto::CCitadelUserMessageDamage as Damage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{fs::File, io::BufReader, path::Path};
-
-#[derive(Deserialize)]
-struct Receipt {
-    match_id: u32,
-    client: u32,
-    sha256: String,
-}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Handle {
@@ -40,12 +34,6 @@ pub(crate) struct Exchange {
     pub(crate) unit: Handle,
     pub(crate) shot: u32,
     pub(crate) retaliation: u32,
-}
-
-pub(crate) struct Encounters {
-    pub(crate) demo: String,
-    pub(crate) client: u32,
-    pub(crate) pairs: Vec<Exchange>,
 }
 
 #[derive(Serialize)]
@@ -192,29 +180,25 @@ impl Observer for Combat {
     }
 }
 
-fn verified_scan(home: &Path, mid: u32, catalog: npc::Catalog) -> Result<(Receipt, Play, Combat)> {
-    let dir = home.join("library").join(mid.to_string());
-    let receipt: Receipt = read(&dir.join("verified.json"))?;
-    let file = dir.join(format!("{mid}.dem"));
+fn verified_scan(recording: &Recording, catalog: npc::Catalog) -> Result<(Play, Combat)> {
     ensure!(
-        mid == receipt.match_id
-            && receipt.client == catalog.source.client
-            && install::sha(&file)? == receipt.sha256,
-        "Recording or build changed"
+        recording.client() == catalog.source.client,
+        "Client changed before combat scan"
     );
-    let mut p = Parser::from_reader(BufReader::new(File::open(&file)?))?;
+    let mut p = Parser::from_reader(BufReader::new(File::open(&recording.path)?))?;
     let rules = p.register_observer::<Rules>();
     let data = p.register_observer::<Combat>();
     data.borrow_mut().catalog = Some(catalog);
     p.run_to_end()?;
-    let window = rules.borrow().finish(mid)?;
+    let window = rules.borrow().finish(recording.match_id())?;
     ensure!(
-        p.context().game_build() == receipt.client && install::sha(&file)? == receipt.sha256,
-        "Client mismatch or changed input"
+        p.context().game_build() == recording.client(),
+        "Client mismatch during combat scan"
     );
+    recording.check()?;
     let mut data = std::mem::take(&mut *data.borrow_mut());
     data.hits.retain(|h| window.contains(h.tick));
-    Ok((receipt, window, data))
+    Ok((window, data))
 }
 
 fn pair_hits(mid: u32, hits: &[Hit]) -> Vec<Exchange> {
@@ -254,20 +238,21 @@ fn pair_hits(mid: u32, hits: &[Hit]) -> Vec<Exchange> {
     pairs
 }
 
-pub(crate) fn exchanges(study: &install::Study<'_>, mid: u32) -> Result<Encounters> {
-    let (receipt, _, data) = verified_scan(study.home, mid, study.catalog()?)?;
-    Ok(Encounters {
-        demo: receipt.sha256,
-        client: receipt.client,
-        pairs: pair_hits(mid, &data.hits),
-    })
+pub(crate) fn exchanges(
+    recording: &Recording,
+    catalog: npc::Catalog,
+) -> Result<(Vec<Exchange>, npc::Catalog)> {
+    let (_, data) = verified_scan(recording, catalog)?;
+    let pairs = pair_hits(recording.match_id(), &data.hits);
+    Ok((pairs, data.catalog.context("Missing unit catalog")?))
 }
 
 pub(crate) fn run(home: &Path, mid: u32, out: &Path) -> Result<()> {
     ensure!(!out.exists(), "Choose a new report");
-    let (receipt, window, data) = verified_scan(home, mid, npc::Catalog::current(home)?)?;
+    let recording = Recording::open(home, mid, install::identity()?.1.client)?;
+    let (window, data) = verified_scan(&recording, npc::Catalog::current(home)?)?;
     let cat = data.catalog.as_ref().context("Missing unit catalog")?;
-    let report = serde_json::json!({"match_id":mid,"client":receipt.client,"demo":receipt.sha256,"units":cat.digest,"play":window,"unresolved":data.unresolved,"unclassified":data.unclassified,"fields":data.fields,"samples":data.samples,"unknown":data.unknown,"hits":data.hits,"note":"Research only. Positive hero and NPC health loss events. A missing event cannot establish immunity."});
+    let report = serde_json::json!({"match_id":mid,"client":recording.client(),"demo":recording.digest(),"units":cat.digest,"play":window,"unresolved":data.unresolved,"unclassified":data.unclassified,"fields":data.fields,"samples":data.samples,"unknown":data.unknown,"hits":data.hits,"note":"Research only. Positive hero and NPC health loss events. A missing event cannot establish immunity."});
     let mut tmp = tempfile::NamedTempFile::new_in(out.parent().context("Missing parent")?)?;
     serde_json::to_writer(&mut tmp, &report)?;
     tmp.persist_noclobber(out)?;

@@ -515,25 +515,14 @@ pub(crate) fn study(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let stage = tempfile::tempdir_in(parent)?;
-    let recordings = home.join("library").join(mid.to_string());
-    let demo = recordings.join(format!("{mid}.dem"));
-    ensure!(
-        demo.is_file() && recordings.join("verified.json").is_file(),
-        "Missing verified match {mid}"
-    );
     let inputs = install::Study::open(home, prepared)?;
-    let catalog = inputs.catalog()?;
     let build = &inputs.source;
-    let events = combat::exchanges(&inputs, mid)?;
-    ensure!(
-        events.client == build.client,
-        "Client changed during combat scan"
-    );
+    let recording = replay::Recording::open(home, mid, build.client)?;
+    let (pairs, catalog) = combat::exchanges(&recording, inputs.catalog()?)?;
     inputs
         .check()
         .context("Source changed during combat scan")?;
-    let ticks: BTreeSet<_> = events
-        .pairs
+    let ticks: BTreeSet<_> = pairs
         .iter()
         .filter_map(|pair| {
             let tick = earlier_tick(pair.shot, pair.retaliation, clock.probe_lead())?;
@@ -549,19 +538,25 @@ pub(crate) fn study(
     let (eligible, views, alignment) = {
         let temp = tempfile::tempdir_in(parent)?;
         let src = temp.path().join("input");
-        replay::index_study(&inputs, &demo, &src, ticks.into_iter().collect(), catalog)?;
+        replay::index_study(
+            &inputs,
+            &recording.path,
+            &src,
+            ticks.into_iter().collect(),
+            catalog,
+        )?;
         let idx: Index = read(&src.join("index.json"))?;
         ensure!(
-            idx.match_id == mid && idx.demo == events.demo && idx.client == events.client,
+            idx.match_id == mid && idx.demo == recording.digest() && idx.client == build.client,
             "Recording changed before planning"
         );
-        let mut windows = windows(&idx, &events.pairs, clock)?;
+        let mut windows = windows(&idx, &pairs, clock)?;
         let alignment = match clock {
             Clock::Fixed(_) => None,
             Clock::Aligned(_) => {
                 let actors = probes(&windows);
                 ensure!(!actors.is_empty(), "No eligible neutral exchanges");
-                let snapshots = motion::sample(&demo, mid, build.client, &actors)?;
+                let snapshots = motion::sample(&recording.path, mid, build.client, &actors)?;
                 Some(align(&mut windows, snapshots))
             }
         };
@@ -575,7 +570,7 @@ pub(crate) fn study(
     };
     let plan = request(mid, &views, selection.unwrap_or(Participants::Pair));
     let dir = stage.path();
-    write(&dir.join("exchanges.json"), &events.pairs)?;
+    write(&dir.join("exchanges.json"), &pairs)?;
     write(&dir.join("views.json"), &views)?;
     write(&dir.join("plan.json"), &plan)?;
     let camera_count = plan.cameras.len();
@@ -584,7 +579,7 @@ pub(crate) fn study(
         plan,
         &dir.join("motion.json"),
         true,
-        Some(&events.demo),
+        Some(recording.digest()),
     )?;
     let mut files = BTreeMap::new();
     for name in ["exchanges.json", "views.json", "plan.json", "motion.json"] {
@@ -595,8 +590,8 @@ pub(crate) fn study(
         None => ("lead_ticks", json!(clock.probe_lead())),
     };
     let mut summary = json!({
-        "schema":schema,"match_id":mid,"demo":events.demo,"source":build,(key):timing,
-        "eligible":eligible,"exchanges":events.pairs.len(),"views":views.len(),
+        "schema":schema,"match_id":mid,"demo":recording.digest(),"source":build,(key):timing,
+        "eligible":eligible,"exchanges":pairs.len(),"views":views.len(),
         "cameras":camera_count,"viewport":area,"counts":counts,"sha256":files,
         "labels_produced":0,"note":"Numerical study of selected participants. Other actors and effects may hide them. No rendered image or label."
     });

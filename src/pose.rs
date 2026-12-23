@@ -2,8 +2,13 @@ use crate::animation::{Skeleton, TrackRecord};
 use crate::geo::clip::original_pose::{self, Control, Mix, Step};
 use crate::keyframes::Keyframes;
 use crate::{
-    animation::Animation, assets::Library, content, geo::clip, install, playback, read,
-    replay::motion, rig, slots,
+    animation::Animation,
+    assets::Library,
+    content,
+    geo::clip,
+    install, playback,
+    replay::{Recording, motion},
+    rig, slots,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -15,13 +20,6 @@ use std::{
 mod placement;
 pub(crate) use placement::Camera;
 use placement::{Projection, Views};
-
-#[derive(Deserialize, PartialEq)]
-struct Receipt {
-    match_id: u32,
-    client: u32,
-    sha256: String,
-}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -424,23 +422,13 @@ pub(crate) fn analyze(
         "Map sightlines require at least one camera"
     );
     let mid = request.match_id;
-    let dir = study.home.join("library").join(mid.to_string());
-    let receipt_path = dir.join("verified.json");
-    let receipt: Receipt =
-        read(&receipt_path).with_context(|| format!("Read verified match {mid}"))?;
-    let demo = dir.join(format!("{mid}.dem"));
     let source = &study.source;
+    let recording = Recording::open(study.home, mid, source.client)?;
     if let Some(digest) = expected_demo {
         study.check().context("Study inputs changed")?;
-        ensure!(digest == receipt.sha256, "Study recording changed");
+        ensure!(digest == recording.digest(), "Study recording changed");
     }
-    ensure!(
-        receipt.match_id == mid
-            && receipt.client == source.client
-            && install::sha(&demo)? == receipt.sha256,
-        "Recording or build changed"
-    );
-    let samples = motion::sample(&demo, mid, source.client, &request.actors)?;
+    let samples = motion::sample(&recording.path, mid, source.client, &request.actors)?;
     for (i, camera) in request.cameras.iter().enumerate() {
         camera.check(&samples)?;
         ensure!(!request.cameras[..i].contains(camera), "Duplicate camera");
@@ -589,7 +577,7 @@ pub(crate) fn analyze(
     let body = Report {
         schema: 7,
         match_id: mid,
-        demo: receipt.sha256.clone(),
+        demo: recording.digest().to_owned(),
         entity: single.map(|a| a.entity),
         serial: single.map(|a| a.serial),
         source: source.clone(),
@@ -628,15 +616,8 @@ pub(crate) fn analyze(
     if let install::Origin::Prepared(saved) = &study.origin {
         saved.inventory.check()?;
         saved.actors.check(&models)?;
-        ensure!(
-            read::<Receipt>(&receipt_path)? == receipt,
-            "Recording receipt changed during replay study"
-        );
     }
-    ensure!(
-        install::sha(&demo)? == receipt.sha256,
-        "Inputs changed during replay study"
-    );
+    recording.check()?;
     file.persist_noclobber(out)?;
     Ok(Counts {
         snapshots: rows.len(),

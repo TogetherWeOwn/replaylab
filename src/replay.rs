@@ -8,6 +8,9 @@ pub(crate) mod evidence;
 pub(crate) mod motion;
 #[path = "play.rs"]
 pub(crate) mod play;
+#[path = "recording.rs"]
+mod recording;
+pub(crate) use recording::Recording;
 use source2_demo::prelude::*;
 use std::{
     collections::{BTreeMap as Map, BTreeSet as Set},
