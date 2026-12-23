@@ -144,6 +144,13 @@ enum Action {
     },
     /// Download and index recent completed public replays into the local library.
     Fetch(fetch::Fetch),
+    /// Copy and verify a local, uncompressed .dem in the replay library offline.
+    ImportReplay {
+        file: PathBuf,
+        /// Storage ceiling for the managed library. Existing files stay untouched.
+        #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u32).range(1..))]
+        budget_gib: u32,
+    },
     /// Rank unused recordings by training gaps and create a bounded review queue.
     Collect(collect::Collect),
     Filter {
@@ -258,6 +265,29 @@ enum Action {
 }
 use replaylab::home;
 #[test]
+fn import_replay_takes_one_local_file_and_a_positive_budget() {
+    let parse = |args: &[&str]| {
+        Args::try_parse_from(
+            ["replaylab", "import-replay"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    assert!(matches!(
+        parse(&["renamed match.dem"]).unwrap().command,
+        Action::ImportReplay {file, budget_gib: 12} if file == Path::new("renamed match.dem")
+    ));
+    assert!(matches!(
+        parse(&["match.dem", "--budget-gib", "3"]).unwrap().command,
+        Action::ImportReplay { budget_gib: 3, .. }
+    ));
+    assert!(parse(&[]).is_err());
+    assert!(parse(&["one.dem", "two.dem"]).is_err());
+    assert!(parse(&["match.dem", "--budget-gib", "0"]).is_err());
+    assert!(parse(&["match.dem", "--ids", "123"]).is_err());
+}
+
+#[test]
 fn fight_study_clocks_are_mutually_exclusive_even_at_zero_lead() {
     let parse = |extra: &[&str]| {
         Args::try_parse_from(
@@ -368,6 +398,7 @@ fn main() -> Result<()> {
         Action::Next(a) => sequence::next(a)?,
         Action::Collect(a) => collect::run(&dir, a)?,
         Action::Fetch(a) => fetch::run(&dir, a)?,
+        Action::ImportReplay { file, budget_gib } => fetch::import_replay(&dir, &file, budget_gib)?,
         Action::Index {
             input,
             out,

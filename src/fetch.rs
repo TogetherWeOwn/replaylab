@@ -1,8 +1,7 @@
-//! Public, completed replays only. No account data or replay URLs in the ledger.
+//! Local recordings and completed public replays. No source paths or URLs in the ledger.
 use crate::*;
 use anyhow::Context;
 use fs2::FileExt;
-use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, BufReader, Read, Write},
@@ -12,6 +11,7 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 const COMPRESSED: u64 = 512 * MIB;
 const UNPACKED: u64 = 2 * GIB;
+const IMPORT_STRIDE: u32 = 640;
 const API: &str = "https://api.deadlock-api.com/v1/matches";
 #[derive(clap::Args)]
 pub struct Fetch {
@@ -273,6 +273,225 @@ fn used(dir: &Path) -> Result<u64> {
     }
     Ok(n)
 }
+fn library_lock(root: &Path) -> Result<fs::File> {
+    fs::create_dir_all(root)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("fetch.lock"))?;
+    FileExt::try_lock_exclusive(&lock).context("Replay fetch or import already running")?;
+    Ok(lock)
+}
+
+fn hero_ids(idx: &replay::Index) -> BTreeSet<u32> {
+    idx.frames
+        .iter()
+        .flat_map(|f| &f.actors)
+        .filter_map(|a| a.hero)
+        .filter(|v| *v != 0)
+        .collect()
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Transport {
+    Local,
+    Http,
+    Https,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    match_id: u32,
+    client: u32,
+    sha256: String,
+    index_sha256: String,
+    npc_sha256: Option<String>,
+    parser_revision: u32,
+    hero_ids: BTreeSet<u32>,
+    bytes: u64,
+    at: u64,
+    stride: u32,
+    state: String,
+    transport: Transport,
+}
+
+fn write_receipt(
+    home: &Path,
+    dir: &Path,
+    idx: &replay::Index,
+    heroes: BTreeSet<u32>,
+    bytes: u64,
+    stride: u32,
+    transport: Transport,
+) -> Result<()> {
+    let index = dir.join("index");
+    let npc_sha256 = if idx.pickup_scan {
+        let path = index.join("npcs.json");
+        npc::Catalog::current(home)?.verify(idx, &path)?;
+        Some(install::sha(&path)?)
+    } else {
+        None
+    };
+    write(
+        &dir.join("verified.json"),
+        &Receipt {
+            match_id: idx.match_id,
+            client: idx.client,
+            sha256: idx.demo.clone(),
+            index_sha256: install::sha(&index.join("index.json"))?,
+            npc_sha256,
+            parser_revision: PARSER_REVISION,
+            hero_ids: heroes,
+            bytes,
+            at: now()?,
+            stride,
+            state: "indexed_only".into(),
+            transport,
+        },
+    )
+}
+
+fn verify_existing(
+    home: &Path,
+    dest: &Path,
+    stage: &Path,
+    incoming: &replay::Index,
+    bytes: u64,
+) -> Result<()> {
+    let mid = incoming.match_id;
+    let receipt: Receipt = read(&dest.join("verified.json"))?;
+    let index = dest.join("index");
+    let file = index.join("index.json");
+    ensure!(
+        receipt.match_id == mid
+            && receipt.client == incoming.client
+            && receipt.sha256 == incoming.demo
+            && receipt.bytes == bytes
+            && receipt.parser_revision == PARSER_REVISION
+            && receipt.state == "indexed_only"
+            && receipt.stride >= 64
+            && install::sha(&dest.join(format!("{mid}.dem")))? == receipt.sha256
+            && install::sha(&file)? == receipt.index_sha256
+            && install::sha(&index.join("launches.json"))?
+                == install::sha(&stage.join("index/launches.json"))?,
+        "Different recording or damaged evidence"
+    );
+    let saved: replay::Index = read(&file)?;
+    ensure!(
+        saved.match_id == mid
+            && saved.client == incoming.client
+            && saved.demo == incoming.demo
+            && saved.play == incoming.play
+            && !saved.frames.is_empty()
+            && saved
+                .frames
+                .iter()
+                .all(|f| f.tick.is_multiple_of(receipt.stride))
+            && hero_ids(&saved) == receipt.hero_ids,
+        "Different replay index"
+    );
+    let npcs = index.join("npcs.json");
+    match receipt.npc_sha256 {
+        Some(hash) if saved.pickup_scan && install::sha(&npcs)? == hash => {
+            npc::Catalog::current(home)?.verify(&saved, &npcs)?;
+        }
+        None if !saved.pickup_scan && !npcs.try_exists()? => {}
+        _ => bail!("Missing or changed NPC evidence"),
+    }
+    Ok(())
+}
+
+fn publish_import(
+    home: &Path,
+    stage: &Path,
+    original: &Path,
+    bytes: u64,
+    client: u32,
+    budget: u64,
+) -> Result<()> {
+    let idx: replay::Index = read(&stage.join("index/index.json"))?;
+    let mid = idx.match_id;
+    let file = stage.join("recording.dem");
+    ensure!(
+        mid > 0
+            && idx.client == client
+            && idx.demo == install::sha(&file)?
+            && idx.demo == install::sha(original)?,
+        "Invalid match, different client or recording changed during import"
+    );
+    let root = home.join("library");
+    let dest = root.join(mid.to_string());
+    fs::rename(file, stage.join(format!("{mid}.dem")))?;
+    write_receipt(
+        home,
+        stage,
+        &idx,
+        hero_ids(&idx),
+        bytes,
+        IMPORT_STRIDE,
+        Transport::Local,
+    )?;
+    // Include all staged files in the ceiling, but charge nothing for an identical retry.
+    let occupied = used(&root)?;
+    if dest.try_exists()? {
+        verify_existing(home, &dest, stage, &idx, bytes)
+            .with_context(|| format!("Cannot reuse match {mid}. Existing files left untouched"))?;
+        println!("Match {mid} already indexed. Existing files left untouched.");
+        return Ok(());
+    }
+    ensure!(occupied <= budget, "Storage ceiling exceeded");
+    fs::rename(stage, dest)?;
+    println!("Indexed {mid} ({bytes} bytes). No labels produced.");
+    Ok(())
+}
+
+pub fn import_replay(home: &Path, file: &Path, budget_gib: u32) -> Result<()> {
+    ensure!(
+        file.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dem")),
+        "Choose an uncompressed .dem file"
+    );
+    let meta = fs::metadata(file).context("Read local recording")?;
+    ensure!(
+        meta.is_file() && meta.len() <= UNPACKED,
+        "Expected a replay file of at most 2 GiB"
+    );
+    let root = home.join("library");
+    let _lock = library_lock(&root)?;
+    let tmp = tempfile::tempdir_in(&root)?;
+    let stage = tmp.path();
+    let copy = stage.join("recording.dem");
+    let bytes = expand(
+        fs::File::open(file)?,
+        fs::File::create_new(&copy)?,
+        UNPACKED,
+    )?;
+    ensure!(bytes == meta.len(), "Recording changed during copy");
+    let (_, source) = install::identity()?;
+    replay::run_with_units(
+        &copy,
+        &stage.join("index"),
+        vec![],
+        IMPORT_STRIDE,
+        source.client,
+        None,
+    )?;
+    ensure!(
+        install::identity()?.1 == source,
+        "Client changed during import"
+    );
+    publish_import(
+        home,
+        stage,
+        file,
+        bytes,
+        source.client,
+        u64::from(budget_gib) * GIB,
+    )
+}
+
 #[derive(Serialize, Deserialize)]
 struct Entry {
     #[serde(default)]
@@ -480,14 +699,9 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
     );
     let (game, source) = install::identity()?;
     let root = home.join("library");
+    let _lock = library_lock(&root)?;
     let log = root.join("skipped");
     fs::create_dir_all(&log)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(root.join("fetch.lock"))?;
-    FileExt::try_lock_exclusive(&lock).context("Fetch already running")?;
     let t = now()?;
     let cooldown = root.join("retry.json");
     if cooldown.exists() {
@@ -634,20 +848,14 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
         }
         let idx: replay::Index = read(&index.join("index.json"))?;
         ensure!(
-            idx.match_id == mid && idx.demo == install::sha(&file)?,
+            idx.match_id == mid && idx.pickup_scan == a.npcs && idx.demo == install::sha(&file)?,
             "Recording identity mismatch"
         );
         ensure!(
             install::identity()?.1 == source,
             "Client changed during download"
         );
-        let heroes = idx
-            .frames
-            .iter()
-            .flat_map(|f| f.actors.iter())
-            .filter_map(|a| a.hero)
-            .filter(|v| *v != 0)
-            .collect::<BTreeSet<_>>();
+        let heroes = hero_ids(&idx);
         if hero.is_some_and(|id| !heroes.contains(&id)) {
             eprintln!("Held match {mid}, requested hero absent in indexed frames");
             continue;
@@ -664,19 +872,12 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
             eprintln!("No eligible hero in the requested recording {mid}. No coverage credited.");
             continue;
         }
-        let index_sha256 = install::sha(&index.join("index.json"))?;
-        let npc_sha256 = if a.npcs {
-            let path = index.join("npcs.json");
-            let cat = npc::Catalog::current(home)?;
-            cat.verify(&idx, &path)?;
-            Some(install::sha(&path)?)
+        let transport = if url.starts_with("https://") {
+            Transport::Https
         } else {
-            None
+            Transport::Http
         };
-        write(
-            &tmp.path().join("verified.json"),
-            &json!({"match_id":mid,"client":idx.client,"sha256":idx.demo,"index_sha256":index_sha256,"npc_sha256":npc_sha256,"parser_revision":PARSER_REVISION,"hero_ids":heroes,"bytes":length,"at":now()?,"stride":a.stride,"state":"indexed_only","transport":if url.starts_with("https://"){"https"}else{"http"}}),
-        )?;
+        write_receipt(home, tmp.path(), &idx, heroes, length, a.stride, transport)?;
         occupied += used(tmp.path())?;
         ensure!(occupied <= budget, "Storage ceiling exceeded");
         fs::rename(tmp.path(), dest)?;
@@ -696,6 +897,111 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn import_replay_rejects_invalid_input_without_publishing() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let original = home.path().join("unrelated.DEM");
+        fs::write(&original, b"not a replay")?;
+        assert!(import_replay(home.path(), &original, 12).is_err());
+        assert_eq!(fs::read(&original)?, b"not a replay");
+        let root = home.path().join("library");
+        assert_eq!(fs::read_dir(&root)?.count(), 1);
+        let _lock = library_lock(&root)?;
+        assert!(library_lock(&root).is_err());
+        Ok(())
+    }
+
+    // Stand in for a successful parser run so publication can be exercised without Steam.
+    fn import_fixture(home: &Path, original: &Path, mid: u32, budget: u64) -> Result<()> {
+        let stage = tempfile::tempdir_in(home.join("library"))?;
+        let dir = stage.path();
+        let bytes = fs::copy(original, dir.join("recording.dem"))?;
+        fs::create_dir(dir.join("index"))?;
+        write(&dir.join("index/launches.json"), &json!([{"entity":11}]))?;
+        write(
+            &dir.join("index/index.json"),
+            &json!({
+                "match_id": mid, "client": 31, "demo": install::sha(original)?, "pauses": {},
+                "play": {"start":1, "end_exclusive":1200, "winner":2},
+                "frames": [{"tick":640, "net":640, "actors":[{
+                    "entity":1, "serial":1, "kind":"CCitadelPlayerPawn", "hero":7,
+                    "pos":[0,0,0], "angles":[1,2]
+                }]}]
+            }),
+        )?;
+        publish_import(home, dir, original, bytes, 31, budget)
+    }
+
+    #[test]
+    fn import_replay_uses_content_id_and_preserves_a_verified_entry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let original = home.join("999.dem");
+        let root = home.join("library");
+        fs::create_dir(&root)?;
+        let bytes = b"PBDEMS2\0fixture";
+        fs::write(&original, bytes)?;
+        let import = || import_fixture(home, &original, 42, GIB);
+        assert!(import_fixture(home, &original, 0, GIB).is_err());
+        assert!(import_fixture(home, &original, 42, 1).is_err());
+        assert_eq!(fs::read_dir(&root)?.count(), 0);
+        import()?;
+        let dir = root.join("42");
+        let receipt = dir.join("verified.json");
+        let demo = dir.join("42.dem");
+        let mut r: serde_json::Value = read(&receipt)?;
+        assert_eq!(r["transport"], "local");
+        assert_eq!(r["state"], "indexed_only");
+        assert_eq!(r["stride"], 640);
+        assert_eq!(r["hero_ids"], json!([7]));
+        assert_eq!(r["sha256"], install::sha(&original)?);
+        assert_eq!(fs::read(&demo)?, bytes);
+        assert_eq!(fs::read(&original)?, bytes);
+        import_fixture(home, &original, 42, 1)?;
+        r["transport"] = json!("https");
+        r["at"] = json!(1);
+        write(&receipt, &r)?;
+        let saved = fs::read(&receipt)?;
+        import()?;
+        assert_eq!(fs::read_dir(&root)?.count(), 1);
+        fs::write(&original, b"PBDEMS2\0changed")?;
+        assert!(import().is_err());
+        assert_eq!(fs::read(&demo)?, bytes);
+        assert_eq!(fs::read(&receipt)?, saved);
+        fs::write(&original, bytes)?;
+        for (field, value) in [
+            ("parser_revision", json!(PARSER_REVISION - 1)),
+            ("client", json!(30)),
+            ("npc_sha256", json!("orphan")),
+        ] {
+            let mut damaged = r.clone();
+            damaged[field] = value;
+            write(&receipt, &damaged)?;
+            assert!(import().is_err());
+            assert_eq!(read::<serde_json::Value>(&receipt)?, damaged);
+        }
+        fs::write(&receipt, saved)?;
+        for path in [
+            demo,
+            dir.join("index/index.json"),
+            dir.join("index/launches.json"),
+            receipt,
+        ] {
+            let before = fs::read(&path)?;
+            fs::write(&path, b"damaged")?;
+            assert!(import().is_err());
+            assert_eq!(fs::read(&path)?, b"damaged");
+            fs::remove_file(&path)?;
+            assert!(import().is_err());
+            assert!(!path.exists());
+            fs::write(&path, before)?;
+        }
+        import()?;
+        Ok(())
+    }
+
     #[test]
     fn allow_only_match_demo() {
         let record = |url: &str| Info {
@@ -737,6 +1043,7 @@ mod tests {
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
+    use serde_json::json;
     #[test]
     fn only_training_can_fill_a_gap() -> Result<()> {
         let roster = roster::Roster {
