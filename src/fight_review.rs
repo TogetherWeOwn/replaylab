@@ -12,7 +12,23 @@ pub(crate) mod capture;
 pub(crate) mod queue;
 
 #[derive(Deserialize)]
+struct PropClock {
+    engine: u32,
+    active: Vec<PropId>,
+}
+#[derive(Deserialize)]
+struct PropId {
+    entity: u32,
+    serial: u32,
+}
+#[derive(Deserialize)]
+struct PropFrames {
+    frames: BTreeMap<u32, PropClock>,
+}
+
+#[derive(Deserialize)]
 struct Motion {
+    breakables: Option<PropFrames>,
     schema: u32,
     #[serde(default)]
     verify_repeats: bool,
@@ -51,6 +67,7 @@ struct Projection {
     measured_actor_sightlines: Option<Peers>,
     map_sightlines: Option<World>,
     actor_sightlines: Option<Peers>,
+    breakable_sightlines: Option<pose::Coverage>,
 }
 
 #[test]
@@ -110,7 +127,10 @@ impl Peers {
     }
 }
 
-fn check_group(group: &[(&Sample, Option<&Projection>)]) -> Result<usize> {
+fn check_group(
+    group: &[(&Sample, Option<&Projection>)],
+    props: Option<&PropClock>,
+) -> Result<usize> {
     let absent = group
         .iter()
         .filter(|(_, projection)| projection.is_none())
@@ -133,6 +153,29 @@ fn check_group(group: &[(&Sample, Option<&Projection>)]) -> Result<usize> {
                 && map.clear_centers_xyxy_in_source.is_some() == (map.clear_samples != 0),
             "Inconsistent camera or held peer counts"
         );
+        ensure!(
+            p.breakable_sightlines.is_some() == props.is_some(),
+            "Missing or unexpected breakable evidence"
+        );
+        if let (Some(coverage), Some(frame)) = (&p.breakable_sightlines, props) {
+            let measured = p.measured_actor_sightlines.as_ref().unwrap_or(peers);
+            let visible = measured
+                .front_samples
+                .map(|n| (n, measured.front_centers_xyxy_in_source));
+            ensure!(
+                visible.is_some() || peers.peer_count == absent,
+                "Missing measured front samples"
+            );
+            let (n, bounds) =
+                visible.unwrap_or((map.clear_samples, map.clear_centers_xyxy_in_source));
+            coverage.check(map.clear_samples, n, bounds)?;
+            ensure!(
+                coverage
+                    .actors()
+                    .all(|(e, s)| frame.active.iter().any(|a| a.entity == e && a.serial == s)),
+                "Unrecorded breakable hit"
+            );
+        }
     }
     Ok(absent)
 }
@@ -192,7 +235,9 @@ impl Sample {
             ),
             Some("near_plane_or_invalid_point") => {
                 ensure!(
-                    p.map_sightlines.is_none() && p.actor_sightlines.is_none(),
+                    p.map_sightlines.is_none()
+                        && p.actor_sightlines.is_none()
+                        && p.breakable_sightlines.is_none(),
                     "Held projection contains measurements"
                 );
                 return Ok(None);
@@ -239,7 +284,11 @@ fn additions(views: &[FightView], motion: &Motion, plan: &pose::Request) -> Resu
             .iter()
             .map(|&s| Ok((s, s.at(v.camera)?)))
             .collect::<Result<Vec<_>>>()?;
-        let held = check_group(&group)?;
+        let frame = motion
+            .breakables
+            .as_ref()
+            .and_then(|b| b.frames.get(&v.camera.tick));
+        let held = check_group(&group, frame)?;
         held_views += usize::from(held > 0);
         let known = v.bystanders.as_ref().context("Missing watch list")?;
         let mut found = vec![];
@@ -284,9 +333,19 @@ pub(super) fn summarize(views: &[FightView], study: &Value, dir: &Path) -> Resul
 }
 
 fn validated(views: &[FightView], study: &Value, dir: &Path) -> Result<(Motion, Value)> {
-    let verify = study["schema"] == 4 && study["verify_repeats"] == true;
+    let verify = study["verify_repeats"] == true;
+    let props = study["check_breakables"] == true;
+    let schema = if props {
+        5
+    } else if verify {
+        4
+    } else {
+        3
+    };
     ensure!(
-        (verify || (study["schema"] == 3 && study.get("verify_repeats").is_none()))
+        study["schema"] == schema
+            && (verify || study.get("verify_repeats").is_none())
+            && (props || study.get("check_breakables").is_none())
             && study["selection"] == "pair_and_eligible_bystanders"
             && study["labels_produced"] == 0
             && study["views"] == views.len()
@@ -300,8 +359,33 @@ fn validated(views: &[FightView], study: &Value, dir: &Path) -> Result<(Motion, 
         Participants::PairAndEligibleBystanders,
     );
     plan.verify_repeats = verify;
+    plan.check_breakables = props;
+    if let Some(b) = &motion.breakables {
+        ensure!(
+            b.frames.len()
+                == plan
+                    .cameras
+                    .iter()
+                    .map(|c| c.tick)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                && plan
+                    .cameras
+                    .iter()
+                    .all(|c| b.frames.get(&c.tick).is_some_and(|f| f.engine == c.engine)),
+            "Breakable frame clocks disagree"
+        );
+    }
     ensure!(
-        motion.schema == (if verify { 9 } else { 7 })
+        motion.schema
+            == (if props {
+                10
+            } else if verify {
+                9
+            } else {
+                7
+            })
+            && motion.breakables.is_some() == props
             && motion.verify_repeats == verify
             && motion.labels_produced == 0
             && study["match_id"] == motion.match_id

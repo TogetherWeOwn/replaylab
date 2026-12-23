@@ -125,6 +125,7 @@ fn request(mid: u32, views: &[FightView], participants: Participants) -> pose::R
         actors,
         cameras,
         map_sightlines: true,
+        check_breakables: false,
     }
 }
 
@@ -517,14 +518,15 @@ pub(crate) fn study(
     clock: Clock,
     prepared: Option<install::Generation>,
     verify_repeats: bool,
+    check_breakables: bool,
 ) -> Result<()> {
     ensure!(
-        !verify_repeats
+        !(verify_repeats || check_breakables)
             || matches!(
                 clock,
                 Clock::Aligned(Participants::PairAndEligibleBystanders)
             ),
-        "Checking repeated recipes requires aligned bystanders"
+        "Checking repeated recipes or breakables requires aligned bystanders"
     );
     ensure!(!out.exists(), "Choose a new study directory");
     let parent = out
@@ -587,6 +589,7 @@ pub(crate) fn study(
     };
     let mut plan = request(mid, &views, selection.unwrap_or(Participants::Pair));
     plan.verify_repeats = verify_repeats;
+    plan.check_breakables = check_breakables;
     let dir = stage.path();
     write(&dir.join("exchanges.json"), &pairs)?;
     write(&dir.join("views.json"), &views)?;
@@ -617,6 +620,10 @@ pub(crate) fn study(
         if verify_repeats {
             summary["schema"] = json!(4);
             summary["verify_repeats"] = json!(true);
+        }
+        if check_breakables {
+            summary["schema"] = json!(5);
+            summary["check_breakables"] = json!(true);
         }
         summary["selection"] = json!(participants);
         summary["cross_view"] = review::summarize(&views, &summary, dir)?;

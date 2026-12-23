@@ -20,7 +20,7 @@ use std::{
 mod placement;
 #[path = "pose_timing.rs"]
 mod timing;
-pub(crate) use placement::Camera;
+pub(crate) use placement::{Camera, cover::Coverage};
 use placement::{Projection, Views};
 
 #[derive(Deserialize, Serialize)]
@@ -32,6 +32,8 @@ pub(crate) struct Request {
     pub cameras: Vec<Camera>,
     #[serde(default)]
     pub map_sightlines: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_breakables: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neutral_pose_lag: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -102,6 +104,8 @@ struct Report<'a> {
     cameras: &'a [Camera],
     #[serde(skip_serializing_if = "Option::is_none")]
     map_geometry: Option<Geometry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    breakables: Option<placement::cover::Scene>,
     note: &'static str,
 }
 
@@ -249,6 +253,7 @@ fn measure_rows(
     index: &content::Index,
     cameras: &[Camera],
     map: Option<&crate::geo::Map>,
+    props: Option<&placement::cover::Scene>,
 ) -> Result<()> {
     let mut tracks = std::fs::File::open(index.tracks())?;
     let mut keys = Map::new();
@@ -387,7 +392,7 @@ fn measure_rows(
                     }
                 }
                 for mut views in comparable {
-                    placement::compare_actors(&mut views, missing);
+                    placement::compare_scene(&mut views, missing, props)?;
                 }
             }
         }
@@ -446,6 +451,10 @@ pub(crate) fn analyze(
         !request.map_sightlines || !request.cameras.is_empty(),
         "Map sightlines require at least one camera"
     );
+    ensure!(
+        !request.check_breakables || request.map_sightlines,
+        "Checking breakables requires map sightlines and cameras"
+    );
     let mid = request.match_id;
     let source = &study.source;
     let recording = Recording::open(study.home, mid, source.client)?;
@@ -453,12 +462,22 @@ pub(crate) fn analyze(
         study.check().context("Study inputs changed")?;
         ensure!(digest == recording.digest(), "Study recording changed");
     }
-    let samples = motion::sample_with_history(
+    let prop_ticks = request
+        .cameras
+        .iter()
+        .filter(|_| request.check_breakables)
+        .map(|c| c.tick)
+        .collect();
+    let motion::Samples {
+        snapshots: samples,
+        props,
+    } = motion::sample_with_history(
         &recording.path,
         mid,
         source.client,
         &request.actors,
         request.verify_repeats,
+        prop_ticks,
     )?;
     for (i, camera) in request.cameras.iter().enumerate() {
         camera.check(&samples)?;
@@ -477,11 +496,23 @@ pub(crate) fn analyze(
     let graph_index = index.graphs()?;
     let animations = index.animation()?;
     let supported = playback::supported(index.animation_library());
-    let ids = samples.iter().map(|(s, _)| s.model).collect();
+    let ids = samples
+        .iter()
+        .map(|(s, _)| s.model)
+        .chain(
+            props
+                .values()
+                .flat_map(|frame| frame.active.iter().map(|p| p.model)),
+        )
+        .collect();
     let models = match &study.origin {
         install::Origin::Installed(game) => rig::recorded(study.home, game, index, &library, ids)?,
         install::Origin::Prepared(saved) => saved.actors.recorded(&library, ids)?,
     };
+    let breakables = request
+        .check_breakables
+        .then(|| placement::cover::Scene::load(props, &models, &library))
+        .transpose()?;
     let mut assets = Map::new();
     let mut dictionaries = Map::new();
     let mut rows = Vec::new();
@@ -600,6 +631,7 @@ pub(crate) fn analyze(
             index,
             &request.cameras,
             map.as_ref(),
+            breakables.as_ref(),
         )?;
     }
     let measured_samples = rows.iter().filter(|row| row.measurement.is_some()).count();
@@ -608,7 +640,9 @@ pub(crate) fn analyze(
         _ => None,
     };
     let body = Report {
-        schema: if request.verify_repeats {
+        schema: if request.check_breakables {
+            10
+        } else if request.verify_repeats {
             9
         } else if request.neutral_pose_lag.is_some() {
             8
@@ -637,6 +671,7 @@ pub(crate) fn analyze(
         measured_samples,
         cameras: &request.cameras,
         map_geometry,
+        breakables,
         note: if request.verify_repeats {
             "Research only. A repeated_from row uses the current transform and the identical recipe verified on the preceding tick. Final in-game poses and pixel alignment are unverified."
         } else if request.neutral_pose_lag.is_some() {

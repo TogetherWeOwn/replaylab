@@ -77,7 +77,24 @@ impl Grid {
     }
 }
 
-fn include(bounds: &mut Option<[u32; 4]>, [x, y]: [u32; 2]) {
+impl Sight {
+    pub(super) fn clear_centers<'a>(
+        &'a self,
+        peers: &'a ActorDepths,
+    ) -> impl Iterator<Item = ([f64; 3], bool)> + 'a {
+        let grid = Grid::new();
+        self.clear_depths.iter().map(move |&(index, depth)| {
+            let [x, y] = grid.center(index);
+            let front = peers
+                .nearest
+                .get(&index)
+                .is_none_or(|hit| hit.depth == depth && !hit.tied);
+            ([x.into(), y.into(), depth], front)
+        })
+    }
+}
+
+pub(super) fn include(bounds: &mut Option<[u32; 4]>, [x, y]: [u32; 2]) {
     let [l, t, r, b] = bounds.get_or_insert([x, y, x, y]);
     *l = (*l).min(x);
     *t = (*t).min(y);
@@ -207,6 +224,31 @@ impl Footprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prop_checks_see_the_same_front_and_ties_as_actor_checks() {
+        let mut depths = ActorDepths::default();
+        let mut map = Sight {
+            clear_samples: 3,
+            clear_depths: vec![(0, 1.), (1, 2.), (2, 3.)],
+            ..Sight::default()
+        };
+        depths.observe(&map);
+        depths.observe(&Sight {
+            clear_samples: 3,
+            clear_depths: vec![(0, 2.), (1, 2.), (2, 1.)],
+            ..Sight::default()
+        });
+        let front = map
+            .clear_centers(&depths)
+            .map(|(_, front)| front)
+            .collect::<Vec<_>>();
+        assert_eq!(front, [true, false, false]);
+        let result = depths.measure(&mut map, 1).unwrap();
+        assert_eq!(result.front_samples, Some(1));
+        assert_eq!(result.tied_samples, Some(1));
+        assert_eq!(result.nearer_actor_samples, Some(1));
+    }
 
     #[test]
     fn comparisons_release_sparse_depths_even_without_measured_peers() {

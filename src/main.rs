@@ -83,6 +83,9 @@ enum Action {
         /// Measure supported clip poses and their selected meshes in glTF coordinates.
         #[arg(long)]
         measure: bool,
+        /// Trace standard replay breakables at each camera tick. Requires map sightlines in the plan.
+        #[arg(long, requires = "measure")]
+        check_breakables: bool,
     },
     /// Save a recorded actor's animation inputs and the matching game resources.
     Motion {
@@ -137,6 +140,9 @@ enum Action {
         /// Check for a byte-identical trooper or neutral animation on the preceding tick.
         #[arg(long, requires = "with_bystanders")]
         verify_repeats: bool,
+        /// Trace standard breakables and use remaining front samples when selecting cameras.
+        #[arg(long, requires = "with_bystanders")]
+        check_breakables: bool,
     },
     /// Find offline free-camera views of neutral counterattacks.
     Fights {
@@ -322,6 +328,28 @@ fn import_replay_takes_one_local_file_and_a_positive_budget() {
 }
 
 #[test]
+fn breakable_measurement_requires_a_scene() {
+    let parse = |command: &str, opts: &[&str]| {
+        Args::try_parse_from(
+            ["replaylab", command, "input", "out"]
+                .into_iter()
+                .chain(opts.iter().copied()),
+        )
+    };
+    for (command, flag) in [
+        ("motion-batch", "--measure"),
+        ("verify-frames", "--fight-study"),
+    ] {
+        assert!(parse(command, &["--check-breakables"]).is_err());
+        let mut args = vec!["--check-breakables", flag];
+        if command == "verify-frames" {
+            args.push("study");
+        }
+        assert!(parse(command, &args).is_ok());
+    }
+}
+
+#[test]
 fn timing_control_needs_a_study_and_a_positive_lag() {
     let parse = |extra: &[&str]| {
         Args::try_parse_from(
@@ -468,6 +496,9 @@ fn fight_study_clocks_are_mutually_exclusive_even_at_zero_lead() {
         parse(&["--with-bystanders"]).err().unwrap().kind(),
         clap::error::ErrorKind::MissingRequiredArgument
     );
+    assert!(parse(&["--check-breakables"]).is_err());
+    assert!(parse(&["--check-breakables", "--align-poses"]).is_err());
+    assert!(parse(&["--check-breakables", "--align-poses", "--with-bystanders"]).is_ok());
     assert!(parse(&["--verify-repeats"]).is_err());
     assert!(parse(&["--verify-repeats", "--align-poses"]).is_err());
     assert!(parse(&["--verify-repeats", "--with-bystanders"]).is_err());
@@ -516,7 +547,12 @@ fn main() -> Result<()> {
             out,
             measure,
             prepared,
-        } => pose::report(&dir, read(&plan)?, &out, measure, prepared)?,
+            check_breakables,
+        } => {
+            let mut request: pose::Request = read(&plan)?;
+            request.check_breakables |= check_breakables;
+            pose::report(&dir, request, &out, measure, prepared)?;
+        }
         Action::Motion {
             match_id,
             entity,
@@ -533,6 +569,7 @@ fn main() -> Result<()> {
                 verify_repeats: false,
                 cameras: vec![],
                 map_sightlines: false,
+                check_breakables: false,
                 actors: vec![replay::motion::Selection {
                     entity,
                     serial,
@@ -662,6 +699,7 @@ fn main() -> Result<()> {
             align_poses,
             with_bystanders,
             verify_repeats,
+            check_breakables,
         } => {
             use plan::fights::{Clock, Participants};
             let clock = if with_bystanders {
@@ -671,7 +709,15 @@ fn main() -> Result<()> {
             } else {
                 Clock::Fixed(lead_ticks)
             };
-            plan::fights::study(&dir, match_id, &out, clock, prepared, verify_repeats)?;
+            plan::fights::study(
+                &dir,
+                match_id,
+                &out,
+                clock,
+                prepared,
+                verify_repeats,
+                check_breakables,
+            )?;
         }
         Action::Fights {
             index,

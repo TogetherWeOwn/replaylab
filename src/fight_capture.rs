@@ -97,6 +97,7 @@ fn pair_control(plan: &pose::Request, proof: &[Value], lag: NonZeroU32) -> Resul
         actors: super::super::selections(rows.into_iter()),
         cameras: plan.cameras.clone(),
         map_sightlines: true,
+        check_breakables: plan.check_breakables,
         neutral_pose_lag: Some(lag),
         verify_repeats: false,
     })
@@ -109,6 +110,7 @@ pub(crate) fn measure(
     proof: &[Value],
     out: &Path,
     compare_neutral_lag: Option<NonZeroU32>,
+    check_breakables: bool,
 ) -> Result<Value> {
     let Checked {
         digest,
@@ -125,6 +127,8 @@ pub(crate) fn measure(
         Participants::PairAndEligibleBystanders,
     );
     request.verify_repeats = motion.verify_repeats;
+    let check_breakables = check_breakables || motion.breakables.is_some();
+    request.check_breakables = check_breakables;
     let plan = recorded_plan(request, &expected, proof)?;
     let timing = compare_neutral_lag
         .map(|lag| pair_control(&plan, proof, lag))
@@ -144,6 +148,9 @@ pub(crate) fn measure(
         "counts":counts,"labels_produced":0,"cameras":proof.len(),
         "note":"Verified camera positions at the study ticks. The pause offset is experimental. Image alignment and label completeness require review."
     });
+    if check_breakables {
+        measurements["check_breakables"] = json!(true);
+    }
     if let Some(timing) = timing {
         let path = out.join("timing-plan.json");
         let report = out.join("timing.json");
@@ -213,9 +220,17 @@ mod tests {
     {
         let (plan, q, s) = fixture();
         let proof = [s];
-        let full = recorded_plan(plan, &q, &proof)?;
+        let mut full = recorded_plan(plan, &q, &proof)?;
+        assert!(!full.check_breakables);
+        assert!(
+            serde_json::to_value(&full)?
+                .get("check_breakables")
+                .is_none()
+        );
+        full.check_breakables = true;
         let lag = NonZeroU32::new(6).unwrap();
         let control = pair_control(&full, &proof, lag)?;
+        assert!(control.check_breakables);
         assert_eq!(control.match_id, full.match_id);
         assert!(control.cameras == full.cameras && control.map_sightlines);
         assert!(control.neutral_pose_lag == Some(lag) && !control.verify_repeats);

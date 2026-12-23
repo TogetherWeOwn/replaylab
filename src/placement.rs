@@ -8,6 +8,8 @@ use anyhow::{Result, ensure};
 use glam::{DQuat, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
+#[path = "cover.rs"]
+pub(super) mod cover;
 #[path = "sight.rs"]
 mod sight;
 
@@ -189,13 +191,24 @@ pub(crate) struct Projection {
     #[serde(skip_serializing_if = "Option::is_none")]
     map_sightlines: Option<sight::Sight>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    breakable_sightlines: Option<cover::Coverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     actor_sightlines: Option<sight::ActorSight>,
     #[serde(skip_serializing_if = "Option::is_none")]
     measured_actor_sightlines: Option<sight::ActorSight>,
     hold: Option<&'static str>,
 }
 
-pub(super) fn compare_actors(projections: &mut [&mut Projection], missing: usize) {
+#[cfg(test)]
+fn compare_actors(projections: &mut [&mut Projection], missing: usize) {
+    compare_scene(projections, missing, None).unwrap()
+}
+
+pub(super) fn compare_scene(
+    projections: &mut [&mut Projection],
+    missing: usize,
+    scene: Option<&cover::Scene>,
+) -> Result<()> {
     let peer_count = projections.len().saturating_sub(1) + missing;
     let held_peers = missing
         + projections
@@ -210,6 +223,9 @@ pub(super) fn compare_actors(projections: &mut [&mut Projection], missing: usize
         }
     }
     for projection in projections {
+        if let Some(scene) = scene {
+            scene.measure(projection, &depths)?;
+        }
         if let Some(map) = &mut projection.map_sightlines {
             let measured = depths.measure(map, measured_peers);
             if held_peers == 0 {
@@ -220,6 +236,7 @@ pub(super) fn compare_actors(projections: &mut [&mut Projection], missing: usize
             }
         }
     }
+    Ok(())
 }
 
 struct CameraState<'a> {
@@ -322,6 +339,7 @@ impl<'a> Views<'a> {
                 }),
                 actor_sightlines: None,
                 measured_actor_sightlines: None,
+                breakable_sightlines: None,
                 hold: if state.failed {
                     Some("near_plane_or_invalid_point")
                 } else if state.inside.0.is_none() {
@@ -434,6 +452,7 @@ mod tests {
             map_sightlines: Some(grid.measure(trace)),
             actor_sightlines: None,
             measured_actor_sightlines: None,
+            breakable_sightlines: None,
             hold: depths.is_empty().then_some("no_area_in_inset"),
         }
     }

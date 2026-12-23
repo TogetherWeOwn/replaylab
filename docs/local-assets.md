@@ -116,6 +116,32 @@ Each pass takes at most one view per zone, starting with the zones with fewer di
 
 The queue contains numeric free-camera requests and a digest of the study. It works with **readout** and **sequence** on a matching installed build. Creating it sends no game input. Use a paused recording with the correct match number. Keep HUD and player-perspective frames out of the dataset.
 
+### Check breakable objects before choosing a camera
+
+A destructible prop can hide a subject even when every ray clears the map. Add **--check-breakables** to measure standard replay breakables at the camera tick. This is an offline diagnostic. It does not launch the game, change the class list or write training labels.
+
+```powershell
+& $lab fight-study 159690557 .\prop-study --align-poses --with-bystanders --verify-repeats --check-breakables
+& $lab fight-queue .\prop-study .\prop-views.json --per-zone 1 --min-gap 128 --pause-after 2
+```
+
+The first command uses the matching installation and extracts missing models into the versioned model cache. Keep that cache with the prepared data. **--prepared** reads only the named generation and its associated resources. If a model is missing from the cache, prepare it with a matching installation. A newer installation cannot supply a missing model for an older study.
+
+**fight-queue** uses front samples that remain after map, measured actor and prop tests. A subject needs at least one such sample. An edge request needs one on the requested side. A partially covered subject can still qualify. The reported counts omit held peers. The original measurements remain available in **motion.json**.
+
+To remeasure a saved camera plan or check images collected with an older queue, use new output names.
+
+```powershell
+& $lab motion-batch .\fight-crowd\plan.json .\props.json --measure --check-breakables
+& $lab verify-frames .\sheet.json .\observed-props --fight-study .\fight-crowd --check-breakables --compare-neutral-lag 6
+```
+
+Use a plan with map sightlines and cameras. A study with prop checking carries that choice into **verify-frames** automatically. In an optional timing comparison only the neutral pose moves to the earlier tick. Props stay on the original camera clock.
+
+**breakables.frames** records the active instances, held identities, inactive count and count of separate subclasses for each study tick. The model records include the game resource, geometry digest, mesh mask and detail selection. In **breakable_sightlines**, **intercepted_samples** counts map-clear rays hitting a prop before the subject. **first_hits** assigns each intercepted ray once, to the nearest prop. **intercepted_front_samples** counts only those rays that were also in front of other measured actors. Use **remaining_front_samples** for the combined count. Adding actor and prop losses would count some rays twice.
+
+This pass treats the selected full-detail mesh as opaque and double-sided. A **bind_pose** hit uses the resting mesh of a skinned model. Unsupported parent transforms or effects leave a held record. Separate breakable subclasses, other moving objects, particles and changes between replay updates can still affect the picture. The sample centers describe evidence for review. They cannot establish a visible box or an empty scene on their own.
+
 ## Inspect a recording
 
 Use a verified recording for the same client. Supply both the entity index and the serial, as the same index may be reused during a match. Keep a fresh output path for each report. These examples use match 159057119 from client 6938.

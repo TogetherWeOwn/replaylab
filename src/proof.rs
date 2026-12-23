@@ -18,6 +18,9 @@ pub struct VerifyFrames {
     /// Also compare the main pair with an earlier neutral animation, retaining the study positions.
     #[arg(long, requires = "fight_study", value_name = "TICKS")]
     pub compare_neutral_lag: Option<std::num::NonZeroU32>,
+    /// Trace standard replay breakables against map-clear samples before resolving other actors.
+    #[arg(long, requires = "fight_study")]
+    pub check_breakables: bool,
     /// Verify against a saved generation of the matching client without querying Steam.
     #[arg(long, value_name = "GENERATION")]
     pub prepared: Option<install::Generation>,
@@ -202,6 +205,7 @@ pub fn run(home: &Path, args: VerifyFrames) -> Result<()> {
             &receipts,
             stage.path(),
             args.compare_neutral_lag,
+            args.check_breakables,
         )?;
     }
     ensure!(

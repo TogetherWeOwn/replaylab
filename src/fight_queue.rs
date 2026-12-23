@@ -85,7 +85,20 @@ fn support(p: &Projection, area: Viewport) -> Result<Option<Support>> {
         (samples > 0) == peers.front_centers_xyxy_in_source.is_some(),
         "Conflicting front sample bounds"
     );
-    let Some(front) = peers.front_centers_xyxy_in_source else {
+    let (samples, bounds_after) = if let Some(hits) = &p.breakable_sightlines {
+        hits.check(
+            map.clear_samples,
+            samples,
+            peers.front_centers_xyxy_in_source,
+        )?;
+        (
+            hits.remaining_front_samples,
+            hits.remaining_front_centers_xyxy_in_source,
+        )
+    } else {
+        (samples, peers.front_centers_xyxy_in_source)
+    };
+    let Some(front) = bounds_after else {
         return Ok(None);
     };
     let raw = p.unbounded_xyxy.context("Missing full projection")?;
@@ -331,14 +344,21 @@ impl Criteria {
             zones[c.view.zone] += 1;
             rows.push(c.row(self.pause_after)?);
         }
-        Ok(json!({
+        let mut output = json!({
             "schema":1,"status":"fight_study_only","match_id":motion.match_id,"demo":motion.demo,
             "source":motion.source,"study_sha256":digest,"viewport":area,"labels_produced":0,
             "per_zone":self.per_zone,"edges_only":self.edges_only,"pause_after":self.pause_after,
             "min_gap":self.min_gap,"exclude_ticks":excluded,"eligible_views":candidates.len(),"selected":rows.len(),
             "zones":zones,"rows":rows,
             "note":"Review requests only. A partial comparison omits held peers. The clock offset is experimental. Confirm each actual frame before any training use."
-        }))
+        });
+        if motion.breakables.is_some() {
+            output["check_breakables"] = json!(true);
+            output["note"] = json!(
+                "Review requests only. Front samples exclude tested standard breakables. Other props, held peers and effects can still hide a subject. No training labels."
+            );
+        }
+        Ok(output)
     }
 }
 
@@ -395,6 +415,32 @@ mod tests {
             &serde_json::from_value(p)?,
             HudView::InsetClear.viewport([2560, 1440])?,
         )
+    }
+
+    #[test]
+    fn props_remove_only_the_front_samples_that_they_cover() -> Result<()> {
+        let mut p = projection();
+        p["breakable_sightlines"] = json!({
+            "map_clear_samples":3,"intercepted_samples":2,"remaining_samples":1,
+            "intercepted_front_samples":1,"remaining_front_samples":1,
+            "remaining_front_centers_xyxy_in_source":[150,154,150,154],
+            "first_hits":[{"entity":33,"serial":7,"bind_pose":false,"samples":2}]
+        });
+        let s = measured(p.clone())?.unwrap();
+        assert_eq!(s.samples, 1);
+        assert_eq!(s.edges, [false; 4]);
+        let mut wrong = p.clone();
+        wrong["breakable_sightlines"]["remaining_front_centers_xyxy_in_source"] =
+            json!([126, 102, 150, 154]);
+        assert!(measured(wrong).is_err());
+        let b = &mut p["breakable_sightlines"];
+        b["intercepted_front_samples"] = json!(2);
+        b["remaining_front_samples"] = json!(0);
+        b["remaining_front_centers_xyxy_in_source"] = Value::Null;
+        assert!(measured(p.clone())?.is_none());
+        p["breakable_sightlines"]["intercepted_front_samples"] = json!(1);
+        assert!(measured(p).is_err());
+        Ok(())
     }
 
     #[test]

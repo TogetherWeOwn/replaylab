@@ -225,8 +225,15 @@ pub(crate) struct Selection {
     pub ticks: Vec<u32>,
 }
 
+pub(crate) struct Samples {
+    pub snapshots: Vec<Snapshot>,
+    pub props: BTreeMap<u32, super::breakables::Frame>,
+}
+
 #[derive(Default)]
 struct Motion {
+    prop_ticks: BTreeSet<u32>,
+    props: BTreeMap<u32, super::breakables::Frame>,
     at: BTreeMap<u32, BTreeSet<(u32, u32)>>,
     snapshots: Vec<Snapshot>,
     verify_repeats: bool,
@@ -259,6 +266,9 @@ impl Observer for Motion {
     }
     fn on_tick_end(&mut self, c: &Context) -> ObserverResult {
         let tick = c.tick();
+        if self.prop_ticks.remove(&tick) {
+            self.props.insert(tick, super::breakables::Frame::read(c)?);
+        }
         let active = |entity: u32, serial: u32| {
             c.entities().get_by_index(entity as usize).ok().filter(|x| {
                 x.index() == entity
@@ -305,7 +315,7 @@ pub(crate) fn sample(
     client: u32,
     actors: &[Selection],
 ) -> Result<Vec<Snapshot>> {
-    sample_with_history(demo, mid, client, actors, false)
+    Ok(sample_with_history(demo, mid, client, actors, false, BTreeSet::new())?.snapshots)
 }
 
 pub(crate) fn sample_with_history(
@@ -314,9 +324,11 @@ pub(crate) fn sample_with_history(
     client: u32,
     actors: &[Selection],
     verify_repeats: bool,
-) -> Result<Vec<Snapshot>> {
+    prop_ticks: BTreeSet<u32>,
+) -> Result<Samples> {
     let mut plan = Motion::select(actors)?;
     plan.verify_repeats = verify_repeats;
+    plan.prop_ticks = prop_ticks;
     let mut p = Parser::from_reader(BufReader::new(File::open(demo)?))?;
     let rules = p.register_observer::<Rules>();
     let motion = p.register_observer::<Motion>();
@@ -340,7 +352,14 @@ pub(crate) fn sample_with_history(
                 .filter(|source| play.check(source.tick).is_ok());
         }
     }
-    Ok(motion.snapshots)
+    ensure!(
+        motion.prop_ticks.is_empty(),
+        "Missing breakable sample tick"
+    );
+    Ok(Samples {
+        snapshots: motion.snapshots,
+        props: motion.props,
+    })
 }
 
 #[cfg(test)]
