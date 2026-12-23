@@ -7,9 +7,12 @@ use serde::Serialize;
 #[path = "mask.rs"]
 mod mask;
 
-pub(crate) fn supported(client: u32, library: Option<&str>) -> bool {
-    client == 6938
-        && library == Some("8f7384c82cd0a12bab92a96e3c982dcfbd84c0cc54c3a0f34780db191374fa17")
+// Clients 6938 and 6950 ship the same animation runtime. The recording reader
+// checks the recipe format on each actor before this decoder sees its bytes.
+const AG2_RUNTIME: &str = "8f7384c82cd0a12bab92a96e3c982dcfbd84c0cc54c3a0f34780db191374fa17";
+
+pub(crate) fn supported(library: Option<&str>) -> bool {
+    library == Some(AG2_RUNTIME)
 }
 
 #[derive(Serialize, Debug)]
@@ -312,8 +315,15 @@ mod tests {
             assert!(decode(&tasks, body, &slots, "actor", &anim).is_none());
         }
         assert!(decode(&tasks, &[0, 0, 0], &slots, "other", &anim).is_none());
-        assert!(!supported(6938, None));
-        assert!(!supported(6938, Some("unknown")));
+    }
+
+    #[test]
+    fn requires_the_verified_runtime_across_client_updates() {
+        assert!(supported(Some(AG2_RUNTIME)));
+        assert!(!supported(None));
+        assert!(!supported(Some(&AG2_RUNTIME[..63])));
+        let changed = format!("{}0", &AG2_RUNTIME[..63]);
+        assert!(!supported(Some(&changed)));
     }
     #[test]
     fn reach_preserves_bone_targets_and_optional_weights() {

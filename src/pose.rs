@@ -456,7 +456,7 @@ pub(crate) fn analyze(
     let library = Library::load(index)?;
     let graph_index = index.graphs()?;
     let animations = index.animation()?;
-    let supported = playback::supported(source.client, index.animation_library());
+    let supported = playback::supported(index.animation_library());
     let ids = samples.iter().map(|s| s.model).collect();
     let models = match &study.origin {
         install::Origin::Installed(game) => rig::recorded(study.home, game, index, &library, ids)?,

@@ -78,6 +78,14 @@ fn dynamic_bytes<'a>(
     Ok(bytes.into_values().collect())
 }
 
+fn check_format(algorithm: u8, version: i32) -> Result<()> {
+    ensure!(
+        (algorithm, version) == (2, 3),
+        "Unsupported animation algorithm {algorithm} and AG2 version {version}"
+    );
+    Ok(())
+}
+
 fn snapshot(x: &Entity, tick: u32, net: u32) -> Result<Snapshot> {
     let anim = |name: &str| x.get_property(&format!("{CONTROLLER}.{name}")).ok();
     let Some(&FieldValue::Unsigned8(algorithm)) = anim("m_nAnimationAlgorithm") else {
@@ -86,10 +94,7 @@ fn snapshot(x: &Entity, tick: u32, net: u32) -> Result<Snapshot> {
     let Some(&FieldValue::Signed32(version)) = anim("m_nSerializePoseRecipeVersionAG2") else {
         bail!("Missing AG2 version")
     };
-    ensure!(
-        (algorithm, version) == (2, 3),
-        "Unsupported animation algorithm {algorithm} and AG2 version {version}"
-    );
+    check_format(algorithm, version)?;
     let Some(&FieldValue::Unsigned32(slot)) = anim("m_nSerializePoseRecipeAG2ActiveSlot") else {
         bail!("Missing AG2 active slot")
     };
@@ -257,6 +262,13 @@ pub(crate) fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_recipe_formats_cannot_reach_the_decoder() {
+        assert!(check_format(2, 3).is_ok());
+        assert!(check_format(3, 3).is_err());
+        assert!(check_format(2, 4).is_err());
+    }
 
     #[test]
     fn batch_keeps_identity_and_rejects_repeated_requests() -> Result<()> {
