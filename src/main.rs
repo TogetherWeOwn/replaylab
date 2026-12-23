@@ -110,6 +110,11 @@ enum Action {
         match_id: u32,
         out: PathBuf,
     },
+    /// Find actors missed by the first camera check in a saved study with bystanders.
+    FightReview {
+        study: PathBuf,
+        out: PathBuf,
+    },
     /// Find and measure both participants in neutral counterattacks from one verified demo.
     FightStudy {
         match_id: u32,
@@ -575,6 +580,7 @@ fn main() -> Result<()> {
             serde_json::to_string(&dataset::filter(&classes, &exclude)?)?
         ),
         Action::Combat { match_id, out } => replay::combat::run(&dir, match_id, &out)?,
+        Action::FightReview { study, out } => plan::fights::review::run(&study, &out)?,
         Action::FightStudy {
             match_id,
             out,

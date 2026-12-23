@@ -1,0 +1,475 @@
+//! Compare the initial per-camera watch list against the meshes of all actors
+//! selected at the same tick. A clear map sample still has to pass peer review.
+use super::{BTreeMap, BTreeSet, FightView, Participants, install, json, pose, read, request};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+use std::path::Path;
+
+#[derive(Deserialize)]
+struct Motion {
+    schema: u32,
+    match_id: u32,
+    demo: String,
+    source: install::Source,
+    cameras: Vec<pose::Camera>,
+    snapshots: Vec<Sample>,
+    labels_produced: usize,
+}
+
+#[derive(Deserialize)]
+struct Sample {
+    tick: u32,
+    net: u32,
+    entity: u32,
+    serial: u32,
+    playback_hold: Option<String>,
+    measurement_hold: Option<String>,
+    projection_hold: Option<String>,
+    #[serde(default)]
+    projections: Vec<Projection>,
+}
+
+#[derive(Deserialize)]
+struct Projection {
+    camera: pose::Camera,
+    hold: Option<String>,
+    map_sightlines: Option<World>,
+    actor_sightlines: Option<Peers>,
+}
+
+#[derive(Deserialize)]
+struct World {
+    covered_samples: u32,
+    blocked_samples: u32,
+    uncertain_samples: u32,
+    clear_samples: u32,
+    clear_centers_xyxy_in_source: Option<[u32; 4]>,
+}
+
+#[derive(Deserialize)]
+struct Peers {
+    held_peers: usize,
+    peer_count: usize,
+    nearer_actor_samples: Option<u32>,
+    tied_samples: Option<u32>,
+    front_samples: Option<u32>,
+}
+
+impl Peers {
+    fn consistent(&self, clear: u32) -> bool {
+        match (
+            self.nearer_actor_samples,
+            self.tied_samples,
+            self.front_samples,
+        ) {
+            (None, None, None) => self.held_peers > 0,
+            (Some(near), Some(tied), Some(front)) => {
+                self.held_peers == 0
+                    && near.checked_add(tied).and_then(|n| n.checked_add(front)) == Some(clear)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn check_group(group: &[(&Sample, Option<&Projection>)]) -> Result<usize> {
+    let absent = group
+        .iter()
+        .filter(|(_, projection)| projection.is_none())
+        .count();
+    for p in group.iter().filter_map(|(_, p)| *p) {
+        let map = p.map_sightlines.as_ref().context("Missing map counts")?;
+        let peers = p
+            .actor_sightlines
+            .as_ref()
+            .context("Missing actor counts")?;
+        ensure!(
+            peers.peer_count == group.len() - 1
+                && peers.held_peers == absent
+                && peers.consistent(map.clear_samples)
+                && map
+                    .blocked_samples
+                    .checked_add(map.uncertain_samples)
+                    .and_then(|n| n.checked_add(map.clear_samples))
+                    == Some(map.covered_samples)
+                && map.clear_centers_xyxy_in_source.is_some() == (map.clear_samples != 0),
+            "Inconsistent camera or held peer counts"
+        );
+    }
+    Ok(absent)
+}
+
+impl Sample {
+    fn at(&self, camera: pose::Camera) -> Result<Option<&Projection>> {
+        ensure!(
+            self.tick == camera.tick && self.net == camera.engine,
+            "Different recording clocks"
+        );
+        let held = self.playback_hold.is_some()
+            || self.measurement_hold.is_some()
+            || self.projection_hold.is_some();
+        if held {
+            ensure!(
+                self.projections.is_empty(),
+                "Held actor contains measurements"
+            );
+            return Ok(None);
+        }
+        let mut matches = self.projections.iter().filter(|x| x.camera == camera);
+        let p = matches.next().context("Unaccounted camera")?;
+        ensure!(matches.next().is_none(), "Repeated projection");
+        match p.hold.as_deref() {
+            // An empty crop is still a known empty footprint for peer comparisons.
+            Some("no_area_in_inset") => ensure!(
+                p.map_sightlines
+                    .as_ref()
+                    .is_some_and(|m| m.covered_samples == 0),
+                "Nonempty samples outside inset"
+            ),
+            Some("near_plane_or_invalid_point") => {
+                ensure!(
+                    p.map_sightlines.is_none() && p.actor_sightlines.is_none(),
+                    "Held projection contains measurements"
+                );
+                return Ok(None);
+            }
+            Some(_) => anyhow::bail!("Unrecognized projection hold"),
+            None => (),
+        }
+        Ok(Some(p))
+    }
+}
+
+fn additions(views: &[FightView], motion: &Motion, plan: &pose::Request) -> Result<Value> {
+    let mut expected = BTreeSet::new();
+    for actor in &plan.actors {
+        for &tick in &actor.ticks {
+            expected.insert((tick, actor.entity, actor.serial));
+        }
+    }
+    let mut camera_counts = BTreeMap::new();
+    for camera in &plan.cameras {
+        *camera_counts.entry(camera.tick).or_insert(0usize) += 1;
+    }
+    let mut by_tick = BTreeMap::new();
+    for s in &motion.snapshots {
+        ensure!(
+            expected.remove(&(s.tick, s.entity, s.serial)),
+            "Unexpected or repeated actor sample"
+        );
+        ensure!(
+            s.projections.is_empty() || camera_counts.get(&s.tick) == Some(&s.projections.len()),
+            "Wrong projection count"
+        );
+        by_tick.entry(s.tick).or_insert_with(Vec::new).push(s);
+    }
+    ensure!(expected.is_empty(), "Missing actor samples");
+    let mut held_views = 0;
+    let mut extra = vec![];
+    let mut additions = 0;
+    for (index, v) in views.iter().enumerate() {
+        let group = by_tick
+            .get(&v.camera.tick)
+            .context("No actors for camera")?
+            .iter()
+            .map(|&s| Ok((s, s.at(v.camera)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let held = check_group(&group)?;
+        held_views += usize::from(held > 0);
+        let known = v.bystanders.as_ref().context("Missing watch list")?;
+        let mut found = vec![];
+        for (s, p) in group {
+            let actor = [s.entity, s.serial];
+            if actor == v.hero || actor == v.unit || known.iter().any(|b| b.actor == actor) {
+                continue;
+            }
+            let Some(p) = p else { continue };
+            let world = p.map_sightlines.as_ref().context("Missing map counts")?;
+            if world.clear_samples == 0 {
+                continue;
+            }
+            let peers = p
+                .actor_sightlines
+                .as_ref()
+                .context("Missing actor counts")?;
+            found.push(json!({
+                "actor":actor, "clear_samples":world.clear_samples,
+                "clear_centers_xyxy_in_source":world.clear_centers_xyxy_in_source,
+                "front_samples":peers.front_samples,
+            }));
+        }
+        if !found.is_empty() {
+            additions += found.len();
+            extra.push(json!({
+                "view":index, "zone":v.zone, "camera":v.camera,
+                "held_actors":held, "additional_actors":found
+            }));
+        }
+    }
+    Ok(json!({
+        "views":views.len(), "views_with_held_actors":held_views,
+        "views_with_additions":extra.len(), "additional_projections":additions,
+        "review":extra,
+        "note":"Additional actors with a clear map ray. Held actors leave front counts unknown. Clear sample centers are not boxes. Empty results cannot certify an empty scene."
+    }))
+}
+
+pub(super) fn summarize(views: &[FightView], study: &Value, dir: &Path) -> Result<Value> {
+    ensure!(
+        study["schema"] == 3
+            && study["selection"] == "pair_and_eligible_bystanders"
+            && study["labels_produced"] == 0
+            && study["views"] == views.len()
+            && !views.is_empty(),
+        "Expected an aligned fight study with bystanders"
+    );
+    let motion: Motion = read(&dir.join("motion.json"))?;
+    let plan = request(
+        motion.match_id,
+        views,
+        Participants::PairAndEligibleBystanders,
+    );
+    ensure!(
+        motion.schema == 7
+            && motion.labels_produced == 0
+            && study["match_id"] == motion.match_id
+            && study["demo"] == motion.demo
+            && study["source"] == json!(motion.source)
+            && study["counts"]["snapshots"] == motion.snapshots.len()
+            && study["cameras"] == motion.cameras.len()
+            && motion.cameras == plan.cameras
+            && read::<Value>(&dir.join("plan.json"))? == json!(plan),
+        "Study, plan and motion inputs disagree"
+    );
+    additions(views, &motion, &plan)
+}
+
+pub(crate) fn run(dir: &Path, out: &Path) -> Result<()> {
+    ensure!(!out.exists(), "Choose a new report");
+    let summary = dir.join("study.json");
+    let digest = install::sha(&summary)?;
+    let study: Value = read(&summary)?;
+    let verify = || -> Result<()> {
+        ensure!(install::sha(&summary)? == digest, "Study changed");
+        for name in ["exchanges.json", "views.json", "plan.json", "motion.json"] {
+            ensure!(
+                study["sha256"][name] == install::sha(&dir.join(name))?,
+                "Study file changed: {name}"
+            );
+        }
+        Ok(())
+    };
+    verify()?;
+    let views: Vec<FightView> = read(&dir.join("views.json"))?;
+    let review = summarize(&views, &study, dir)?;
+    if let Some(first) = study.get("cross_view") {
+        ensure!(first == &review, "Review changed");
+    }
+    let result = json!({
+        "schema":1,"match_id":study["match_id"],"demo":study["demo"],"study_sha256":digest,
+        "labels_produced":0,"cross_view":review
+    });
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut tmp, &result)?;
+    tmp.as_file().sync_all()?;
+    verify()?;
+    tmp.persist_noclobber(out)?;
+    println!(
+        "{}",
+        json!({"report":out,"views_with_additions":review["views_with_additions"],"additional_projections":review["additional_projections"]})
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Bystander;
+    use super::*;
+
+    fn view(zone: usize, actor: [u32; 2]) -> FightView {
+        FightView {
+            zone,
+            class: "neutral_plant".into(),
+            camera: pose::Camera {
+                tick: 100,
+                engine: 300,
+                pose: [zone as f64, 0., 0., 0., 90., 0.],
+            },
+            hero_shot: 90,
+            retaliation: Some(100),
+            hero: [1, 5],
+            unit: [2, 6],
+            hero_xy: [0.5, 0.5],
+            neutral_xy: [0.1, 0.3],
+            rays: [1, 1],
+            depth: 17.,
+            other_candidates: 1,
+            bystanders: Some(vec![Bystander {
+                actor,
+                class: "hero_10".into(),
+                clear: 4,
+                edge_check: false,
+                transitioning: false,
+                surface_mask: 0,
+                class_in_scope: true,
+            }]),
+        }
+    }
+
+    fn study() -> (Vec<FightView>, pose::Request, Value) {
+        let views = vec![view(0, [3, 7]), view(1, [4, 8])];
+        let plan = request(44, &views, Participants::PairAndEligibleBystanders);
+        let snapshots=plan.actors.iter().map(|actor|{
+            let projections=plan.cameras.iter().map(|cam| json!({
+                "camera":cam,"hold":null,
+                "map_sightlines":{"covered_samples":4,"blocked_samples":1,"uncertain_samples":1,
+                    "clear_samples":2,"clear_centers_xyxy_in_source":[130,74,134,74]},
+                "actor_sightlines":{"peer_count":3,"held_peers":0,"front_samples":1,"nearer_actor_samples":1,"tied_samples":0}
+            })).collect::<Vec<_>>();
+            json!({"entity":actor.entity,"serial":actor.serial,"tick":100,"net":300,"projections":projections})
+        }).collect::<Vec<_>>();
+        let motion = json!({"schema":7,"match_id":44,"demo":"demo","labels_produced":0,
+            "source":{"build":7,"client":3,"hashes":{},"revision":1},"cameras":plan.cameras,"snapshots":snapshots});
+        (views, plan, motion)
+    }
+
+    #[test]
+    fn only_adds_unlisted_actors_with_map_support() -> Result<()> {
+        let (mut views, plan, mut data) = study();
+        let check = |views: &[FightView], data: &Value| {
+            additions(views, &serde_json::from_value(data.clone())?, &plan)
+        };
+        let both = check(&views, &data)?;
+        assert_eq!(both["views_with_additions"], 2);
+        assert_eq!(both["additional_projections"], 2);
+        assert_eq!(
+            both["review"][0]["additional_actors"][0]["actor"],
+            json!([4, 8])
+        );
+        assert_eq!(
+            both["review"][1]["additional_actors"][0]["actor"],
+            json!([3, 7])
+        );
+        let p = &mut data["snapshots"][3]["projections"][0];
+        p["hold"] = json!("no_area_in_inset");
+        p["map_sightlines"] = json!({"covered_samples":0,"clear_samples":0,"blocked_samples":0,"uncertain_samples":0});
+        p["actor_sightlines"]["front_samples"] = json!(0);
+        p["actor_sightlines"]["nearer_actor_samples"] = json!(0);
+        let one = check(&views, &data)?;
+        assert_eq!(one["views_with_held_actors"], 0);
+        assert_eq!(one["additional_projections"], 1);
+        let mut candidate = view(1, [3, 9]).bystanders.unwrap().pop().unwrap();
+        candidate.transitioning = true;
+        let known = views[1].bystanders.as_mut().unwrap();
+        known.push(candidate);
+        assert_eq!(check(&views, &data)?["additional_projections"], 1);
+        views[1].bystanders.as_mut().unwrap()[1].actor = [3, 7];
+        assert_eq!(check(&views, &data)?["additional_projections"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unmeasured_peer_keeps_the_front_count_unknown() -> Result<()> {
+        let (views, plan, mut data) = study();
+        let rows = &mut data["snapshots"];
+        let camera = views[0].camera;
+        rows[0]["projections"][0] = json!({"camera":camera,"hold":"near_plane_or_invalid_point"});
+        for index in 1..=3 {
+            let p = &mut rows[index]["projections"][0];
+            p["actor_sightlines"] = json!({"peer_count":3,"held_peers":1});
+            p["measured_actor_sightlines"] = json!({"peer_count":2,"held_peers":0,"front_samples":1,"nearer_actor_samples":1,"tied_samples":0});
+        }
+        let got = additions(&views, &serde_json::from_value(data.clone())?, &plan)?;
+        assert_eq!(got["views_with_held_actors"], 1);
+        let first = &got["review"][0];
+        assert_eq!(first["held_actors"], 1);
+        assert_eq!(first["additional_actors"][0]["clear_samples"], 2);
+        assert!(first["additional_actors"][0]["front_samples"].is_null());
+        data["snapshots"][3]["projections"][0]["actor_sightlines"]["front_samples"] = json!(2);
+        assert!(additions(&views, &serde_json::from_value(data)?, &plan).is_err());
+        Ok(())
+    }
+    #[test]
+    fn rejects_drift_duplicate_rows_and_missing_or_wrong_projections() -> Result<()> {
+        let (views, plan, data) = study();
+        let rejects = |candidate: Value| -> Result<()> {
+            assert!(additions(&views, &serde_json::from_value(candidate)?, &plan).is_err());
+            Ok(())
+        };
+        let mut candidate = data.clone();
+        candidate["snapshots"][1]["net"] = json!(301);
+        rejects(candidate)?;
+        let mut candidate = data.clone();
+        candidate["snapshots"][1] = candidate["snapshots"][0].clone();
+        rejects(candidate)?;
+        let mut candidate = data.clone();
+        candidate["snapshots"].as_array_mut().unwrap().pop();
+        rejects(candidate)?;
+        let mut candidate = data.clone();
+        let p = &mut candidate["snapshots"][0]["projections"];
+        p[1] = p[0].clone();
+        rejects(candidate)?;
+        let mut candidate = data.clone();
+        candidate["snapshots"][1]["projections"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        rejects(candidate)?;
+        let mut candidate = data.clone();
+        candidate["snapshots"][3]["projections"][0]["map_sightlines"]["covered_samples"] = json!(1);
+        rejects(candidate)?;
+        let mut candidate = data.clone();
+        candidate["snapshots"][3]["projections"][0]["actor_sightlines"]["tied_samples"] = json!(2);
+        rejects(candidate)?;
+        let mut candidate = data;
+        candidate["snapshots"][0]["measurement_hold"] = json!("missing");
+        rejects(candidate)
+    }
+
+    #[test]
+    fn ties_output_to_the_whole_study_and_never_replaces_files() -> Result<()> {
+        let (views, plan, data) = study();
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let out = root.join("review.json");
+        let later = root.join("later.json");
+        let mut hashes = BTreeMap::new();
+        for (name, value) in [
+            ("plan.json", json!(plan)),
+            ("views.json", json!(views)),
+            ("exchanges.json", json!([])),
+            ("motion.json", data.clone()),
+        ] {
+            let path = root.join(name);
+            crate::write(&path, &value)?;
+            hashes.insert(name, install::sha(&path)?);
+        }
+        let mut meta = json!({"schema":3,"selection":"pair_and_eligible_bystanders",
+            "match_id":44,"demo":"demo","source":data["source"],"sha256":hashes,
+            "labels_produced":0,"views":2,"cameras":2,"counts":{"snapshots":4}});
+        let manifest = root.join("study.json");
+        crate::write(&manifest, &meta)?;
+        run(root, &out)?;
+        let first: Value = read(&out)?;
+        assert_eq!(first["study_sha256"], install::sha(&manifest)?);
+        assert_eq!(first["labels_produced"], 0);
+        assert!(run(root, &out).is_err());
+        assert_eq!(read::<Value>(&out)?, first);
+        meta["cross_view"] = first["cross_view"].clone();
+        meta["cross_view"]["additional_projections"] = json!(0);
+        std::fs::write(&manifest, serde_json::to_vec(&meta)?)?;
+        assert!(run(root, &later).is_err());
+        assert!(!later.exists());
+        meta["cross_view"] = first["cross_view"].clone();
+        std::fs::write(&manifest, serde_json::to_vec(&meta)?)?;
+        std::fs::write(root.join("exchanges.json"), "[1]")?;
+        assert!(run(root, &later).is_err());
+        assert!(!later.exists());
+        Ok(())
+    }
+}

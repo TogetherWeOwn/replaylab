@@ -5,6 +5,9 @@ use crate::replay::motion::{self, Selection, Snapshot};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "fight_review.rs"]
+pub(crate) mod review;
+
 impl Handle {
     fn resolve<'a>(&self, f: &'a Frame) -> Option<&'a Actor> {
         f.actors.iter().find(|x| {
@@ -16,7 +19,7 @@ impl Handle {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Bystander {
     actor: [u32; 2],
     class: String,
@@ -27,7 +30,13 @@ struct Bystander {
     class_in_scope: bool,
 }
 
-#[derive(Serialize)]
+impl Bystander {
+    fn eligible(&self) -> bool {
+        self.class_in_scope && !self.transitioning
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct FightView {
     zone: usize,
     class: String,
@@ -97,10 +106,7 @@ fn request(mid: u32, views: &[FightView], participants: Participants) -> pose::R
             Participants::Pair => &[][..],
             Participants::PairAndEligibleBystanders => v.bystanders.as_deref().unwrap_or_default(),
         };
-        let eligible = bystanders
-            .iter()
-            .filter(|b| b.class_in_scope && !b.transitioning)
-            .map(|b| b.actor);
+        let eligible = bystanders.iter().filter(|b| b.eligible()).map(|b| b.actor);
         [v.unit, v.hero]
             .into_iter()
             .chain(eligible)
@@ -597,6 +603,7 @@ pub(crate) fn study(
     });
     if let Some(participants) = selection {
         summary["selection"] = json!(participants);
+        summary["cross_view"] = review::summarize(&views, &summary, dir)?;
     }
     write(&dir.join("study.json"), &summary)?;
     ensure!(!out.exists(), "Study destination changed");
