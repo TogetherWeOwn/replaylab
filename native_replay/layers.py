@@ -200,6 +200,8 @@ def surface_defaults(app):
         names[idx] = stringtoken(name)
 
 
+LIGHT_MATERIAL = "materials/dev/deferred_lighting.vmat"
+FOG_MATERIAL = "materials/dev/deferred_fogging.vmat"
 NPR_MATERIAL = "materials/dev/npr_dummy.vmat"
 
 
@@ -282,16 +284,26 @@ def bind_actor_lighting(target, lighting, yaw, allocate):
         ui.from_address(target + 0x140 + i * 4).value = value
 
 
-def view_constants():
+def view_constants(fog=None, levels=0):
     buf = C.create_string_buffer(0x1300)
     # Forward materials use culling distances before evaluating fog. A zero-filled
     # disabled volume still evaluates log(0) * 0 for geometry below world height 0.
     struct.pack_into("<2f", buf, 14 * 16, 1.0, 1.0)
     struct.pack_into("<2f", buf, 16 * 16, 1.0e30, -1.0e30)
-    struct.pack_into("<4f", buf, 18 * 16, 1.0, 0.0, 0.0, 1.0)
-    struct.pack_into("<4f", buf, 19 * 16, 1.0, 0.0, 1.0, 0.0)
+    if fog:
+        require(levels > 0, "Missing sky mip levels")
+        span = fog.end - fog.start
+        struct.pack_into("<4f", buf, 18 * 16, -fog.start / span, 1 / span, fog.bias, fog.falloff)
+        struct.pack_into(
+            "<4f", buf, 19 * 16, -fog.height / fog.width, 1 / fog.width, fog.exponent, levels - 1
+        )
+        struct.pack_into("<2f", buf, 24 * 16, fog.start**2, fog.height)
+        struct.pack_into("<4f", buf, 25 * 16, 1, 1, 1, 1)
+    else:
+        struct.pack_into("<4f", buf, 18 * 16, 1.0, 0.0, 0.0, 1.0)
+        struct.pack_into("<4f", buf, 19 * 16, 1.0, 0.0, 1.0, 0.0)
+        struct.pack_into("<2f", buf, 24 * 16, 1.0e30, 1.0e30)
     struct.pack_into("<16f", buf, 20 * 16, *[float(i % 5 == 0) for i in range(16)])
-    struct.pack_into("<2f", buf, 24 * 16, 1.0e30, 1.0e30)
     struct.pack_into("<8f", buf, 26 * 16, *[1.0] * 8)
     # The forward pass only applies the material's exposure control when NPR is enabled.
     struct.pack_into("<I", buf, 42 * 16 + 12, 1)
@@ -299,7 +311,7 @@ def view_constants():
 
 
 def controls(app):
-    buf = view_constants()
+    buf = view_constants(app.fog, app.fog_levels if app.fog else 0)
     cb = app.invoke(gpu, 67, P, (I, 0), (I, C.sizeof(buf)), ptr(buf), (S, b"ReplayLab"))
     require(cb, "No constant settings")
     app.buffers.append(cb)
@@ -360,9 +372,9 @@ def variant_key(key, value):
     return x ^ (x >> 31)
 
 
-def light_settings(surface, textures, constants):
+def shader_settings(option, surface, textures):
     data = attrs()
-    option = stringtoken("D_BAKED_LIGHTING_FROM_LIGHTMAP")
+    option = stringtoken(option)
     struct.pack_into("<I", data, 0x110, option)
     struct.pack_into("<I", data, 0x140, 1)
     struct.pack_into("<Q", data, 0x388, variant_key(option, 1))
@@ -371,6 +383,11 @@ def light_settings(surface, textures, constants):
     for i, (name, handle) in enumerate(textures.items(), 1):
         struct.pack_into("<I", data, 0x180 + i * 4, stringtoken(name))
         struct.pack_into("<QiI", data, 0x1A0 + i * 16, handle, -1, 0)
+    return data
+
+
+def light_settings(surface, textures, constants):
+    data = shader_settings("D_BAKED_LIGHTING_FROM_LIGHTMAP", surface, textures)
     struct.pack_into("<I", data, 0x230, stringtoken("BakedLightingConstantBuffer_t"))
     struct.pack_into("<QiI", data, 0x240, constants, 0, 0)
     return data
@@ -378,8 +395,16 @@ def light_settings(surface, textures, constants):
 
 @contextmanager
 def lighting(app):
-    path = "materials/dev/deferred_lighting.vmat"
-    with resource(app, path) as binding, ExitStack() as assets:
+    with ExitStack() as assets:
+        def compute_material(path, mode):
+            binding = assets.enter_context(resource(app, path))
+            app.interfaces["material"] = P.from_address(binding).value
+            require(app.invoke("material", 0, S) == path.encode(), "Lighting material name")
+            key = ui(mode)
+            shader = app.invoke("material", 5, P, ptr(key))
+            require(shader, "No compute shader for " + path)
+            return shader
+
         app.lightmaps = {
             name: assets.enter_context(resource(app, f"maps/dl_midtown/lightmaps/{name}.vtex"))
             for name in LIGHTMAP_CHANNELS
@@ -391,11 +416,8 @@ def lighting(app):
             app.invoke("material", 0, S) == NPR_MATERIAL.encode(), "Actor lighting material name"
         )
         app.actor_lighting = actor_lighting(app.invoke("material", 7, P))
-        app.interfaces["material"] = P.from_address(binding).value
-        require(app.invoke("material", 0, S) == path.encode(), "Lighting material name")
-        mode = ui(stringtoken("Deferred"))
-        app.shader = app.invoke("material", 5, P, ptr(mode))
-        require(app.shader, "No compute shader")
+        app.shader = compute_material(LIGHT_MATERIAL, stringtoken("Deferred"))
+        app.fog_shader = compute_material(FOG_MATERIAL, 0)
         app.lights = []
         yield
 
@@ -456,6 +478,38 @@ def clear_color(surface, alpha):
     struct.pack_into("<H2x4f", (C.c_ubyte * 20).from_address(address), 0, 1, 0, 0, 0, alpha)
 
 
+def compute_layer(app, vp, depth, name, shader, flags, slots, option):
+    @F(None, P, P, P, P)
+    def run(obj, view, ctx, layer):
+        try:
+            require(view == app.interfaces["view"] and layer == addr, "Unexpected layer")
+
+            app.interfaces["ctx"] = ctx
+            ok = app.invoke(ms, 41, C.c_bool, (P, shader), ptr(flags), (P, ctx))
+            require(ok, name + " shader")
+            app.invoke("ctx", 100, None, (ui, vp.width), (ui, vp.height), (ui, 1))
+            app.dispatches.append(name)
+        except BaseException as exc:
+            app.dispatches.append(str(exc))
+
+    dispose = F(P, P, I)(lambda ptr, flag: ptr)
+    world = F(C.c_bool, P)(lambda ptr: False)
+    table = (P * 3)(*(C.cast(cb, P).value for cb in [run, dispose, world]))
+    obj = P(C.addressof(table))
+    app.lights.append((run, dispose, world, table, obj))
+    addr = app.invoke("view", 2, P, (S, name.encode()), ptr(vp), ptr(obj), (C.c_bool, False))
+    require(addr, "Missing shader layer")
+    light = Layer.from_address(addr)
+    light.depth = depth
+    light.flags |= 0x407804
+    light.target_settings = 1
+    light.color_count = 0
+    for i, (tag, binding, access) in enumerate(slots):
+        bind_slot(addr, i, tag, binding, access)
+    ui.from_address(addr + 0x1F0).value = option
+    I.from_address(addr + 0x220).value = 1
+
+
 def mount(app, vp, depth, angles):
     desc = (I * 5)(vp.width, vp.height, 15, 0, 0x40D)
     result = app.invoke("view", 88, u64, (S, b"HDRColor"), ptr(desc), (I, 0))
@@ -488,39 +542,25 @@ def mount(app, vp, depth, angles):
     refs = list(map(live, [*app.attachments, result, depth]))
     app.dispatches = []
 
-    @F(None, P, P, P, P)
-    def run(obj, view, ctx, layer):
-        try:
-            require(view == app.interfaces["view"] and layer == addr, "Unexpected layer")
-
-            app.interfaces["ctx"] = ctx
-            flags = light_settings(refs[4][0], app.lightmaps, app.baked)
-            ok = app.invoke(ms, 41, C.c_bool, (P, app.shader), ptr(flags), (P, ctx))
-            require(ok, "Lighting shader")
-            app.invoke("ctx", 100, None, (ui, vp.width), (ui, vp.height), (ui, 1))
-            app.dispatches.append("ok")
-        except Exception as exc:
-            app.dispatches.append(str(exc))
-
-    dispose = F(P, P, I)(lambda ptr, flag: ptr)
-    world = F(C.c_bool, P)(lambda ptr: False)
-    table = (P * 3)(*(C.cast(cb, P).value for cb in [run, dispose, world]))
-    obj = P(C.addressof(table))
-    app.lights.append((run, dispose, world, table, obj))
-    addr = app.invoke("view", 2, P, (S, b"Deferred Lighting"), ptr(vp), ptr(obj), (C.c_bool, False))
-    require(addr, "Missing shader layer")
-    light = Layer.from_address(addr)
-    light.depth = depth
-    light.flags |= 0x407804
-    light.target_settings = 1
-    light.color_count = 0
-    tokens = [0x239415FF, 0xACA19749, 0x2AB0F340, 0x1B2BA732, 0xFBB845F0, 0xBB095F48]
-
-    for i, binding in enumerate(refs):
-        bind_slot(addr, i, tokens[i], binding, 3 if i == 4 else 1)
-    ui.from_address(addr + 0x1F0).value = 0xCE93A602
-    I.from_address(addr + 0x220).value = 1
+    target_slots = [
+        (stringtoken("GBufferLight"), refs[4], 3),
+        (stringtoken("SceneDepth"), refs[5], 1),
+    ]
+    channels = [0x239415FF, 0xACA19749, 0x2AB0F340, 0x1B2BA732]
+    inputs = [(token, refs[i], 1) for i, token in enumerate(channels)]
+    flags = light_settings(refs[4][0], app.lightmaps, app.baked)
+    compute_layer(
+        app, vp, depth, "Deferred Lighting", app.shader, flags, inputs + target_slots, 0xCE93A602
+    )
     sky_layer(app, vp, angles, result, depth)
+    if app.fog:
+        flags = shader_settings(
+            "D_CUBEMAP_FOG", refs[4][0], {"CubeMapFogTexture": app.env["CubeMapFogTexture"]}
+        )
+        compute_layer(
+            app, vp, depth, "Deferred Fogging", app.fog_shader, flags, target_slots,
+            stringtoken("D_CUBEMAP_FOG"),
+        )
     # Forward materials can cover pixels outside the opaque prepass.
     # Write that depth before the rim shader reads it in the color pass.
     front = layer(app, vp, b"ActorDepth", "Forward")

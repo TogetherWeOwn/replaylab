@@ -138,7 +138,7 @@ def texture_batch(app, resources, paths):
 
 
 @contextmanager
-def load_map(app, textures, entities):
+def load_map(app, textures, entities, files):
     require(not hasattr(app, "draws"), "A fresh renderer is required")
     app.draws = MaterialDraws(app)
     resources = []
@@ -152,8 +152,10 @@ def load_map(app, textures, entities):
         require(bind and P.from_address(bind).value, "Skin material absent")
         with scene(app) as sw, midtown(app, sw):
             texture_batch(app, resources, textures)
-            with lighting(app), environment(app, entities):
+            with lighting(app), environment(app, entities, files):
                 wait_resident(app, app.lightmaps.values())
+                if app.fog:
+                    wait_resident(app, [app.env["CubeMapFogTexture"]])
                 yield
     finally:
         for cb in app.buffers:
@@ -316,7 +318,8 @@ def frame(app, row, w, h, with_color=True):
         app.invoke(ss, 25, None, (C.c_float, 1 / 64))
         require(app.invoke(ss, 26, C.c_bool), "No frame")
     app.draws.verify()
-    require(app.dispatches == ["ok"], f"Unexpected lighting dispatch {app.dispatches}")
+    passes = ["Deferred Lighting", "Deferred Fogging"] if app.fog else ["Deferred Lighting"]
+    require(app.dispatches == passes, f"Unexpected lighting dispatch {app.dispatches}")
     color = surface(app, app.hdr, w, h, 15) if with_color else None
     depth = surface(app, app.depth, w, h, 48)
     if app.backdrop_targets is not None:

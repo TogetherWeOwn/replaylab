@@ -6,6 +6,7 @@ import math
 import re
 import struct
 from contextlib import ExitStack, contextmanager
+from typing import NamedTuple
 
 from actors import resource, transform
 from engine_host import I, P, gpu, note, ptr, require, ss, u64, ui
@@ -48,6 +49,15 @@ def metadata(data):
                 "brightnessscale",
                 "tint_color",
                 "skyname",
+                "cubemapfogsource",
+                "cubemapfogskyentity",
+                "cubemapfogheightexponent",
+                "cubemapfogheightstart",
+                "cubemapfogheightwidth",
+                "cubemapfogfalloffexponent",
+                "cubemapfogenddistance",
+                "cubemapfogstartdistance",
+                "cubemapfoglodbiase",
                 "targetname",
                 "array_index",
                 "edge_fade_dists",
@@ -79,7 +89,7 @@ def metadata(data):
         for e in entities
         if (
             e.get("classname", "").strip('"')
-            in ("env_sky", "env_combined_light_probe_volume", "env_cubemap_box")
+            in ("env_sky", "env_combined_light_probe_volume", "env_cubemap_box", "env_cubemap_fog")
             and e.get("StartDisabled") == "false"
         )
     ]
@@ -104,8 +114,56 @@ def sky(app, b, row):
     return obj
 
 
+class CubeFog(NamedTuple):
+    texture: str
+    start: float
+    end: float
+    falloff: float
+    height: float
+    width: float
+    exponent: float
+    bias: float
+
+
+def cube_fog(rows, sky, files):
+    fog = [e for e in rows if e["classname"] == "env_cubemap_fog"]
+    if not fog:
+        return None
+    require(len(fog) == 1, "Multiple active fog controllers")
+    e = fog[0]
+    require(
+        e["cubemapfogsource"] == "1"
+        and e["cubemapfogskyentity"]
+        and e["cubemapfogskyentity"] == sky.get("targetname")
+        and e["angles"] == sky["angles"] == [0, 0, 0]
+        and sky["tint_color"] == [255, 255, 255]
+        and sky["brightnessscale"] == 1,
+        "Unsupported cubemap fog source",
+    )
+    refs = files[sky["skyname"] + "_c"]["references"]
+    textures = [path for path in refs if path.endswith(".vtex_c") and path in files]
+    require(len(textures) == 1, "Invalid sky texture references")
+    f = CubeFog(
+        textures[0][:-2],
+        e["cubemapfogstartdistance"],
+        e["cubemapfogenddistance"],
+        e["cubemapfogfalloffexponent"],
+        e["cubemapfogheightstart"],
+        e["cubemapfogheightwidth"],
+        e["cubemapfogheightexponent"],
+        e["cubemapfoglodbiase"],
+    )
+    require(
+        all(type(v) in (float, int) and math.isfinite(v) for v in f[1:])
+        and 0 <= f.start < f.end
+        and min(f.width, f.exponent, f.falloff) > 0,
+        "Invalid cubemap fog settings",
+    )
+    return f
+
+
 @contextmanager
-def environment(app, rows):
+def environment(app, rows, files):
     app.env = {}
     with ExitStack() as stack:
 
@@ -125,6 +183,18 @@ def environment(app, rows):
                 "Mixed probe atlases",
             )
             load(k, vols[0][k])
+        app.fog = cube_fog(rows, skys[0], files)
+        if app.fog:
+            cube = load("CubeMapFogTexture", app.fog.texture)
+            info = app.invoke(gpu, 90, P, (P, cube))
+            require(info, "Missing sky texture information")
+            w, h, depth, levels = struct.unpack("<3HB", C.string_at(info, 7))
+            require(
+                w == h and depth == 1 and 1 <= levels <= w.bit_length(),
+                "Invalid sky texture layout",
+            )
+            app.fog_levels = levels
+            note("cube_fog", levels=levels, **app.fog._asdict())
         obj = sky(app, load("sky", skys[0]["skyname"]), skys[0])
         stack.callback(app.invoke, ss, 16, None, (P, obj))
         # Direct illumination is already present in the map's baked textures.

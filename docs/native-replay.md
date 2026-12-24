@@ -120,6 +120,10 @@ python -B -m unittest discover -s native_replay -p test_render.py
 
 The comparison checks the original files, camera identities, color and depth surfaces, both owner masks and hold reasons. It reports pass counts separately. Different pass counts are expected. Any pixel disagreement needs investigation.
 
+### Check the map lighting
+
+The renderer gets the active cubemap fog controller from Midtown. When it points to the sky entity, ReplayLab follows the sky material's verified texture reference and reads the mip count from the GPU. The original fog shader runs after the main lighting and sky passes. A scene with no active cubemap controller skips the pass. A conflicting controller, unsupported sky transform or invalid distance range stops rendering. Volumetric fog and effects from abilities are separate.
+
 ### Check the depth at doorways
 
 Some Midtown arches use a core black material that compares depth in the opposite direction from the rest of the map. ReplayLab asks the engine to draw that material into two extra surfaces once per camera. One carries the distance to the camera in 32-bit floats. The other carries the original color. ReplayLab converts distance to projected depth and keeps the nearest surface before calculating ownership. Disagreement between the material's coverage and its distance samples fails the frame.

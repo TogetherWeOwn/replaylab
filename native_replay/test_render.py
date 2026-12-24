@@ -12,9 +12,10 @@ from unittest.mock import patch
 
 from actors import mesh_groups
 from engine_host import validate_game
-from environment import metadata
+from environment import cube_fog, metadata
 from layers import (
     BLACK_MATERIAL,
+    FOG_MATERIAL,
     FORWARD_ONLY,
     LEGACY_BLACK,
     LIGHTMAP_CHANNELS,
@@ -27,6 +28,7 @@ from layers import (
     bind_actor_lighting,
     light_settings,
     projection_parameters,
+    shader_settings,
     stringtoken,
     vector_slots,
     view_constants,
@@ -265,6 +267,51 @@ class EngineTests(unittest.TestCase):
             self.assertFalse(23530268 > distance and z < height)
             self.assertFalse(278763 > cube_distance or z > cube_height)
         self.assertEqual(struct.unpack_from("<2f", buf, 224), (1.0, 1.0))
+
+    def test_cube_fog_uses_the_active_sky_and_authored_distances(self):
+        sky = dict(
+            classname="env_sky", skyname="sky.vmat", targetname="winter",
+            angles=[0, 0, 0], tint_color=[255] * 3, brightnessscale=1,
+        )
+        fields = dict(
+            source="1", skyentity="winter", startdistance=1000, enddistance=26000,
+            falloffexponent=1, heightstart=240, heightwidth=480, heightexponent=0.5,
+            lodbiase=1, texture="inactive.vtex",
+        )
+        entries = {"sky.vmat_c": {"references": ["new_sky.vtex_c"]}, "new_sky.vtex_c": {}}
+        text = '====0====\nclassname "env_cubemap_fog"\nStartDisabled false\nangles [0,0,0]\n'
+        text += "".join(f"cubemapfog{k} {json.dumps(v)}\n" for k, v in fields.items())
+        rows = metadata(text)
+        fog = cube_fog(rows, sky, entries)
+        self.assertEqual(fog.texture, "new_sky.vtex")
+        buf = view_constants(fog, 9)
+        start, scale, bias, power = struct.unpack_from("<4f", buf, 18 * 16)
+        self.assertAlmostEqual(start + scale * 1000, 0)
+        self.assertAlmostEqual(start + scale * 26000, 1)
+        self.assertEqual((bias, power), (1, 1))
+        self.assertEqual(struct.unpack_from("<4f", buf, 19 * 16)[2:], (0.5, 8))
+        self.assertEqual(struct.unpack_from("<2f", buf, 24 * 16), (1000000, 240))
+        self.assertEqual(struct.unpack_from("<4f", buf, 25 * 16), (1,) * 4)
+        self.assertIsNone(cube_fog([], sky, entries))
+        for key, value in (
+            ("source", "2"), ("skyentity", "summer"), ("heightwidth", 0),
+            ("heightexponent", float("nan")), ("enddistance", 1000),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                cube_fog([{**rows[0], "cubemapfog" + key: value}], sky, entries)
+        with self.assertRaises(ValueError):
+            cube_fog(rows, sky, {"sky.vmat_c": entries["sky.vmat_c"]})
+        with self.assertRaises(ValueError):
+            cube_fog(rows + rows, sky, entries)
+        with self.assertRaises(ValueError):
+            view_constants(fog, 0)
+
+    def test_cube_fog_dispatch_writes_to_the_lit_buffer(self):
+        params = shader_settings("D_CUBEMAP_FOG", 211, {"CubeMapFogTexture": 601})
+        self.assertEqual(struct.unpack_from("<I", params, 0x110), (stringtoken("D_CUBEMAP_FOG"),))
+        self.assertEqual(struct.unpack_from("<I", params, 0x180), (0xFBB845F0,))
+        self.assertEqual(struct.unpack_from("<Q", params, 0x1A0), (211,))
+        self.assertEqual(struct.unpack_from("<Q", params, 0x1B0), (601,))
 
     def test_channel_hashes_locate_alpha_only_changes(self):
         hdr = struct.pack("<8H", 1, 2, 3, 4, 5, 6, 7, 8)
@@ -511,6 +558,7 @@ class EngineTests(unittest.TestCase):
                 + line("map", "sky.vtex")
                 + line("base", "materials/dev/deferred_lighting.vmat")
                 + line("base", NPR_MATERIAL)
+                + line("base", FOG_MATERIAL)
                 + line("base", "models/crate.vmdl", "models/crate.vtex")
                 + line("base", "models/crate.vtex")
                 + line("base", "actors/a.vmdl", "actors/a.vmat")
@@ -527,6 +575,7 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(files, ["models/crate.vtex_c", "sky.vtex_c"])
             self.assertEqual(missing, ["actors/missing.vtex_c"])
             self.assertEqual(extra["actors/a.vmdl_c"], (47, 28))
+            self.assertEqual(extra[FOG_MATERIAL + "_c"], (47, 28))
 
     def test_mount_proof_checks_map_sha_and_extra_crc(self):
         import hashlib

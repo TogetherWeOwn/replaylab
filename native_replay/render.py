@@ -11,7 +11,7 @@ from pathlib import Path
 from actors import hide
 from engine_host import engine, load_hash, note, require, sha
 from environment import metadata
-from layers import LIGHTMAP_CHANNELS, NPR_MATERIAL
+from layers import FOG_MATERIAL, LIGHT_MATERIAL, LIGHTMAP_CHANNELS, NPR_MATERIAL
 from scene import ReadbackError, at_tick, frame, load_map, update
 
 
@@ -38,7 +38,7 @@ def material_textures(path, motion, world, actors, sky, props=()):
     assets = {motion["assets"][r["assets"]]["model"] for r in actors}
     assets.update(props)
     pending = [v + "_c" for v in assets]
-    pending.extend([sky + "_c", "materials/dev/deferred_lighting.vmat_c", NPR_MATERIAL + "_c"])
+    pending.extend(m + "_c" for m in (sky, LIGHT_MATERIAL, FOG_MATERIAL, NPR_MATERIAL))
     missing = set()
     found = set()
     textures = {k for k in world["world"]["files"] if k.endswith(".vtex_c")}
@@ -444,7 +444,7 @@ def run(root, target, begin, end):
             ),
             "Missing verified lightmap",
         )
-        with load_map(app, files, entities):
+        with load_map(app, files, entities, world["world"]["files"]):
             report["lightmaps"] = sorted(app.lightmaps)
             for item in job["rows"][begin:end]:
                 row = item["view"]
