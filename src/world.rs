@@ -45,19 +45,21 @@ struct World {
     sha256_files: Option<String>,
 }
 
-fn select(rows: impl Iterator<Item = Result<Row>>) -> Result<World> {
+type Sources = BTreeMap<String, BTreeMap<usize, Resource>>;
+
+fn sources(rows: impl Iterator<Item = Result<Row>>, include_map: bool) -> Result<Sources> {
     let mut available = BTreeMap::new();
-    let mut pending = BTreeSet::new();
     for row in rows {
         let row = row?;
         let Some(rank) = PACKAGES.iter().position(|p| *p == row.package) else {
             continue;
         };
+        if rank == 0 && !include_map {
+            continue;
+        }
         let Some(links) = row.resource else { continue };
         let name = row.entry.path.to_ascii_lowercase();
-        if rank == 0 {
-            pending.insert(name.clone());
-        }
+
         let record = Resource {
             package: PACKAGES[rank],
             entry: row.entry,
@@ -75,6 +77,15 @@ fn select(rows: impl Iterator<Item = Result<Row>>) -> Result<World> {
             row.package
         );
     }
+    Ok(available)
+}
+
+fn mounted_map(mut available: Sources) -> Result<World> {
+    let mut pending = available
+        .iter()
+        .filter(|(_, r)| r.contains_key(&0))
+        .map(|(name, _)| name.clone())
+        .collect::<BTreeSet<_>>();
     ensure!(!pending.is_empty(), "No compiled Midtown resources");
     let mut world = World::default();
     while let Some(key) = pending.pop_first() {
@@ -139,10 +150,22 @@ fn verify(world: &mut World, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_world(index: &content::Index) -> Result<World> {
+fn load(index: &content::Index, include_map: bool) -> Result<Sources> {
     let path = index.dir.join("entries.jsonl");
     let lines = BufReader::new(File::open(&path)?).lines();
-    let world = select(lines.map(|line| Ok(serde_json::from_str(&line?)?)))?;
+    let graph = sources(
+        lines.map(|line| Ok(serde_json::from_str(&line?)?)),
+        include_map,
+    )?;
+    ensure!(
+        install::sha(&path)? == index.summary.ledger_sha256,
+        "Package ledger changed"
+    );
+    Ok(graph)
+}
+
+fn read_world(index: &content::Index) -> Result<World> {
+    let world = mounted_map(load(index, true)?)?;
     for name in [
         "maps/dl_midtown.vmap_c",
         "maps/dl_midtown/world.vrman_c",
@@ -157,11 +180,18 @@ fn read_world(index: &content::Index) -> Result<World> {
             "Missing Midtown input {name}"
         );
     }
-    ensure!(
-        install::sha(&path)? == index.summary.ledger_sha256,
-        "Package ledger changed"
-    );
     Ok(world)
+}
+
+impl Resource {
+    fn same_input(&self, other: &Self) -> bool {
+        self.package == other.package
+            && self.entry.path == other.entry.path
+            && self.entry.size == other.entry.size
+            && self.entry.preload == other.entry.preload
+            && self.entry.crc32 == other.entry.crc32
+            && self.references == other.references
+    }
 }
 
 impl World {
@@ -169,17 +199,61 @@ impl World {
         self.unresolved == other.unresolved
             && self.shadowed == other.shadowed
             && self.files.len() == other.files.len()
-            && self.files.iter().all(|(name, a)| {
-                other.files.get(name).is_some_and(|b| {
-                    a.package == b.package
-                        && a.entry.path == b.entry.path
-                        && a.entry.size == b.entry.size
-                        && a.entry.preload == b.entry.preload
-                        && a.entry.crc32 == b.entry.crc32
-                        && a.references == b.references
-                })
-            })
+            && self
+                .files
+                .iter()
+                .all(|(name, a)| other.files.get(name).is_some_and(|b| a.same_input(b)))
     }
+}
+
+// An actor export runs without a map mount. Check every possible package
+// provider, including shadowed materials, and follow cycles only once.
+fn same_model(previous: &Sources, current: &Sources, key: &str) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![key];
+    while let Some(name) = pending.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        match (previous.get(name), current.get(name)) {
+            (None, None) if name != key => continue,
+            (Some(old), Some(new)) if old.len() == new.len() => {
+                for (rank, a) in old {
+                    if !new.get(rank).is_some_and(|b| a.same_input(b)) {
+                        return false;
+                    }
+                    pending.extend(a.references.iter().map(String::as_str));
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub(crate) fn unchanged_models(
+    before: &content::Index,
+    after: &content::Index,
+    names: &BTreeSet<&String>,
+) -> Result<BTreeSet<String>> {
+    ensure!(
+        before.same_search_paths(after),
+        "Resource search paths changed"
+    );
+    let previous = load(before, false)?;
+    let current = load(after, false)?;
+    Ok(names
+        .iter()
+        .copied()
+        .filter(|name| {
+            same_model(
+                &previous,
+                &current,
+                &format!("{}_c", name.to_ascii_lowercase()),
+            )
+        })
+        .cloned()
+        .collect())
 }
 
 pub(crate) fn same_map(
@@ -232,6 +306,10 @@ pub(crate) fn write(study: &install::Study<'_>, out: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn select(rows: impl Iterator<Item = Result<Row>>) -> Result<World> {
+        mounted_map(sources(rows, true)?)
+    }
     fn row(pkg: usize, name: &str, links: &[&str]) -> Result<Row> {
         Ok(Row {
             package: PACKAGES[pkg].to_string(),
@@ -306,6 +384,49 @@ mod tests {
         let mut link = scene()?;
         link.files.get_mut("material_c").unwrap().references.clear();
         assert!(!before.same_assets(&link));
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_models_require_matching_direct_and_fallback_inputs() -> Result<()> {
+        let model_sources = || {
+            sources(
+                [
+                    row(1, "a", &["tex", "missing"]),
+                    row(1, "b", &["mesh"]),
+                    row(1, "mesh", &["b"]),
+                    row(1, "tex", &["mat"]),
+                    row(0, "mat", &["map_only"]),
+                    row(1, "mat", &["a"]),
+                    row(2, "mat", &["alt"]),
+                    row(2, "alt", &[]),
+                ]
+                .into_iter(),
+                false,
+            )
+        };
+        let before = model_sources()?;
+        let mut current = model_sources()?;
+        assert_eq!(current["mat_c"].len(), 2);
+        assert!(same_model(&before, &current, "a_c"));
+        assert!(!same_model(&before, &current, "missing_c"));
+        let asset = current.get_mut("alt_c").unwrap().get_mut(&2).unwrap();
+        asset.entry.offset = 5;
+        assert!(same_model(&before, &current, "a_c"));
+        current
+            .get_mut("alt_c")
+            .unwrap()
+            .get_mut(&2)
+            .unwrap()
+            .entry
+            .crc32 = 1;
+        assert!(!same_model(&before, &current, "a_c"));
+        assert!(same_model(&before, &current, "b_c"));
+        let mut current = model_sources()?;
+        let extra = current.remove("mesh_c").unwrap();
+        current.insert("missing_c".into(), extra);
+        assert!(!same_model(&before, &current, "a_c"));
+        assert!(!same_model(&before, &current, "b_c"));
         Ok(())
     }
 

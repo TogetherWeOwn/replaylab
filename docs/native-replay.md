@@ -6,7 +6,7 @@ Use `engine-batch` to prepare a small dataset review from completed matches. Use
 
 * Windows x64, Python 3.11 or later on PATH, and a Direct3D 11 adapter with 32-bit floating depth and stencil. The host prefers an NVIDIA adapter when the engine lists one. The installed library enumerates only adapters with a connected output. The selected adapter appears in `render.json`.
 * An unmodified local Deadlock installation, the configured Source 2 Viewer extractor and a verified recording of the same build.
-* A recognized set of engine library fingerprints. The renderer was checked on clients 6954 and 6956. The current profile covers the same 12 installed library digests on both clients. Asset changes can be handled without a new profile when the libraries are unchanged. A different binary layout stops the host. Do not copy a new file hash into a profile as a substitute for checking its interfaces and layouts.
+* A recognized set of engine library fingerprints. The renderer was checked on clients 6954, 6956 and 6957. The current profile covers the same 12 installed library digests on all three clients. Asset changes can be handled without a new profile when the libraries are unchanged. A different binary layout stops the host. Do not copy a new file hash into a profile as a substitute for checking its interfaces and layouts.
 
 ## Run a batch
 

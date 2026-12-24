@@ -417,6 +417,17 @@ fn compatible_export(before: &Source, after: &Source) -> bool {
         })
 }
 
+pub(crate) fn previous_inventory(home: &Path, source: &Source) -> Result<content::Prepared> {
+    let dir = pointed_dir(home)?;
+    let prior: Source = read(&dir.join("complete.json"))?;
+    ensure!(
+        compatible_export(&prior, source),
+        "No compatible previous export"
+    );
+    valid(&dir, &prior)?;
+    content::prepared(home, &prior)
+}
+
 fn recover_export(home: &Path, source: &Source, game: &Path) -> Result<tempfile::TempDir> {
     let prior = pointed_dir(home)?;
     let manifest: Manifest = read(&prior.join("manifest.json"))?;

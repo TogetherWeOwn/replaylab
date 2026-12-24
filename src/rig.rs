@@ -290,6 +290,53 @@ fn validated(dir: &Path, asset: &Asset, key: &str) -> Result<Model> {
     Ok(model)
 }
 
+fn copy_export(root: &Path, previous: &Path, asset: &Asset) -> Result<()> {
+    let key = format!("{:016x}", resource::id(&asset.name));
+    let old = previous.join(&key);
+    let model = validated(&old, asset, &key)?;
+    let tmp = tempfile::Builder::new().prefix("copy-").tempdir_in(root)?;
+    let data = tmp.path().join("data");
+    for name in model.hashes.keys() {
+        let target = data.join(name);
+        fs::create_dir_all(target.parent().context("Missing rig output directory")?)?;
+        fs::copy(old.join("data").join(name), target)?;
+    }
+    fs::copy(old.join("model.json"), tmp.path().join("model.json"))?;
+    ensure!(
+        install::sha(&tmp.path().join("model.json"))? == receipt(&old, &key)?.2,
+        "Model record changed during copy"
+    );
+    write(&tmp.path().join("seal.json"), &receipt(tmp.path(), &key)?)?;
+    validated(tmp.path(), asset, &key)?;
+    fs::rename(tmp.path(), root.join(&key))?;
+    Ok(())
+}
+
+fn carry_over(
+    home: &Path,
+    index: &content::Index,
+    root: &Path,
+    names: &Set<&String>,
+    library: &Library,
+) -> Result<usize> {
+    let prior = install::previous_inventory(home, &index.summary.source)?;
+    let actors = Prepared::open(home, &prior.index)?;
+    let unchanged = crate::world::unchanged_models(&prior.index, index, names)?;
+    let mut copied = 0;
+    for name in unchanged {
+        let id = resource::id(&name);
+        if root.join(format!("{id:016x}")).exists() {
+            continue;
+        }
+        let asset = library.asset(id, ".vmdl")?;
+        ensure!(asset.name == name, "Model name differs from VDATA");
+        if copy_export(root, &actors.root, asset).is_ok() {
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
 fn prepare_one(
     root: &Path,
     game: &Path,
@@ -380,6 +427,11 @@ pub(crate) fn prepare(
         .flatten()
         .collect::<Set<_>>();
     let tool = install::vrf()?;
+    if let Ok(copied) = carry_over(home, &index, &root, &names, &library)
+        && copied > 0
+    {
+        eprintln!("Verified and copied {copied} unchanged model exports from the previous build");
+    }
     for (n, name) in names.iter().enumerate() {
         let asset = library.asset(resource::id(name), ".vmdl")?;
         ensure!(&asset.name == *name, "Model name differs from VDATA");
@@ -589,7 +641,22 @@ fn prepared_actors_require_the_selected_ledger_and_never_repair_models() -> Resu
     write(&dir.join("seal.json"), &receipt(&dir, &key)?)?;
     let models = load()?;
     actors.check(&models)?;
+    let next = home.join("next");
+    let asset = library.asset(id, ".vmdl")?;
+    fs::create_dir(&next)?;
+    copy_export(&next, &root, asset)?;
+    let copy = next.join(&key);
+    let old_seal = read::<(String, String, String)>(&dir.join("seal.json"))?;
+    let new_seal = read::<(String, String, String)>(&copy.join("seal.json"))?;
+    assert_ne!(old_seal.0, new_seal.0);
+    assert_eq!(old_seal.2, new_seal.2);
     fs::write(&glb, b"damaged")?;
+    validated(&copy, asset, &key)?;
+    assert_eq!(fs::read(copy.join("data/test.glb"))?, b"sealed");
+    let newer = home.join("newer");
+    fs::create_dir(&newer)?;
+    assert!(copy_export(&newer, &root, asset).is_err());
+    assert!(!newer.join(&key).exists());
     assert!(actors.check(&models).is_err());
     assert!(load().is_err());
     assert_eq!(fs::read(&glb)?, b"damaged");
