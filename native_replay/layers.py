@@ -170,17 +170,30 @@ def prepass(app, vp, depth):
 
 
 def world_surface(app, vp, depth, name, handles):
-    render = layer(app, vp, name, "Deferred")
-    render.depth = depth
+    def deferred(title):
+        result = layer(app, vp, title, "Deferred")
+        result.depth = depth
+        result.color_count = len(handles)
+        for i, handle in enumerate(handles):
+            result.colors[i] = handle
+        result.target_settings = 0x100
+        return result
+
+    render = deferred(name)
     render.flags |= 0x401000
-    render.color_count = len(handles)
     render.clear = (1 << render.color_count) - 1
-    for i, handle in enumerate(handles):
-        render.colors[i] = handle
-    render.target_settings = 0x100
     render.include |= 1
     render.exclude_draw |= LEGACY_BLACK
     render.exclude |= 0x100
+
+    # Static markings use the same targets, without clearing the opaque surface.
+    overlay = deferred(b"Static World Overlays")
+    overlay.flags |= 0x400001
+    overlay.include |= 8
+    overlay.require_draw |= 0x10
+    overlay.exclude_draw |= 4
+    app.interfaces["light"] = C.addressof(overlay)
+    app.invoke("light", 6, None, ptr(overlay))
 
 
 def surface_defaults(app):

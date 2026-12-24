@@ -24,6 +24,7 @@ from layers import (
     LIGHTMAP_CHANNELS,
     NPR_MATERIAL,
     ActorLighting,
+    Layer,
     MaterialBool,
     MaterialDraws,
     actor_lighting,
@@ -35,6 +36,7 @@ from layers import (
     stringtoken,
     vector_slots,
     view_constants,
+    world_surface,
 )
 from perspective import camera, dot, snow_camera
 from render import (
@@ -55,6 +57,20 @@ from scene import surface as read_surface
 
 
 class EngineTests(unittest.TestCase):
+    def test_deferred_markings_keep_the_opaque_color_and_depth(self):
+        for handles in ([10], [10, 11, 12, 13]):
+            city, markings = Layer(), Layer()
+            app = SimpleNamespace(interfaces={}, invoke=lambda *args: None)
+            with patch("layers.layer", side_effect=[city, markings]):
+                world_surface(app, None, 7, b"Surface", handles)
+            self.assertEqual(city.clear, (1 << len(handles)) - 1)
+            self.assertEqual(markings.clear, 0)
+            for draw in (city, markings):
+                self.assertEqual(draw.depth, 7)
+                self.assertEqual(draw.colors[: draw.color_count], handles)
+            self.assertEqual(markings.include & city.include, 0)
+            self.assertTrue(markings.require_draw & 0x10)
+
     def test_snow_follows_the_mounted_winter_sky(self):
         for name in ("dl_midtown_winter_01", "dl_midtown_winter_12"):
             self.assertEqual(snow_material(f"materials/skybox/{name}.vmat"), SNOW_MATERIAL)

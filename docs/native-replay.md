@@ -126,6 +126,10 @@ The comparison checks the original files, camera identities, color and depth sur
 
 The renderer gets the active cubemap fog controller from Midtown. When it points to the sky entity, ReplayLab follows the sky material's verified texture reference and reads the mip count from the GPU. The original fog shader runs after the main lighting and sky passes. A scene with no active cubemap controller skips the pass. A conflicting controller, unsupported sky transform or invalid distance range stops rendering. Volumetric fog and effects from abilities are separate.
 
+### Check painted surfaces
+
+The renderer draws static overlays after opaque geometry and before the map lighting. The overlay layer uses the same depth and color buffers without clearing them. It also runs on the separate normals used for snow. In a saved Midtown camera the layer restored a ritual circle on the floor above the tile mesh. Temporary ability effects and weapon flashes need their own replay state.
+
 ### Check snow cover
 
 ReplayLab uses the installed `citadel_snow` material when the active sky is a numbered Midtown winter sky. This is a seasonal cue from the mounted map. It cannot reconstruct local overrides. Other skies skip this pass. The host checks the snow material and its textures with the other mounted dependencies.
