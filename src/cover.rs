@@ -244,7 +244,7 @@ impl Scene {
         library: &Library,
     ) -> Result<Self> {
         let mut scene = Self {
-            note: "Standard CCitadel_BreakableProp only. Counts are before actor occlusion. Skinned models use their bind pose. Surfaces are double-sided and opaque. A missing hit cannot establish visibility.",
+            note: "Standard breakables and, for native studies, active Sinner's Sacrifice vaults. Counts are before actor occlusion. Skinned models use their bind pose. Surfaces are double-sided and opaque. A missing hit cannot establish visibility.",
             frames,
             models: Vec::new(),
             geometry: Map::new(),
@@ -372,6 +372,7 @@ mod tests {
     }
     fn instance(x: f32) -> Instance {
         Instance {
+            kind: Default::default(),
             entity: 14,
             serial: 82,
             subclass: 10,

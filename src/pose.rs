@@ -501,7 +501,10 @@ pub(crate) fn analyze(
         &request.actors,
         request.verify_repeats,
         request.verify_idle,
-        prop_ticks,
+        crate::replay::breakables::Selection {
+            ticks: prop_ticks,
+            include_vaults: request.frame == StudyFrame::Native,
+        },
     )?;
     for (i, camera) in request.cameras.iter().enumerate() {
         camera.check(&samples)?;

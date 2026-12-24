@@ -287,9 +287,13 @@ def breakables(motion, row, actors):
     used = {actor["entity"] for actor in actors}
     props = []
     skinned = 0
+    vaults = 0
     for p in frame["active"]:
         require(p["entity"] > 0 and p["entity"] not in used, "Duplicate breakable entity")
         used.add(p["entity"])
+        kind = p.get("kind", "standard")
+        require(kind in ("standard", "vault"), "Unknown prop class")
+        vaults += int(kind == "vault")
         key = (p["model"], p["mesh_mask"])
         require(key in models, "Unknown breakable model or mesh group")
         model = models[key]
@@ -299,6 +303,7 @@ def breakables(motion, row, actors):
     return props, dict(
         engine=frame["engine"],
         active=len(props),
+        vaults=vaults,
         held=len(frame["held"]),
         inactive=frame["inactive"],
         other_subclasses=frame["other_subclasses"],

@@ -97,6 +97,8 @@ struct RenderInfo {
 #[derive(Serialize, Deserialize)]
 struct Breakables {
     engine: u32,
+    #[serde(default)]
+    vaults: usize,
     active: usize,
     inactive: usize,
     held: usize,
@@ -172,7 +174,8 @@ impl Rendered {
     pub(crate) fn check_clock(&self, view: &Value) -> Result<()> {
         ensure!(
             view["engine"] == self.breakables.engine
-                && self.breakables.bind_pose <= self.breakables.active,
+                && self.breakables.bind_pose <= self.breakables.active
+                && self.breakables.vaults <= self.breakables.active,
             "Inconsistent breakable evidence"
         );
         Ok(())
@@ -932,7 +935,7 @@ impl Options {
             "adapter":result.adapter,"lightmaps":result.lightmaps,
             "mounted":result.mounted,"requested_textures":result.requested_textures,"unresolved_textures_or_models":result.unresolved,
             "unresolved_world_references":result.world_unresolved,"unresolved_material_inputs":result.world_material_gaps,
-            "frames":frames,"scope":"Selected actors, Midtown and active standard breakables. Skinned breakables use bind pose. No HUD or client. Effects, other props, lighting and materials require review."});
+            "frames":frames,"scope":"Selected actors, Midtown, standard breakables and recorded vaults. Skinned scenery uses bind pose. No HUD or client. Effects, other props, lighting and materials require review."});
         write(&stage.path().join("render.json"), &summary)?;
         fs::rename(stage.path(), &self.out)?;
         println!(

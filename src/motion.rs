@@ -260,7 +260,7 @@ pub(crate) struct Samples {
 
 #[derive(Default)]
 struct Motion {
-    prop_ticks: BTreeSet<u32>,
+    prop_selection: super::breakables::Selection,
     props: BTreeMap<u32, super::breakables::Frame>,
     at: BTreeMap<u32, BTreeSet<(u32, u32)>>,
     snapshots: Vec<Snapshot>,
@@ -308,8 +308,11 @@ impl Observer for Motion {
         if let Some(history) = &mut self.idle {
             history.advance(c);
         }
-        if self.prop_ticks.remove(&tick) {
-            self.props.insert(tick, super::breakables::Frame::read(c)?);
+        if self.prop_selection.ticks.remove(&tick) {
+            self.props.insert(
+                tick,
+                super::breakables::Frame::read(c, self.prop_selection.include_vaults)?,
+            );
         }
         let active = |entity: u32, serial: u32| {
             c.entities().get_by_index(entity as usize).ok().filter(|x| {
@@ -360,7 +363,7 @@ pub(crate) fn sample(
     client: u32,
     actors: &[Selection],
 ) -> Result<Vec<Snapshot>> {
-    Ok(sample_with_history(demo, mid, client, actors, false, false, BTreeSet::new())?.snapshots)
+    Ok(sample_with_history(demo, mid, client, actors, false, false, Default::default())?.snapshots)
 }
 
 pub(crate) fn sample_with_history(
@@ -370,12 +373,12 @@ pub(crate) fn sample_with_history(
     actors: &[Selection],
     verify_repeats: bool,
     verify_idle: bool,
-    prop_ticks: BTreeSet<u32>,
+    prop_selection: super::breakables::Selection,
 ) -> Result<Samples> {
     let mut plan = Motion::select(actors)?;
     plan.verify_repeats = verify_repeats;
     plan.idle = verify_idle.then(|| idle::History::new(actors, verify_repeats));
-    plan.prop_ticks = prop_ticks;
+    plan.prop_selection = prop_selection;
     let mut p = Parser::from_reader(BufReader::new(File::open(demo)?))?;
     let rules = p.register_observer::<Rules>();
     let motion = p.add_observer(plan);
@@ -400,7 +403,7 @@ pub(crate) fn sample_with_history(
         }
     }
     ensure!(
-        motion.prop_ticks.is_empty(),
+        motion.prop_selection.ticks.is_empty(),
         "Missing breakable sample tick"
     );
     Ok(Samples {
