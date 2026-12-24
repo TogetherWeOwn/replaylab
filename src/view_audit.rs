@@ -4,6 +4,19 @@ use super::{BTreeMap, BTreeSet, Motion, Path, Sample, check_group, install, json
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
+#[path = "alternate.rs"]
+mod alternate;
+
+type Actor = [u32; 2];
+
+#[derive(Clone, Copy, Serialize)]
+struct Support {
+    actor: Actor,
+    samples: u32,
+    uncertain: u32,
+    clipped: bool,
+}
+
 #[derive(Serialize)]
 struct Review {
     entity: u32,
@@ -51,6 +64,8 @@ struct View {
     tied_samples: u64,
     intercepted_front_samples: u64,
     review: Vec<Review>,
+    #[serde(skip)]
+    front: Vec<Support>,
 }
 
 #[derive(Default, Serialize)]
@@ -171,7 +186,14 @@ fn describe(motion: &Motion, index: usize, samples: &[&Sample]) -> Result<View> 
             .as_ref()
             .context("Missing breakable counts")?;
         view.intercepted_front_samples += u64::from(hits.intercepted_front_samples);
-        view.with_front_samples += usize::from(hits.remaining_front_samples > 0);
+        if hits.remaining_front_samples > 0 {
+            view.front.push(Support {
+                actor: [sample.entity, sample.serial],
+                samples: hits.remaining_front_samples,
+                uncertain: map.uncertain_samples,
+                clipped: p.unbounded_xyxy != p.inset_xyxy_in_source,
+            });
+        }
         view.front_samples += u64::from(hits.remaining_front_samples);
         view.blocked_samples += u64::from(map.blocked_samples);
         view.uncertain_samples += u64::from(map.uncertain_samples);
@@ -194,6 +216,7 @@ fn describe(motion: &Motion, index: usize, samples: &[&Sample]) -> Result<View> 
             view.review.push(review(evidence));
         }
     }
+    view.with_front_samples = view.front.len();
     ensure!(
         view.review.len() + view.with_front_samples + view.outside == view.selected,
         "Unaccounted actor in camera {index}"
@@ -262,18 +285,24 @@ fn audit(motion: &Motion) -> Result<(Totals, Vec<View>)> {
     Ok((totals, views))
 }
 
-pub(crate) fn run(input: &Path, out: &Path) -> Result<()> {
+pub(crate) fn run(input: &Path, out: &Path, study: Option<&Path>) -> Result<()> {
     ensure!(!out.exists(), "Choose a new report");
     let digest = install::sha(input)?;
     let motion: Motion = read(input)?;
     let (totals, views) = audit(&motion)?;
-    let result = json!({
+    let mut result = json!({
         "schema":1,"motion_sha256":digest,"match_id":motion.match_id,
         "demo":motion.demo,"client":motion.source.client,"build":motion.source.build,
         "totals":totals,"views":views,"labels_produced":0,
         "note":"Review only. Zero front samples cannot establish an empty scene. Counts refer to selected actors. Missing projections, uncertain surfaces and untested objects can hide targets.",
         "surface_bits":{"2":"cosmic_veil","4":"cosmic_veil_doublesided","8":"dynamic_or_interactive","16":"cutout","32":"glass_refraction_or_water","64":"blended_effect_or_detail","128":"unnamed"}
     });
+    if let Some(dir) = study {
+        let (source, choices) = alternate::compare(input, dir, &motion, &views)?;
+        result["schema"] = json!(2);
+        result["study_sha256"] = json!(source);
+        result["alternates"] = choices;
+    }
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -501,13 +530,15 @@ mod tests {
         let source = d.path().join("motion.json");
         let out = d.path().join("review.json");
         std::fs::write(&source, serde_json::to_vec(&input())?)?;
-        run(&source, &out)?;
+        run(&source, &out, None)?;
         let report: Value = read(&out)?;
+        assert_eq!(report["schema"], 1);
+        assert!(report.get("alternates").is_none());
         assert_eq!(report["motion_sha256"], install::sha(&source)?);
         assert_eq!(report["labels_produced"], 0);
         assert!(report.get("labels").is_none());
         let digest = install::sha(&out)?;
-        assert!(run(&source, &out).is_err());
+        assert!(run(&source, &out, None).is_err());
         assert_eq!(install::sha(&out)?, digest);
         Ok(())
     }

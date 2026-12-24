@@ -512,7 +512,7 @@ mod tests {
     use super::super::Bystander;
     use super::*;
 
-    fn view(zone: usize, actor: [u32; 2]) -> FightView {
+    pub(super) fn view(zone: usize, actor: [u32; 2]) -> FightView {
         FightView {
             zone,
             class: "neutral_plant".into(),

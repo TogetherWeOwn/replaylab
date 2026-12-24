@@ -266,6 +266,21 @@ The **surface_bits** key decodes the combined mask for each actor. A set bit mea
 
 **Zero front samples cannot establish an empty scene.** Look for uncertain map surfaces, breakable hits, tied depths, missing poses and small objects between samples. These reasons can overlap. A sheet of glass can leave a target visible in the screenshot even if every ray is uncertain. Actors omitted from the plan are outside the check. Keep these views out of automatic negative labels.
 
+### Find another camera at the same instant
+
+Use the **prop-study** made with aligned poses, eligible bystanders and breakable checks above. Measure its complete plan. Add **--prepared** with the matching generation to **motion-batch** when working offline.
+
+```powershell
+& $lab motion-batch .\prop-study\plan.json .\angles.json --measure --verify-idle --check-frustum
+& $lab view-audit .\angles.json .\angle-review.json --study .\prop-study
+```
+
+**--study** writes a schema 2 report with the study digest and an **alternates** list. Without this option the schema 1 format stays unchanged. Use the same demo, actor identities, clocks, camera order, map, models, animation inputs and breakables as the study. A plan for a subset of cameras cannot supply this comparison.
+
+Each entry gives the original camera index. An actor is an entity number paired with its serial. If no actor has a front sample, the command looks for the original hero and creature. If some actors have front samples, it looks for the other actors with no front samples and unresolved map rays. It skips candidates with held projections or different clocks. **alternate** is null when no other camera recovers any required actor.
+
+The first choice recovers all required actors while keeping all previously supported actors when possible. Check **missing** for targets still absent and **lost** for actors lost by changing the angle. A wider view can recover more actors yet leave each actor very small. **minimum_samples** gives the smallest front sample count among recovered actors. Review uncertainty and clipping before using a pose. These suggestions do not move the camera, prove a subject is visible or generate labels.
+
 ### Measure replay samples
 
 ```powershell

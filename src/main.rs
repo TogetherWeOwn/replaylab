@@ -128,6 +128,9 @@ enum Action {
     ViewAudit {
         motion: PathBuf,
         out: PathBuf,
+        /// Find alternate angles at the same tick using the matching fight study.
+        #[arg(long)]
+        study: Option<PathBuf>,
     },
     /// Select a balanced, numeric free-camera queue from a saved fight study.
     FightQueue(plan::fights::review::queue::Options),
@@ -728,7 +731,9 @@ fn main() -> Result<()> {
         ),
         Action::Combat { match_id, out } => replay::combat::run(&dir, match_id, &out)?,
         Action::FightReview { study, out } => plan::fights::review::run(&study, &out)?,
-        Action::ViewAudit { motion, out } => plan::fights::review::audit::run(&motion, &out)?,
+        Action::ViewAudit { motion, out, study } => {
+            plan::fights::review::audit::run(&motion, &out, study.as_deref())?
+        }
         Action::FightQueue(options) => options.run()?,
         Action::FightStudy {
             match_id,
