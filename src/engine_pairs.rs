@@ -342,7 +342,7 @@ fn approved(path: &Path, only: Option<&str>, require_confirmation: bool) -> Resu
                 && report.status == "native_review_only"
                 && report.source == source
                 && report.active_play
-                && report.visibility_schema == 2
+                && report.visibility_schema == crate::engine::VISIBILITY_SCHEMA
                 && report.labels_produced == 0
                 && report.capture_size == [2560, 1440]
                 && report.profile == crate::engine::profile_digest(),
@@ -508,7 +508,7 @@ pub(crate) fn run(
     ensure!(sha(review)? == digest, "Selection changed during export");
     let report = json!({"schema":1,"evidence":"engine_mask","review_sha256":digest,"sizes":[320,640],
         "images_per_size":batch.samples.len(),"objects_per_size":count,"classes":batch.classes.len(),
-        "clock_receipts":0,"visibility_schema":2,"required_confirmation":require_confirmation,"notes":"Native engine renders. No game-window captures or HUD. Coverage only."});
+        "clock_receipts":0,"visibility_schema":crate::engine::VISIBILITY_SCHEMA,"required_confirmation":require_confirmation,"notes":"Native engine renders. No game-window captures or HUD. Coverage only."});
     write(&dir.join("paired.json"), &report)?;
     fs::rename(dir, out)?;
     println!("{report}");
@@ -528,7 +528,7 @@ mod tests {
                 {"actor":[3412,96],"class":"neutral_drain_creature","source":"neutral_drain_creature","team":4,"instance":2,"pixels":100,"xyxy":[2550,20,2560,30],"omitted_pixels":100,"omitted_xyxy":[2550,20,2560,30],"changed_pixels":100,"changed_xyxy":[2550,20,2560,30]}
             ],
             "color_mask":"","color_mask_sha256":"","wrong_owner":0,
-            "native":{"snow":{"state":"active","depth_sha256":sha,"stable":true},"breakables":{"engine":9857,"vaults":0,"vault_actors":[],"active":8,"held":0,"other_subclasses":1,"inactive":2,"bind_pose":1},"color_ids":sha,"omission_colors":[sha,sha],"ambiguous_color":0,"nonfinite_omissions":0,"index":0,"passes":5,"omission_codes":[],"channels":[sha,sha,sha,sha],"restored_channels":[sha,sha,sha,sha],
+            "native":{"snow":{"state":"active","depth_sha256":sha,"surface_sha256":sha,"stable":true},"breakables":{"engine":9857,"vaults":0,"vault_actors":[],"active":8,"held":0,"other_subclasses":1,"inactive":2,"bind_pose":1},"color_ids":sha,"omission_colors":[sha,sha],"ambiguous_color":0,"nonfinite_omissions":0,"index":0,"passes":5,"omission_codes":[],"channels":[sha,sha,sha,sha],"restored_channels":[sha,sha,sha,sha],
                 "check":{"nearer":0,"overlaps":0,"unowned":0,"outside":0,"foreground":200,"restored_color":true,"restored_depth":true},
                 "color":sha,"depth":sha,"restored_color":sha,"restored_depth":sha,"ids":sha,"background_depth":sha,"background_color":sha},
             "image":"","mask":"","image_sha256":"","mask_sha256":"","review_views":{},
@@ -618,6 +618,7 @@ mod tests {
             ("/omission_colors/1", json!("6".repeat(64))),
             ("/breakables/active", json!(9)),
             ("/snow/depth_sha256", json!("7".repeat(64))),
+            ("/snow/surface_sha256", json!("9".repeat(64))),
             ("/snow/stable", json!(false)),
             ("/snow", json!({"state":"inactive"})),
             ("/check/foreground", json!(199)),
@@ -643,6 +644,7 @@ mod tests {
             ("/native/color_ids", json!("")),
             ("/native/snow/stable", json!(false)),
             ("/native/snow/depth_sha256", json!("bad")),
+            ("/native/snow/surface_sha256", json!("bad")),
             ("/native/omission_colors", json!([])),
             ("/native/omission_colors/1", json!("bad")),
             ("/native/ambiguous_color", json!(1)),

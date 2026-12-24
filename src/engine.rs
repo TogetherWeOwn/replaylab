@@ -110,11 +110,17 @@ struct Breakables {
     other_subclasses: usize,
     bind_pose: usize,
 }
+pub(crate) const VISIBILITY_SCHEMA: u32 = 3;
+
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum Snow {
     Inactive,
-    Active { depth_sha256: String, stable: bool },
+    Active {
+        depth_sha256: String,
+        surface_sha256: String,
+        stable: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -158,11 +164,13 @@ impl Rendered {
         }
         if let Snow::Active {
             depth_sha256,
+            surface_sha256,
             stable,
         } = &self.snow
             && (!stable
-                || depth_sha256.len() != 64
-                || !depth_sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+                || [depth_sha256, surface_sha256].iter().any(|digest| {
+                    digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                }))
         {
             holds.insert("unstable_snow_occlusion");
         }
@@ -1063,7 +1071,7 @@ impl Options {
         );
         let summary = json!({"schema":1,"status":"native_review_only","labels_produced":0,"match_id":mid,
             "demo":idx.demo,"source":source,"profile":result.profile,"study_sha256":queue["study_sha256"],
-            "active_play":true,"visibility_schema":2,"confirmation_requested":self.confirm,"producer_sha256":install::sha(&std::env::current_exe()?)?,"queue_sha256":install::sha(&self.plan.join("queue.json"))?,"capture_size":[self.width,self.width*9/16],
+            "active_play":true,"visibility_schema":VISIBILITY_SCHEMA,"confirmation_requested":self.confirm,"producer_sha256":install::sha(&std::env::current_exe()?)?,"queue_sha256":install::sha(&self.plan.join("queue.json"))?,"capture_size":[self.width,self.width*9/16],
             "projection":"horizontal focal length 0.375 times width, free camera",
             "color":color,"boxes":"half-open source xyxy",
             "adapter":result.adapter,"lightmaps":result.lightmaps,

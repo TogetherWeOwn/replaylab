@@ -7,7 +7,7 @@ from contextlib import ExitStack, contextmanager
 from ctypes import Structure, c_char, c_ubyte, c_uint, c_uint64, c_ulonglong
 from typing import NamedTuple
 
-from actors import REPLAY_OBJECT, resource
+from actors import REPLAY_BODY, REPLAY_OBJECT, resource
 from engine_host import F, I, P, S, gpu, ptr, require, ss, u64, ui, vd
 from environment import signal
 from perspective import (
@@ -157,19 +157,24 @@ def prepass(app, vp, depth):
     light.exclude |= 0x800000
     app.interfaces["light"] = C.addressof(light)
     app.invoke("light", 6, None, ptr(light))
-    pre = layer(app, vp, b"DepthPrepass", "Depth")
+    surface_depth(app, vp, depth, b"DepthPrepass")
+    world_surface(app, vp, depth, b"WorldSurface", app.attachments)
+    if app.snow:
+        draw_snow(app, vp)
+
+
+def surface_depth(app, vp, depth, name, exclude=0):
+    pre = layer(app, vp, name, "Depth")
     require(pre.depth in (0, 2**64 - 1) and not pre.color_count, "Unexpected depth layer")
     pre.flags |= 0x80004
     pre.clear = 0x300
     pre.depth = depth
     pre.include |= 1
+    pre.exclude |= exclude
     pre.exclude_draw |= LEGACY_BLACK
-    world_surface(app, vp, depth, b"WorldSurface", app.attachments)
-    if app.snow:
-        draw_snow(app, vp, depth)
 
 
-def world_surface(app, vp, depth, name, handles):
+def world_surface(app, vp, depth, name, handles, exclude=0):
     def deferred(title):
         result = layer(app, vp, title, "Deferred")
         result.depth = depth
@@ -184,7 +189,7 @@ def world_surface(app, vp, depth, name, handles):
     render.clear = (1 << render.color_count) - 1
     render.include |= 1
     render.exclude_draw |= LEGACY_BLACK
-    render.exclude |= 0x100
+    render.exclude |= 0x100 | exclude
 
     # Static markings use the same targets, without clearing the opaque surface.
     overlay = deferred(b"Static World Overlays")
@@ -575,12 +580,16 @@ def overhead_depth(app):
     return struct.unpack_from("<16f", overhead, 0x388)
 
 
-def draw_snow(app, vp, depth):
+def draw_snow(app, vp):
+    # Sampling the cast here makes nearby snow change when an actor is hidden.
+    # Keep both snow inputs on the same scenery, leaving the main depth intact.
+    depth = target(app, vp, b"SnowSceneDepth", 48)
+    surface_depth(app, vp, depth, b"Ground depth", exclude=REPLAY_BODY)
+    app.snow_ground = depth
+    app.invoke(vd, 44, None, (u64, depth))
     matrix = overhead_depth(app)
-    # The snow shader writes to the original normal buffer. Direct3D needs a
-    # distinct input texture, rendered with the same depth and materials.
     normals = target(app, vp, b"NormalsForSnow", 37)
-    world_surface(app, vp, depth, b"Normals for snow", [normals])
+    world_surface(app, vp, depth, b"Normals for snow", [normals], exclude=REPLAY_BODY)
     desc = C.create_string_buffer(0x80)
     struct.pack_into("<I4xQQQ", desc, 0, 3, *app.attachments[:3])
     struct.pack_into("<QQ", desc, 0x48, 0x100, 2**64 - 1)

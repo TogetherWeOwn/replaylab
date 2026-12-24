@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from actors import REPLAY_OBJECT, mesh_groups
+from actors import REPLAY_BODY, REPLAY_OBJECT, mesh_groups
 from engine_host import validate_game
 from environment import SNOW_MATERIAL, cube_fog, environment, metadata, snow_material
 from layers import (
@@ -35,6 +35,7 @@ from layers import (
     projection_parameters,
     shader_settings,
     stringtoken,
+    surface_depth,
     vector_slots,
     view_constants,
     world_surface,
@@ -115,19 +116,42 @@ class EngineTests(unittest.TestCase):
             for i, value in enumerate((*expected, 1)):
                 self.assertAlmostEqual(dot(matrix[4 * i : 4 * i + 4], (*point, 1)), value, 6)
 
+    def test_snow_depth_and_normals_ignore_the_cast_but_keep_prop_depth(self):
+        main, ground, normals, overlay = (Layer() for _ in range(4))
+        app = SimpleNamespace(interfaces={}, invoke=lambda *args: None)
+        with patch("layers.layer", side_effect=[main, ground, normals, overlay]):
+            surface_depth(app, None, 7, b"Main")
+            surface_depth(app, None, 8, b"Scenery", exclude=REPLAY_BODY)
+            world_surface(app, None, 8, b"Normals", [9], exclude=REPLAY_BODY)
+        self.assertEqual(main.depth, 7)
+        self.assertFalse(main.exclude & REPLAY_BODY)
+        for draw in (ground, normals):
+            self.assertEqual(draw.depth, 8)
+            self.assertTrue(draw.exclude & REPLAY_BODY)
+            self.assertFalse(draw.exclude & REPLAY_OBJECT)
+        self.assertEqual(main.clear, ground.clear)
+        self.assertEqual(main.include, ground.include)
+
     @patch("scene.SNOW_SIZE", 2)
-    def test_snow_detects_changed_roof_even_after_actor_is_restored(self):
+    def test_snow_holds_either_depth_change_even_after_restoration(self):
         initial = {"state": "inactive"}
         raw = struct.pack("<fI", 0.125, 3) * 4
-        evidence = snow_receipt(initial, raw)
+        ground = struct.pack("<fI", 0.5, 2)
+        evidence = snow_receipt(initial, raw, ground, 1)
         self.assertEqual(evidence["state"], "active")
         self.assertTrue(evidence["stable"])
-        self.assertEqual(snow_receipt(evidence, struct.pack("<fI", 0.125, 9) * 4), evidence)
-        changed = snow_receipt(evidence, struct.pack("<fI", 0.375, 3) + raw[8:])
-        self.assertFalse(snow_receipt(changed, raw)["stable"])
-        for bad in (raw[:-1], bytes(32), struct.pack("<fI", float("nan"), 0) * 4):
+        padding = struct.pack("<fI", 0.125, 9) * 4
+        self.assertEqual(snow_receipt(evidence, padding, ground, 1), evidence)
+        for top, floor in ((ground + raw[8:], ground), (raw, bytes(8))):
+            changed = snow_receipt(evidence, top, floor, 1)
+            self.assertFalse(snow_receipt(changed, raw, ground, 1)["stable"])
+        nan = struct.pack("<fI", float("nan"), 0)
+        for bad in (raw[:-1], bytes(32), nan * 4):
             with self.assertRaises(ValueError):
-                snow_receipt(initial, bad)
+                snow_receipt(initial, bad, ground, 1)
+        for bad in (ground[:-1], nan):
+            with self.assertRaises(ValueError):
+                snow_receipt(initial, raw, bad, 1)
 
     def test_only_selected_materials_of_a_mixed_mesh_enter_the_forward_pass(self):
         class Mesh:

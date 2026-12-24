@@ -13,6 +13,8 @@ from perspective import inverse, product
 
 # The overhead snow view excludes objects spawned from the recording.
 REPLAY_OBJECT = 1 << 48
+# The snow shader's eye-level input keeps replay props but omits moving bodies.
+REPLAY_BODY = 1 << 33
 
 
 @contextmanager
@@ -174,7 +176,7 @@ def pose(obj, model, tr, row, asset):
 
 
 @contextmanager
-def scene_model(app, binding, tr, mask):
+def scene_model(app, binding, tr, mask, body):
     require(all(math.isfinite(v) for v in tr), "Invalid model transform")
     obj = app.invoke(
         "MeshSystem001",
@@ -192,8 +194,10 @@ def scene_model(app, binding, tr, mask):
         mesh_groups(app, obj, mask)
         if app.snow:
             flags = u64.from_address(obj + 0x98)
-            require(not flags.value & REPLAY_OBJECT, "Replay group already in use")
-            flags.value |= REPLAY_OBJECT
+            require(
+                not flags.value & (REPLAY_OBJECT | REPLAY_BODY), "Replay group already in use"
+            )
+            flags.value |= REPLAY_OBJECT | (REPLAY_BODY if body else 0)
             app.invoke(ss, 141, None, (P, obj))
         yield obj
     finally:
@@ -206,11 +210,11 @@ def actors(app, rows, assets, props=()):
     bindings = {}
     with ExitStack() as stack:
 
-        def add(name, tr, mask):
+        def add(name, tr, mask, *, body):
             require(name + "_c" in app.verified_models, "Unverified model " + name)
             if name not in bindings:
                 bindings[name] = stack.enter_context(resource(app, name))
-            return stack.enter_context(scene_model(app, bindings[name], tr, mask))
+            return stack.enter_context(scene_model(app, bindings[name], tr, mask, body))
 
         # Props stay in the scene during every actor omission, including the empty pass.
         for name, prop in props:
@@ -218,7 +222,7 @@ def actors(app, rows, assets, props=()):
             tr = transform(
                 dict(origin=prop["origin"], root_angles=prop["angles"], scale=prop["scale"])
             )
-            add(name, tr, prop["mesh_mask"])
+            add(name, tr, prop["mesh_mask"], body=False)
         for row in rows:
             key = row["entity"]
             require(key and key not in placed, "Duplicate actor")
@@ -230,7 +234,7 @@ def actors(app, rows, assets, props=()):
             )
             require(row["scale"] > 0, "Invalid actor scale")
             tr = transform(row)
-            obj = add(path, tr, row["mesh_group_mask"])
+            obj = add(path, tr, row["mesh_group_mask"], body=True)
             pose(obj, P.from_address(bindings[path]).value, tr, row, asset)
             placed[key] = obj
         yield placed

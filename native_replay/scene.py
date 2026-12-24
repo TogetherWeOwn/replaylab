@@ -277,15 +277,21 @@ class Backdrop:
         return (rgb if shade is None else bytes(shade), depth if out is None else bytes(out))
 
 
-def snow_receipt(previous, raw):
+def snow_receipt(previous, roof, ground, pixels):
     # The second word is stencil and padding. Only depth controls coverage.
-    require(len(raw) == SNOW_SIZE * SNOW_SIZE * 8, "Snow depth size")
-    depth = array("I", raw)[::2]
-    current = hashlib.sha256(depth).hexdigest()
+    def measure(raw, size, require_coverage):
+        require(len(raw) == size * 8, "Snow depth size")
+        depth = array("I", raw)[::2]
+        if previous["state"] == "inactive":
+            peak = max(depth)
+            require(peak <= 0x3F800000 and (peak or not require_coverage), "Invalid snow depth")
+        return hashlib.sha256(depth).hexdigest()
+
+    top = measure(roof, SNOW_SIZE * SNOW_SIZE, True)
+    surface = measure(ground, pixels, False)
     if previous["state"] == "inactive":
-        require(0 < max(depth) <= 0x3F800000, "Empty or invalid snow depth")
-        return dict(state="active", depth_sha256=current, stable=True)
-    if current != previous["depth_sha256"]:
+        return dict(state="active", depth_sha256=top, surface_sha256=surface, stable=True)
+    if top != previous["depth_sha256"] or surface != previous["surface_sha256"]:
         return {**previous, "stable": False}
     return previous
 
@@ -339,7 +345,8 @@ def frame(app, row, w, h, with_color=True):
     depth = surface(app, app.depth, w, h, 48)
     if app.snow:
         top = surface(app, app.snow_map, SNOW_SIZE, SNOW_SIZE, 48)
-        app.snow_receipt = snow_receipt(app.snow_receipt, top)
+        ground = surface(app, app.snow_ground, w, h, 48)
+        app.snow_receipt = snow_receipt(app.snow_receipt, top, ground, w * h)
     if app.backdrop_targets is not None:
         distance, shade = app.backdrop_targets
         app.backdrop = Backdrop(

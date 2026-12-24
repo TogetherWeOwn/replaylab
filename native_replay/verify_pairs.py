@@ -114,20 +114,24 @@ def bounds(pixels):
     return boxes
 
 
-def check_confirmation(frame, requested):
+def check_confirmation(frame, requested, visibility):
     repeat = frame.get("confirmation")
     check(isinstance(repeat, dict) == requested, "Confirmation receipt")
     original = frame["native"]
     # Archived hosts predate the winter surface.
     snow = original.get("snow")
     if snow is not None and snow != {"state": "inactive"}:
-        digest = snow.get("depth_sha256", "")
-        check(
-            snow.get("state") == "active" and snow.get("stable") is True
-            and isinstance(digest, str) and len(digest) == 64
-            and all(c in "0123456789abcdef" for c in digest),
-            "Snow depth changed or missing",
-        )
+        check(snow.get("state") == "active" and snow.get("stable") is True, "Snow depth changed")
+        fields = ["depth_sha256"]
+        if visibility == 3:
+            fields.append("surface_sha256")
+        for field in fields:
+            digest = snow.get(field, "")
+            check(
+                isinstance(digest, str) and len(digest) == 64
+                and all(c in "0123456789abcdef" for c in digest),
+                f"Invalid snow digest {field}",
+            )
     if not requested:
         return
     check(repeat.get("snow") == snow, "Snow depth differs on confirmation")
@@ -223,7 +227,7 @@ def main():
     if args.require_confirmation:
         check(paired.get("required_confirmation") is True, "Export did not require confirmation")
     visibility = paired.get("visibility_schema")
-    check(visibility is None or type(visibility) is int and visibility in (1, 2), "Unknown visibility format")
+    check(visibility is None or type(visibility) is int and visibility in (1, 2, 3), "Unknown visibility format")
     approval = read(base / "approved.json")
     samples = approval["samples"]
     classes = approval["classes"]
@@ -292,10 +296,10 @@ def main():
                     frames = [f for f in manifest["frames"] if f["row"] == n]
                     check(len(frames) == 1 and not frames[0]["holds"], "Failed approval")
                     frame = frames[0]
-                    check_confirmation(frame, requested)
+                    check_confirmation(frame, requested, visibility)
                     if visibility:
                         check_visibility(frame)
-                    if visibility == 2:
+                    if visibility in (2, 3):
                         check_cast(frame)
                     check(frame["image_sha256"] not in approved, "Repeated approval")
                     ordinary.update(
