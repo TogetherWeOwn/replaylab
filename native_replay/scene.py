@@ -1,6 +1,7 @@
 """Manage the lifetime of the map, the GPU resource groups and each still camera."""
 
 import ctypes as C
+import hashlib
 import math
 import struct
 import time
@@ -12,7 +13,7 @@ from actors import actors
 from engine_host import I, P, S, gpu, note, ptr, require, rs, ss, u64, ui, vd
 from environment import environment
 from layers import MaterialDraws, draw, lighting
-from perspective import Viewport, camera
+from perspective import SNOW_SIZE, Viewport, camera
 
 wr = "WorldRendererMgr001"
 
@@ -276,10 +277,24 @@ class Backdrop:
         return (rgb if shade is None else bytes(shade), depth if out is None else bytes(out))
 
 
+def snow_receipt(previous, raw):
+    # The second word is stencil and padding. Only depth controls coverage.
+    require(len(raw) == SNOW_SIZE * SNOW_SIZE * 8, "Snow depth size")
+    depth = array("I", raw)[::2]
+    current = hashlib.sha256(depth).hexdigest()
+    if previous["state"] == "inactive":
+        require(0 < max(depth) <= 0x3F800000, "Empty or invalid snow depth")
+        return dict(state="active", depth_sha256=current, stable=True)
+    if current != previous["depth_sha256"]:
+        return {**previous, "stable": False}
+    return previous
+
+
 def frame(app, row, w, h, with_color=True):
     camera_id = (w, h, tuple(row["position"]), tuple(row["angles"]))
     if getattr(app, "backdrop_view", None) != camera_id:
         app.backdrop_view = camera_id
+        app.snow_receipt = dict(state="inactive")
         app.backdrop = None
     app.backdrop_targets = None
     app.invoke(ss, 61, None, (I, w), (I, h))
@@ -322,6 +337,9 @@ def frame(app, row, w, h, with_color=True):
     require(app.dispatches == passes, f"Unexpected lighting dispatch {app.dispatches}")
     color = surface(app, app.hdr, w, h, 15) if with_color else None
     depth = surface(app, app.depth, w, h, 48)
+    if app.snow:
+        top = surface(app, app.snow_map, SNOW_SIZE, SNOW_SIZE, 48)
+        app.snow_receipt = snow_receipt(app.snow_receipt, top)
     if app.backdrop_targets is not None:
         distance, shade = app.backdrop_targets
         app.backdrop = Backdrop(

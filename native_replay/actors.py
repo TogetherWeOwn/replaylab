@@ -11,6 +11,9 @@ from pathlib import Path
 from engine_host import I, P, S, gpu, note, require, rs, ss, u64
 from perspective import inverse, product
 
+# The overhead snow view excludes objects spawned from the recording.
+REPLAY_OBJECT = 1 << 48
+
 
 @contextmanager
 def resource(app, file):
@@ -187,6 +190,11 @@ def scene_model(app, binding, tr, mask):
     require(obj, "No animated scene object")
     try:
         mesh_groups(app, obj, mask)
+        if app.snow:
+            flags = u64.from_address(obj + 0x98)
+            require(not flags.value & REPLAY_OBJECT, "Replay group already in use")
+            flags.value |= REPLAY_OBJECT
+            app.invoke(ss, 141, None, (P, obj))
         yield obj
     finally:
         app.invoke(ss, 16, None, (P, obj))

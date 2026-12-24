@@ -9,7 +9,7 @@ from contextlib import ExitStack, contextmanager
 from typing import NamedTuple
 
 from actors import resource, transform
-from engine_host import I, P, gpu, note, ptr, require, ss, u64, ui
+from engine_host import I, P, S, gpu, note, ptr, require, ss, u64, ui
 from perspective import inverse
 
 
@@ -125,6 +125,16 @@ class CubeFog(NamedTuple):
     bias: float
 
 
+SNOW_MATERIAL = "materials/dev/citadel_snow.vmat"
+
+
+def snow_material(sky):
+    # Midtown's active winter sky selects the seasonal surface in this profile.
+    if re.fullmatch(r"materials/skybox/dl_midtown_winter_[0-9]+\.vmat", sky):
+        return SNOW_MATERIAL
+    return None
+
+
 def cube_fog(rows, sky, files):
     fog = [e for e in rows if e["classname"] == "env_cubemap_fog"]
     if not fog:
@@ -183,6 +193,12 @@ def environment(app, rows, files):
                 "Mixed probe atlases",
             )
             load(k, vols[0][k])
+        app.snow = None
+        material = snow_material(skys[0]["skyname"])
+        if material:
+            app.snow = P.from_address(load("Snow", material)).value
+            app.interfaces["material"] = app.snow
+            require(app.snow and app.invoke("material", 0, S) == material.encode(), "Snow material")
         app.fog = cube_fog(rows, skys[0], files)
         if app.fog:
             cube = load("CubeMapFogTexture", app.fog.texture)

@@ -1,4 +1,4 @@
-"""Perspective frustum for an unrolled Source camera, using the ReplayLab lens."""
+"""Native free camera and the overhead view for Midtown winter materials."""
 
 import ctypes as C
 import math
@@ -99,3 +99,35 @@ class Viewport(C.Structure):
         ("minimum", C.c_float),
         ("maximum", C.c_float),
     ]
+
+
+# The winter controller looks straight down from one unit above Midtown.
+SNOW_SIZE = 2048
+SNOW_WIDTH = 21504.0
+SNOW_BOTTOM = -500.0
+SNOW_TOP = 14440.0
+
+
+def snow_camera():
+    near = 1.0
+    z = SNOW_TOP + near
+    span = SNOW_TOP - SNOW_BOTTOM
+    view = camera([0.0, 0.0, z], [90.0, 90.0], SNOW_SIZE, SNOW_SIZE, near, span + near)
+    struct.pack_into("<f", view, 0x18, -1.0)
+    struct.pack_into("<2f", view, 0x28, SNOW_WIDTH, SNOW_WIDTH)
+    struct.pack_into("<H", view, 0x180, 0)
+    world = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, -z], [0, 0, 0, 1]]
+    k = 2 / SNOW_WIDTH
+    standard = [[k, 0, 0, 0], [0, k, 0, 0], [0, 0, -1 / span, -near / span], world[3]]
+    reverse = [standard[0], standard[1], [0, 0, 1 / span, (span + near) / span], world[3]]
+    struct.pack_into("<12f", view, 0x1D8, *sum(world[:3], []))
+    for offset, matrix in (
+        (0x208, standard),
+        (0x288, product(standard, world)),
+        (0x308, reverse),
+        (0x388, product(reverse, world)),
+    ):
+        struct.pack_into("<16f", view, offset, *sum(matrix, []))
+        struct.pack_into("<16f", view, offset + 64, *sum(inverse(matrix), []))
+    struct.pack_into("<5f", view, 0x408, 1, k, k, 0, 0)
+    return view

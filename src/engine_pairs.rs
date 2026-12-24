@@ -506,7 +506,7 @@ mod tests {
                 {"actor":[3412,96],"class":"neutral_drain_creature","source":"neutral_drain_creature","team":4,"instance":2,"pixels":100,"xyxy":[2550,20,2560,30],"omitted_pixels":100,"omitted_xyxy":[2550,20,2560,30],"changed_pixels":100,"changed_xyxy":[2550,20,2560,30]}
             ],
             "color_mask":"","color_mask_sha256":"","wrong_owner":0,
-            "native":{"breakables":{"engine":9857,"active":8,"held":0,"other_subclasses":1,"inactive":2,"bind_pose":1},"color_ids":sha,"omission_colors":[sha,sha],"ambiguous_color":0,"nonfinite_omissions":0,"index":0,"passes":5,"omission_codes":[],"channels":[sha,sha,sha,sha],"restored_channels":[sha,sha,sha,sha],
+            "native":{"snow":{"state":"active","depth_sha256":sha,"stable":true},"breakables":{"engine":9857,"active":8,"held":0,"other_subclasses":1,"inactive":2,"bind_pose":1},"color_ids":sha,"omission_colors":[sha,sha],"ambiguous_color":0,"nonfinite_omissions":0,"index":0,"passes":5,"omission_codes":[],"channels":[sha,sha,sha,sha],"restored_channels":[sha,sha,sha,sha],
                 "check":{"nearer":0,"overlaps":0,"unowned":0,"outside":0,"foreground":200,"restored_color":true,"restored_depth":true},
                 "color":sha,"depth":sha,"restored_color":sha,"restored_depth":sha,"ids":sha,"background_depth":sha,"background_color":sha},
             "image":"","mask":"","image_sha256":"","mask_sha256":"","review_views":{},
@@ -519,6 +519,17 @@ mod tests {
         let result = items(&serde_json::from_value(still())?, &BTreeSet::new())?;
         assert_eq!(result.len(), 2);
         assert_eq!(result[1].bbox, [2550, 20, 2560, 30]);
+        Ok(())
+    }
+
+    #[test]
+    fn snow_evidence_must_be_present_even_for_a_dry_map() -> Result<()> {
+        let mut frame = still();
+        frame["native"]["snow"] = json!({"state":"inactive"});
+        let f: Frame = serde_json::from_value(frame.clone())?;
+        assert_eq!(items(&f, &BTreeSet::new())?.len(), 2);
+        frame["native"].as_object_mut().unwrap().remove("snow");
+        assert!(serde_json::from_value::<Frame>(frame).is_err());
         Ok(())
     }
 
@@ -536,6 +547,9 @@ mod tests {
             ("/ids", json!("5".repeat(64))),
             ("/omission_colors/1", json!("6".repeat(64))),
             ("/breakables/active", json!(9)),
+            ("/snow/depth_sha256", json!("7".repeat(64))),
+            ("/snow/stable", json!(false)),
+            ("/snow", json!({"state":"inactive"})),
             ("/check/foreground", json!(199)),
             ("/index", json!(1)),
             ("/check/restored_depth", json!(false)),
@@ -557,6 +571,8 @@ mod tests {
     fn approval_cannot_override_missing_or_changed_measurements() -> Result<()> {
         for (path, replacement) in [
             ("/native/color_ids", json!("")),
+            ("/native/snow/stable", json!(false)),
+            ("/native/snow/depth_sha256", json!("bad")),
             ("/native/omission_colors", json!([])),
             ("/native/omission_colors/1", json!("bad")),
             ("/native/ambiguous_color", json!(1)),

@@ -124,6 +124,14 @@ The comparison checks the original files, camera identities, color and depth sur
 
 The renderer gets the active cubemap fog controller from Midtown. When it points to the sky entity, ReplayLab follows the sky material's verified texture reference and reads the mip count from the GPU. The original fog shader runs after the main lighting and sky passes. A scene with no active cubemap controller skips the pass. A conflicting controller, unsupported sky transform or invalid distance range stops rendering. Volumetric fog and effects from abilities are separate.
 
+### Check snow cover
+
+ReplayLab uses the installed `citadel_snow` material when the active sky is a numbered Midtown winter sky. This is a seasonal cue from the mounted map. It cannot reconstruct local overrides. Other skies skip this pass. The host checks the snow material and its textures with the other mounted dependencies.
+
+The shader needs the scene depth, the original surface normals and a roof map. A downward, orthographic camera spans Midtown. It includes the static map and ignores materials marked `NoSnowOcclusion`. Replay objects have a separate visibility flag so hiding an actor cannot expose new ground to snow. The host renders a separate normal input to avoid reading and writing the same texture. This pass does not add snowfall, boot prints or other trail history.
+
+For each camera, `native.snow` records either an inactive pass or a depth digest and whether it stayed stable. The depth can vary across cameras with the map detail selected for the view. A change during an omission or after restoration holds the frame. The confirmation process must also reproduce the same roof depth at the same camera. Regenerate the plan and render with the matching profile after a game update.
+
 ### Check the depth at doorways
 
 Some Midtown arches use a core black material that compares depth in the opposite direction from the rest of the map. ReplayLab asks the engine to draw that material into two extra surfaces once per camera. One carries the distance to the camera in 32-bit floats. The other carries the original color. ReplayLab converts distance to projected depth and keeps the nearest surface before calculating ownership. Disagreement between the material's coverage and its distance samples fails the frame.

@@ -85,6 +85,7 @@ def compare(first, second):
 
         na, nb = one["native"], two["native"]
         require(na.get("breakables") == nb.get("breakables"), "Breakable evidence changed")
+        require(na.get("snow") == nb.get("snow"), "Winter surface changed")
         same = {
             k: na[k] == nb[k]
             for k in (

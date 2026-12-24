@@ -10,7 +10,7 @@ from pathlib import Path
 
 from actors import hide
 from engine_host import engine, load_hash, note, require, sha
-from environment import metadata
+from environment import metadata, snow_material
 from layers import FOG_MATERIAL, LIGHT_MATERIAL, LIGHTMAP_CHANNELS, NPR_MATERIAL
 from scene import ReadbackError, at_tick, frame, load_map, update
 
@@ -37,6 +37,8 @@ def material_textures(path, motion, world, actors, sky, props=()):
             )
     assets = {motion["assets"][r["assets"]]["model"] for r in actors}
     assets.update(props)
+    if snow := snow_material(sky):
+        assets.add(snow)
     pending = [v + "_c" for v in assets]
     pending.extend(m + "_c" for m in (sky, LIGHT_MATERIAL, FOG_MATERIAL, NPR_MATERIAL))
     missing = set()
@@ -366,6 +368,7 @@ def capture(app, job, item, rows, assets, dest, table, background_objects):
     channels = color_channels(hdr)
     result = dict(
         breakables=receipt,
+        snow=app.snow_receipt,
         color_ids=digest(color_ids),
         omission_colors=colors.hashes,
         ambiguous_color=ambiguous,

@@ -7,10 +7,18 @@ from contextlib import ExitStack, contextmanager
 from ctypes import Structure, c_char, c_ubyte, c_uint, c_uint64, c_ulonglong
 from typing import NamedTuple
 
-from actors import resource
+from actors import REPLAY_OBJECT, resource
 from engine_host import F, I, P, S, gpu, ptr, require, ss, u64, ui, vd
 from environment import signal
-from perspective import camera
+from perspective import (
+    SNOW_BOTTOM,
+    SNOW_SIZE,
+    SNOW_TOP,
+    SNOW_WIDTH,
+    Viewport,
+    camera,
+    snow_camera,
+)
 
 ms = "VMaterialSystem2_001"
 
@@ -37,6 +45,8 @@ def stringtoken(s):
 # the whole object also draws its encoded normals onto the single HDR surface.
 FORWARD_ONLY = 1 << 20
 LEGACY_BLACK = 1 << 21
+EXCLUDE_SNOW = 1 << 26
+NO_SNOW = stringtoken("NoSnowOcclusion")
 BLACK_MATERIAL = b"materials/dev/black_cheap.vmat"
 MaterialName = F(S, P)
 FORWARD_ATTRIBUTE = stringtoken("ForwardLayerOnly")
@@ -65,11 +75,11 @@ class MaterialDraws:
             if MaterialName(methods[0])(material) == BLACK_MATERIAL:
                 self.black = True
                 return flags | LEGACY_BLACK
+            attr = MaterialBool(methods[9])
             value = C.c_bool()
-            if (
-                MaterialBool(methods[9])(material, C.byref(value), FORWARD_ATTRIBUTE)
-                and value.value
-            ):
+            if attr(material, C.byref(value), NO_SNOW) and value.value:
+                flags |= EXCLUDE_SNOW
+            if attr(material, C.byref(value), FORWARD_ATTRIBUTE) and value.value:
                 self.found = True
                 return flags | FORWARD_ONLY
         except BaseException as exc:
@@ -154,12 +164,18 @@ def prepass(app, vp, depth):
     pre.depth = depth
     pre.include |= 1
     pre.exclude_draw |= LEGACY_BLACK
-    render = layer(app, vp, b"WorldSurface", "Deferred")
+    world_surface(app, vp, depth, b"WorldSurface", app.attachments)
+    if app.snow:
+        draw_snow(app, vp, depth)
+
+
+def world_surface(app, vp, depth, name, handles):
+    render = layer(app, vp, name, "Deferred")
     render.depth = depth
     render.flags |= 0x401000
-    render.color_count = len(app.attachments)
+    render.color_count = len(handles)
     render.clear = (1 << render.color_count) - 1
-    for i, handle in enumerate(app.attachments):
+    for i, handle in enumerate(handles):
         render.colors[i] = handle
     render.target_settings = 0x100
     render.include |= 1
@@ -510,6 +526,81 @@ def compute_layer(app, vp, depth, name, shader, flags, slots, option):
     I.from_address(addr + 0x220).value = 1
 
 
+def texture_binding(app, handle):
+    p = P()
+    require(
+        app.invoke("view", 45, P, ptr(p), (u64, handle)) == C.addressof(p) and p.value,
+        "No texture",
+    )
+    idx = I(-1)
+    require(
+        app.invoke("view", 94, C.c_bool, (P, p.value), ptr(idx), (P, None)) and idx.value >= 0,
+        "Undefined slot",
+    )
+    return p.value, idx.value
+
+
+def overhead_depth(app):
+    vp = Viewport(1, 0, 0, SNOW_SIZE, SNOW_SIZE, 0, 1)
+    app.snow_map = target(app, vp, b"SnowOcclusionDepth", 48)
+    occlusion = layer(app, vp, b"Snow Occlusion Depth", "Depth")
+    app.interfaces["light"] = C.addressof(occlusion)
+    overhead = snow_camera()
+    app.invoke("light", 4, None, ptr(overhead))
+    occlusion.include |= 1
+    occlusion.exclude |= 0x100 | REPLAY_OBJECT
+    occlusion.exclude_draw |= LEGACY_BLACK | EXCLUDE_SNOW
+    occlusion.flags |= 0x80004
+    occlusion.depth = app.snow_map
+    occlusion.color_count = 0
+    occlusion.colors[0] = 2**64 - 1
+    occlusion.clear = 0x300
+    app.invoke(vd, 44, None, (u64, app.snow_map))
+    return struct.unpack_from("<16f", overhead, 0x388)
+
+
+def draw_snow(app, vp, depth):
+    matrix = overhead_depth(app)
+    # The snow shader writes to the original normal buffer. Direct3D needs a
+    # distinct input texture, rendered with the same depth and materials.
+    normals = target(app, vp, b"NormalsForSnow", 37)
+    world_surface(app, vp, depth, b"Normals for snow", [normals])
+    desc = C.create_string_buffer(0x80)
+    struct.pack_into("<I4xQQQ", desc, 0, 3, *app.attachments[:3])
+    struct.pack_into("<QQ", desc, 0x48, 0x100, 2**64 - 1)
+    addr = app.invoke(
+        vd, 11, P, (S, b"Snow"), ptr(vp), (P, app.snow), ptr(desc), (C.c_bool, True)
+    )
+    require(addr, "Missing snow layer")
+    snow = Layer.from_address(addr)
+    require(
+        snow.color_count == 3 and snow.depth == 2**64 - 1
+        and snow.colors[:3] == app.attachments[:3],
+        "Snow targets",
+    )
+    snow.flags |= 0x804
+    bind_slot(addr, 0, stringtoken("SceneDepth"), texture_binding(app, depth), 1)
+    bind_slot(addr, 1, stringtoken("SnowOcclusionDepth"), texture_binding(app, app.snow_map), 1)
+    bind_slot(addr, 3, stringtoken("g_tGBufferFlagsAndNormals"), texture_binding(app, normals), 1)
+    # No trail history exists for a standalone still.
+    ui.from_address(addr + 0x268).value = stringtoken("SnowTrails")
+    u64.from_address(addr + 0x2A0).value = signal(app, 2)
+    I.from_address(addr + 0x2A8).value = -1
+    ui.from_address(addr + 0x190).value = stringtoken("g_mWorldToSnowOcclusion")
+    (C.c_float * 16).from_address(addr + 0x1A0)[:] = [
+        matrix[i // 4 + 4 * (i % 4)] for i in range(16)
+    ]
+    params = (
+        ("g_vSnowOcclusionParams", (8 / (SNOW_TOP - SNOW_BOTTOM), 24 / SNOW_WIDTH, 16, 0)),
+        ("g_vSnowTrailParams", (2 / 9, 1 / 256, 1 / 2048, 6)),
+        ("g_vSnowTrailWindow", (0, 0, 0, 0)),
+        ("g_vSnowTrailTimeParams", (0, 0, 1, 6)),
+    )
+    for i, (name, vec) in enumerate(params):
+        ui.from_address(addr + 0xE0 + i * 4).value = stringtoken(name)
+        (C.c_float * 4).from_address(addr + 0x100 + i * 16)[:] = vec
+
+
 def mount(app, vp, depth, angles):
     desc = (I * 5)(vp.width, vp.height, 15, 0, 0x40D)
     result = app.invoke("view", 88, u64, (S, b"HDRColor"), ptr(desc), (I, 0))
@@ -526,20 +617,7 @@ def mount(app, vp, depth, angles):
     clear_color(clear, 1.0)
     projection(app, vp, angles)
 
-    def live(handle):
-        p = P()
-        require(
-            app.invoke("view", 45, P, ptr(p), (u64, handle)) == C.addressof(p) and p.value,
-            "No texture",
-        )
-        idx = I(-1)
-        require(
-            app.invoke("view", 94, C.c_bool, (P, p.value), ptr(idx), (P, None)) and idx.value >= 0,
-            "Undefined slot",
-        )
-        return p.value, idx.value
-
-    refs = list(map(live, [*app.attachments, result, depth]))
+    refs = [texture_binding(app, t) for t in (*app.attachments, result, depth)]
     app.dispatches = []
 
     target_slots = [

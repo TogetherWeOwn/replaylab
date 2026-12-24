@@ -117,9 +117,20 @@ def bounds(pixels):
 def check_confirmation(frame, requested):
     repeat = frame.get("confirmation")
     check(isinstance(repeat, dict) == requested, "Confirmation receipt")
+    original = frame["native"]
+    # Archived hosts predate the winter surface.
+    snow = original.get("snow")
+    if snow is not None and snow != {"state": "inactive"}:
+        digest = snow.get("depth_sha256", "")
+        check(
+            snow.get("state") == "active" and snow.get("stable") is True
+            and isinstance(digest, str) and len(digest) == 64
+            and all(c in "0123456789abcdef" for c in digest),
+            "Snow depth changed or missing",
+        )
     if not requested:
         return
-    original = frame["native"]
+    check(repeat.get("snow") == snow, "Snow depth differs on confirmation")
     count = len(frame["actors"])
     check(
         repeat["omission_codes"] == []

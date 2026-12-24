@@ -6,15 +6,18 @@ import os
 import struct
 import unittest
 from array import array
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from actors import mesh_groups
 from engine_host import validate_game
-from environment import cube_fog, metadata
+from environment import SNOW_MATERIAL, cube_fog, environment, metadata, snow_material
 from layers import (
     BLACK_MATERIAL,
+    EXCLUDE_SNOW,
     FOG_MATERIAL,
     FORWARD_ONLY,
     LEGACY_BLACK,
@@ -33,7 +36,7 @@ from layers import (
     vector_slots,
     view_constants,
 )
-from perspective import camera
+from perspective import camera, dot, snow_camera
 from render import (
     ColorOwnership,
     Display,
@@ -47,11 +50,55 @@ from render import (
     verify_mount,
     world_material_gaps,
 )
-from scene import Backdrop, ReadbackError
+from scene import Backdrop, ReadbackError, snow_receipt
 from scene import surface as read_surface
 
 
 class EngineTests(unittest.TestCase):
+    def test_snow_follows_the_mounted_winter_sky(self):
+        for name in ("dl_midtown_winter_01", "dl_midtown_winter_12"):
+            self.assertEqual(snow_material(f"materials/skybox/{name}.vmat"), SNOW_MATERIAL)
+        for name in ("dl_midtown_01", "dl_midtown_winter_01_off", "other_winter_01"):
+            self.assertIsNone(snow_material(f"materials/skybox/{name}.vmat"))
+
+    def test_wrong_winter_material_stops_before_drawing(self):
+        sky = {"classname": "env_sky", "skyname": "materials/skybox/dl_midtown_winter_01.vmat"}
+        probes = dict(
+            classname="env_combined_light_probe_volume",
+            lightprobetexture="light", lightprobetexture_dlshd="direct", cubemaptexture="cube",
+        )
+        binding = ctypes.c_void_p(1)
+        app = SimpleNamespace(interfaces={}, invoke=lambda *_: b"error.vmat")
+        with patch("environment.resource", return_value=nullcontext(ctypes.addressof(binding))):
+            with self.assertRaisesRegex(ValueError, "Snow material"):
+                with environment(app, [sky, probes], {}):
+                    self.fail("An unrelated material reached the scene")
+
+    def test_overhead_projects_the_map_extents_and_street_height(self):
+        view = snow_camera()
+        matrix = struct.unpack_from("<16f", view, 0x388)
+        for point, expected in (
+            ((-10752, -10752, -500), (-1, -1, 0)),
+            ((10752, 10752, 14440), (1, 1, 1)),
+            ((0, 0, 256), (0, 0, 756 / 14940)),
+        ):
+            for i, value in enumerate((*expected, 1)):
+                self.assertAlmostEqual(dot(matrix[4 * i : 4 * i + 4], (*point, 1)), value, 6)
+
+    @patch("scene.SNOW_SIZE", 2)
+    def test_snow_detects_changed_roof_even_after_actor_is_restored(self):
+        initial = {"state": "inactive"}
+        raw = struct.pack("<fI", 0.125, 3) * 4
+        evidence = snow_receipt(initial, raw)
+        self.assertEqual(evidence["state"], "active")
+        self.assertTrue(evidence["stable"])
+        self.assertEqual(snow_receipt(evidence, struct.pack("<fI", 0.125, 9) * 4), evidence)
+        changed = snow_receipt(evidence, struct.pack("<fI", 0.375, 3) + raw[8:])
+        self.assertFalse(snow_receipt(changed, raw)["stable"])
+        for bad in (raw[:-1], bytes(32), struct.pack("<fI", float("nan"), 0) * 4):
+            with self.assertRaises(ValueError):
+                snow_receipt(initial, bad)
+
     def test_only_selected_materials_of_a_mixed_mesh_enter_the_forward_pass(self):
         class Mesh:
             tables = {}
@@ -67,6 +114,9 @@ class EngineTests(unittest.TestCase):
         @MaterialBool
         def read_boolean(m, dst, token):
             ctypes.c_bool.from_address(dst).value = lit
+            if token == stringtoken("NoSnowOcclusion"):
+                ctypes.c_bool.from_address(dst).value = no_roof
+                return True
             return present and token == 0x2BCF29C4
 
         material_name = ctypes.create_string_buffer(80)
@@ -79,6 +129,7 @@ class EngineTests(unittest.TestCase):
             0: ctypes.cast(name, ctypes.c_void_p).value,
             9: ctypes.cast(read_boolean, ctypes.c_void_p).value,
         }
+        no_roof = False
         for present, lit in [(False, True), (True, False)]:
             self.assertEqual(mesh.classify(address, 0xA1), 0xA1)
         with self.assertRaisesRegex(ValueError, "No forward"):
@@ -87,6 +138,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(mesh.classify(address, 0xA1), FORWARD_ONLY | 0xA1)
         self.assertEqual(mesh.classify(address, 0xA4), FORWARD_ONLY | 0xA4)
         draws.verify()
+        no_roof = True
+        self.assertEqual(mesh.classify(address, 0xA1), EXCLUDE_SNOW | FORWARD_ONLY | 0xA1)
         material_name.value = BLACK_MATERIAL
         self.assertEqual(mesh.classify(address, 0xA1), LEGACY_BLACK | 0xA1)
         draws.verify()

@@ -108,10 +108,18 @@ struct Breakables {
     other_subclasses: usize,
     bind_pose: usize,
 }
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum Snow {
+    Inactive,
+    Active { depth_sha256: String, stable: bool },
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Rendered {
     index: usize,
     breakables: Breakables,
+    snow: Snow,
     passes: usize,
     color_ids: String,
     omission_colors: Vec<String>,
@@ -145,6 +153,16 @@ impl Rendered {
         let mut holds = BTreeSet::new();
         if self.breakables.held > 0 {
             holds.insert("unresolved_breakable");
+        }
+        if let Snow::Active {
+            depth_sha256,
+            stable,
+        } = &self.snow
+            && (!stable
+                || depth_sha256.len() != 64
+                || !depth_sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            holds.insert("unstable_snow_occlusion");
         }
         let c = &self.check;
         if self.ambiguous_color > 0 {
@@ -183,7 +201,7 @@ impl Rendered {
         {
             reasons.insert("repeat_incomplete_or_unstable");
         }
-        if self.breakables != repeat.breakables {
+        if self.breakables != repeat.breakables || self.snow != repeat.snow {
             reasons.insert("repeat_scenery");
         }
         if self.depth != repeat.depth || self.background_depth != repeat.background_depth {
