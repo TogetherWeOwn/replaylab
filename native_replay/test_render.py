@@ -14,7 +14,9 @@ from actors import mesh_groups
 from engine_host import validate_game
 from environment import metadata
 from layers import (
+    BLACK_MATERIAL,
     FORWARD_ONLY,
+    LEGACY_BLACK,
     LIGHTMAP_CHANNELS,
     NPR_MATERIAL,
     ActorLighting,
@@ -43,7 +45,7 @@ from render import (
     verify_mount,
     world_material_gaps,
 )
-from scene import ReadbackError
+from scene import Backdrop, ReadbackError
 from scene import surface as read_surface
 
 
@@ -65,7 +67,16 @@ class EngineTests(unittest.TestCase):
             ctypes.c_bool.from_address(dst).value = lit
             return present and token == 0x2BCF29C4
 
-        mesh.tables["material", 1] = {9: ctypes.cast(read_boolean, ctypes.c_void_p).value}
+        material_name = ctypes.create_string_buffer(80)
+
+        @ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
+        def name(m):
+            return ctypes.addressof(material_name)
+
+        mesh.tables["material", 1] = {
+            0: ctypes.cast(name, ctypes.c_void_p).value,
+            9: ctypes.cast(read_boolean, ctypes.c_void_p).value,
+        }
         for present, lit in [(False, True), (True, False)]:
             self.assertEqual(mesh.classify(address, 0xA1), 0xA1)
         with self.assertRaisesRegex(ValueError, "No forward"):
@@ -74,10 +85,40 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(mesh.classify(address, 0xA1), FORWARD_ONLY | 0xA1)
         self.assertEqual(mesh.classify(address, 0xA4), FORWARD_ONLY | 0xA4)
         draws.verify()
+        material_name.value = BLACK_MATERIAL
+        self.assertEqual(mesh.classify(address, 0xA1), LEGACY_BLACK | 0xA1)
+        draws.verify()
         material.value = 2
         self.assertEqual(mesh.classify(address, 0x21), 0x21)
         with self.assertRaisesRegex(ValueError, "Material classification failed"):
             draws.verify()
+
+    def test_core_surface_behind_a_stair_cannot_erase_the_stair(self):
+        black = struct.pack("<4e", 0, 0, 0, 1)
+        sky = struct.pack("<4e", 0.6, 0.4, 0.2, 1)
+        plane = Backdrop(struct.pack("<3f", 0, 125, 0), bytes(8) + black + bytes(8), 3, 1)
+        near = struct.pack("<fI", 4 / 100, 8)
+        distant = struct.pack("<fI", 4 / 6000, 8)
+        self.assertEqual(plane.resolve(sky * 3, near * 3), (sky * 3, near * 3))
+        expected = distant + struct.pack("<fI", 4 / 125, 8) + distant
+        self.assertEqual(plane.resolve(sky * 3, distant * 3), (sky + black + sky, expected))
+        self.assertEqual(plane.resolve(None, distant * 3), (None, expected))
+        self.assertEqual(plane.resolve(sky * 3, near * 3), (sky * 3, near * 3))
+
+    def test_core_shader_reports_range_along_a_ray(self):
+        black = struct.pack("<4e", 0, 0, 0, 1)
+        # One pixel off center at a focal length of 9/8.
+        ranges = struct.pack("<3f", 120.415946, 0, 0)
+        plane = Backdrop(ranges, black + bytes(16), 3, 1)
+        _, z = plane.resolve(None, bytes(24))
+        self.assertAlmostEqual(struct.unpack_from("<f", z)[0], 4 / 90, places=6)
+        for malformed in (0, -1, 0.5, float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                Backdrop(struct.pack("<f", malformed), black, 1, 1)
+        with self.assertRaises(ValueError):
+            Backdrop(ranges, bytes(8) + black + bytes(8), 3, 1)
+        with self.assertRaises(ValueError):
+            Backdrop(ranges, black + struct.pack("<4e", 1, 0, 0, 0) + bytes(8), 3, 1)
 
     def test_surface_distinguishes_empty_pixels_from_missing_readback(self):
         class Device:

@@ -120,6 +120,10 @@ python -B -m unittest discover -s native_replay -p test_render.py
 
 The comparison checks the original files, camera identities, color and depth surfaces, both owner masks and hold reasons. It reports pass counts separately. Different pass counts are expected. Any pixel disagreement needs investigation.
 
+### Check the depth at doorways
+
+Some Midtown arches use a core black material that compares depth in the opposite direction from the rest of the map. ReplayLab asks the engine to draw that material into two extra surfaces once per camera. One carries the distance to the camera in 32-bit floats. The other carries the original color. ReplayLab converts distance to projected depth and keeps the nearest surface before calculating ownership. Disagreement between the material's coverage and its distance samples fails the frame.
+
 ## Limits
 
 This is an experimental replay renderer for stills. The camera, layer sequence and presentation belong to ReplayLab. The game's render device, world, skinned model materials and lighting shaders do the drawing. The full game client does considerably more. The host reconstructs the static map, selected actors, active standard breakables and recorded vaults. Other subclasses of breakables, temporary props, nearby players and gameplay effects can be missing. Dynamic illumination, fog, translucency and final grading can differ from actual play. Warnings about missing assets need review. The mask describes depth-writing pixels and may miss transparent or emissive effects. Keep visibly different frames out of the training set.

@@ -4,7 +4,9 @@ import ctypes as C
 import math
 import struct
 import time
+from array import array
 from contextlib import contextmanager
+from itertools import compress
 
 from actors import actors
 from engine_host import I, P, S, gpu, note, ptr, require, rs, ss, u64, ui, vd
@@ -167,6 +169,7 @@ def update(app):
 
 @contextmanager
 def at_tick(app, rows, assets, props=()):
+    app.backdrop_view = None
     with actors(app, rows, assets, props) as placed:
         app.invoke(wr, 32, None)
         update(app)
@@ -198,7 +201,7 @@ def surface(app, texture, width, height, fmt):
     result = app.invoke("view", 45, P, ptr(out), (u64, texture))
     require(result == C.addressof(out) and out.value, "Missing texture")
     rect = (I * 4)(0, 0, width, height)
-    pitch = width * 8
+    pitch = width * (4 if fmt == 17 else 8)
     buf = (C.c_ubyte * (pitch * height))()
     C.memset(C.addressof(buf), 0x6D, C.sizeof(buf))
     ok = app.invoke(
@@ -222,7 +225,61 @@ def surface(app, texture, width, height, fmt):
     return raw
 
 
+class Backdrop:
+    """Static, single-sided black portals drawn with the core range shader."""
+
+    def __init__(self, ranges, color, width, height):
+        size = width * height
+        require(len(ranges) == size * 4 and len(color) == size * 8, "Backdrop size")
+        self.indices = array("I", compress(range(size), memoryview(ranges).cast("I")))
+        self.depth = array("f")
+        self.color = array("Q")
+        distances = memoryview(ranges).cast("f")
+        pixels = memoryview(color).cast("Q")
+        # Opaque black in RGBA16F has one nonzero byte. The per-index check
+        # below accounts for every such byte, including at the frame edges.
+        require(
+            color.count(b"\0") == len(color) - len(self.indices),
+            "Backdrop coverage changed",
+        )
+        # The core shader writes Euclidean range. Our fly camera projects 4 / view_z.
+        focal = width * 0.375
+        for i in self.indices:
+            y, x = divmod(i, width)
+            length = math.hypot((x + 0.5 - width / 2) / focal, (y + 0.5 - height / 2) / focal, 1)
+            require(
+                pixels[i] == 0x3C00000000000000 and math.isfinite(distances[i]) and distances[i] > 0,
+                "Invalid core surface",
+            )
+            z = 4 * length / distances[i]
+            require(0 < z <= 1.00001, "Invalid backdrop depth")
+            self.depth.append(min(z, 1))
+            self.color.append(pixels[i])
+
+    def resolve(self, rgb, depth):
+        src = memoryview(depth).cast("f")
+        out = shade = None
+        for n, i in enumerate(self.indices):
+            if self.depth[n] <= src[i * 2]:
+                continue
+            if out is None:
+                out = bytearray(depth)
+                dst = memoryview(out).cast("f")
+                if rgb is not None:
+                    shade = bytearray(rgb)
+                    pixel = memoryview(shade).cast("Q")
+            dst[i * 2] = self.depth[n]
+            if shade is not None:
+                pixel[i] = self.color[n]
+        return (rgb if shade is None else bytes(shade), depth if out is None else bytes(out))
+
+
 def frame(app, row, w, h, with_color=True):
+    camera_id = (w, h, tuple(row["position"]), tuple(row["angles"]))
+    if getattr(app, "backdrop_view", None) != camera_id:
+        app.backdrop_view = camera_id
+        app.backdrop = None
+    app.backdrop_targets = None
     app.invoke(ss, 61, None, (I, w), (I, h))
     vp = Viewport(1, 0, 0, w, h, 0, 1)
     sw = app.interfaces["sw"]
@@ -262,4 +319,12 @@ def frame(app, row, w, h, with_color=True):
     require(app.dispatches == ["ok"], f"Unexpected lighting dispatch {app.dispatches}")
     color = surface(app, app.hdr, w, h, 15) if with_color else None
     depth = surface(app, app.depth, w, h, 48)
+    if app.backdrop_targets is not None:
+        distance, shade = app.backdrop_targets
+        app.backdrop = Backdrop(
+            surface(app, distance, w, h, 17), surface(app, shade, w, h, 15), w, h
+        )
+    if app.draws.black:
+        require(app.backdrop is not None, "Missing backdrop")
+        return app.backdrop.resolve(color, depth)
     return color, depth

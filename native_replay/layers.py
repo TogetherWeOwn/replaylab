@@ -36,6 +36,9 @@ def stringtoken(s):
 # A mesh may mix deferred fragments and forward-only materials. Filtering just
 # the whole object also draws its encoded normals onto the single HDR surface.
 FORWARD_ONLY = 1 << 20
+LEGACY_BLACK = 1 << 21
+BLACK_MATERIAL = b"materials/dev/black_cheap.vmat"
+MaterialName = F(S, P)
 FORWARD_ATTRIBUTE = stringtoken("ForwardLayerOnly")
 DrawFlags = F(ui, P, ui)
 MaterialBool = F(C.c_bool, P, P, ui)
@@ -46,6 +49,7 @@ class MaterialDraws:
         self.app = app
         self.error = None
         self.found = False
+        self.black = False
         self.classify = DrawFlags(self.flags)
         app.invoke("MeshSystem001", 37, None, (DrawFlags, self.classify))
 
@@ -57,6 +61,10 @@ class MaterialDraws:
             methods = self.app.tables.get(("material", table)) or self.app.verify_table(
                 "material", table
             )
+            require(not flags & LEGACY_BLACK, "Backdrop flag already in use")
+            if MaterialName(methods[0])(material) == BLACK_MATERIAL:
+                self.black = True
+                return flags | LEGACY_BLACK
             value = C.c_bool()
             if (
                 MaterialBool(methods[9])(material, C.byref(value), FORWARD_ATTRIBUTE)
@@ -145,6 +153,7 @@ def prepass(app, vp, depth):
     pre.clear = 0x300
     pre.depth = depth
     pre.include |= 1
+    pre.exclude_draw |= LEGACY_BLACK
     render = layer(app, vp, b"WorldSurface", "Deferred")
     render.depth = depth
     render.flags |= 0x401000
@@ -154,6 +163,7 @@ def prepass(app, vp, depth):
         render.colors[i] = handle
     render.target_settings = 0x100
     render.include |= 1
+    render.exclude_draw |= LEGACY_BLACK
     render.exclude |= 0x100
 
 
@@ -441,6 +451,11 @@ def sky_layer(app, vp, angles, result, depth):
     sky.include |= 0x2000000000000000
 
 
+def clear_color(surface, alpha):
+    address = C.addressof(surface) + 0x5D0
+    struct.pack_into("<H2x4f", (C.c_ubyte * 20).from_address(address), 0, 1, 0, 0, 0, alpha)
+
+
 def mount(app, vp, depth, angles):
     desc = (I * 5)(vp.width, vp.height, 15, 0, 0x40D)
     result = app.invoke("view", 88, u64, (S, b"HDRColor"), ptr(desc), (I, 0))
@@ -454,16 +469,7 @@ def mount(app, vp, depth, angles):
     clear.clear = 0xFF
     clear.target_settings = 1
     # Set alpha explicitly. Opaque shaders can leave the destination alpha intact.
-    struct.pack_into(
-        "<H2x4f",
-        (C.c_ubyte * 20).from_address(C.addressof(clear) + 0x5D0),
-        0,
-        1,
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-    )
+    clear_color(clear, 1.0)
     projection(app, vp, angles)
 
     def live(handle):
@@ -553,6 +559,28 @@ def target(app, vp, title, fmt):
     return obj
 
 
+def backdrop(app, vp):
+    # The core black shader tests LessEqual. The rest of Midtown uses reverse
+    # depth. Ask the two native passes for their range and color without a DSV.
+    def draw_pass(mode, fmt):
+        title = b"Backdrop" + mode.encode()
+        handle = target(app, vp, title, fmt)
+        surface = layer(app, vp, title, mode)
+        surface.include |= 1
+        surface.exclude |= 0x100
+        surface.require_draw = LEGACY_BLACK
+        surface.color_count = 1
+        surface.colors[0] = handle
+        surface.flags |= 0x400000
+        surface.target_settings = 1
+        surface.clear = 1
+        clear_color(surface, 0.0)
+        app.invoke(vd, 44, None, (u64, handle))
+        return handle
+
+    return draw_pass("Depth", 17), draw_pass("Forward", 15)
+
+
 def draw(app, vp, angles):
     require(app.invoke(gpu, 169, C.c_bool), "Requires 32-bit depth with stencil")
     color = target(app, vp, b"replayColor", 37)
@@ -567,6 +595,8 @@ def draw(app, vp, angles):
         surface_defaults(app)
         prepass(app, vp, depth)
         mount(app, vp, depth, angles)
+        if app.draws.black and app.backdrop is None:
+            app.backdrop_targets = backdrop(app, vp)
         for obj in app.attachments:
             app.invoke(vd, 44, None, (u64, obj))
     finally:
