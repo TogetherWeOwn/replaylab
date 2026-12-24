@@ -45,6 +45,8 @@ struct Report {
     demo: String,
     match_id: u32,
     active_play: bool,
+    #[serde(default)]
+    confirmation_requested: bool,
     profile: String,
     capture_size: [u32; 2],
     labels_produced: usize,
@@ -70,6 +72,7 @@ struct Frame {
     background_nonfinite: usize,
     outside_color: u64,
     native: crate::engine::Rendered,
+    confirmation: Option<crate::engine::Rendered>,
 }
 #[derive(Deserialize)]
 struct Actor {
@@ -169,6 +172,14 @@ fn items(frame: &Frame, ordinary: &BTreeSet<[u32; 2]>) -> Result<Vec<Item>> {
         frame.actors.len(),
         objects.iter().map(|o| o.pixels).sum(),
     )?;
+    if let Some(repeat) = &frame.confirmation {
+        let changes = frame.native.differences(repeat, frame.actors.len());
+        ensure!(
+            changes.is_empty(),
+            "Confirmation disagrees on row {}: {changes:?}",
+            frame.row
+        );
+    }
     for role in ["unit", "hero"] {
         let participant = frame
             .actors
@@ -267,7 +278,7 @@ fn sample(
     })
 }
 
-fn approved(path: &Path, only: Option<&str>) -> Result<Vec<Sample>> {
+fn approved(path: &Path, only: Option<&str>, require_confirmation: bool) -> Result<Vec<Sample>> {
     let review: Review = read(path)?;
     ensure!(
         review.schema == 1 && review.reviewed_sizes == [320, 640] && !review.runs.is_empty(),
@@ -290,6 +301,17 @@ fn approved(path: &Path, only: Option<&str>) -> Result<Vec<Sample>> {
         );
         let report: Report = read(&path)?;
         report.mounted.check()?;
+        ensure!(
+            !require_confirmation || report.confirmation_requested,
+            "Independent confirmation required"
+        );
+        ensure!(
+            report
+                .frames
+                .iter()
+                .all(|f| f.confirmation.is_some() == report.confirmation_requested),
+            "Partial confirmation"
+        );
         ensure!(
             report.unresolved_textures_or_models.is_empty(),
             "Unresolved actor or lighting inputs"
@@ -344,7 +366,7 @@ fn approved(path: &Path, only: Option<&str>) -> Result<Vec<Sample>> {
 }
 
 pub(crate) fn verify(path: &Path, s: &Sample) -> Result<()> {
-    let choices = approved(path, Some(&s.hash))?;
+    let choices = approved(path, Some(&s.hash), false)?;
     ensure!(
         choices.len() == 1 && serde_json::to_value(&choices[0])? == serde_json::to_value(s)?,
         "Sample differs from the native review"
@@ -404,7 +426,13 @@ fn pair(stage: &Path, samples: &[Sample]) -> Result<usize> {
     Ok(count)
 }
 
-pub(crate) fn run(home: &Path, review: &Path, out: &Path, preview: bool) -> Result<()> {
+pub(crate) fn run(
+    home: &Path,
+    review: &Path,
+    out: &Path,
+    preview: bool,
+    require_confirmation: bool,
+) -> Result<()> {
     ensure!(!out.exists(), "Choose a new paired dataset folder");
     let parent = out
         .parent()
@@ -413,7 +441,7 @@ pub(crate) fn run(home: &Path, review: &Path, out: &Path, preview: bool) -> Resu
     let stage = tempfile::tempdir_in(parent)?;
     let dir = stage.path();
     let digest = sha(review)?;
-    let samples = approved(review, None)?;
+    let samples = approved(review, None, require_confirmation)?;
     let mut roster = roster::Roster::current(home)?;
     roster.units(home, &npc::Catalog::training(home)?)?;
     roster.pin_targets(home)?;
@@ -458,7 +486,7 @@ pub(crate) fn run(home: &Path, review: &Path, out: &Path, preview: bool) -> Resu
     ensure!(sha(review)? == digest, "Selection changed during export");
     let report = json!({"schema":1,"evidence":"engine_mask","review_sha256":digest,"sizes":[320,640],
         "images_per_size":batch.samples.len(),"objects_per_size":count,"classes":batch.classes.len(),
-        "clock_receipts":0,"notes":"Native engine renders. No game-window captures or HUD. Coverage only."});
+        "clock_receipts":0,"required_confirmation":require_confirmation,"notes":"Native engine renders. No game-window captures or HUD. Coverage only."});
     write(&dir.join("paired.json"), &report)?;
     fs::rename(dir, out)?;
     println!("{report}");
@@ -491,6 +519,37 @@ mod tests {
         let result = items(&serde_json::from_value(still())?, &BTreeSet::new())?;
         assert_eq!(result.len(), 2);
         assert_eq!(result[1].bbox, [2550, 20, 2560, 30]);
+        Ok(())
+    }
+
+    #[test]
+    fn approved_confirmation_must_match_raw_surfaces_and_instances() -> Result<()> {
+        let mut frame = still();
+        frame["confirmation"] = frame["native"].clone();
+        let verify = |v: Value| items(&serde_json::from_value(v)?, &BTreeSet::new());
+        assert_eq!(verify(frame.clone())?.len(), 2);
+        for (path, replacement) in [
+            ("/depth", json!("1".repeat(64))),
+            ("/background_depth", json!("2".repeat(64))),
+            ("/background_color", json!("3".repeat(64))),
+            ("/color_ids", json!("4".repeat(64))),
+            ("/ids", json!("5".repeat(64))),
+            ("/omission_colors/1", json!("6".repeat(64))),
+            ("/breakables/active", json!(9)),
+            ("/check/foreground", json!(199)),
+            ("/index", json!(1)),
+            ("/check/restored_depth", json!(false)),
+            ("/passes", json!(6)),
+        ] {
+            let mut changed = frame.clone();
+            *changed["confirmation"].pointer_mut(path).unwrap() = replacement;
+            assert!(verify(changed).is_err(), "{path}");
+        }
+        let mut changed = frame;
+        for key in ["color", "restored_color"] {
+            changed["confirmation"][key] = json!("0".repeat(64));
+        }
+        assert!(verify(changed).is_err());
         Ok(())
     }
 

@@ -72,6 +72,9 @@ enum Action {
         review: PathBuf,
         /// New parent directory for both datasets.
         out: PathBuf,
+        /// Accept only frames reproduced exactly with individual actor omissions.
+        #[arg(long)]
+        require_confirmation: bool,
         /// Draw class-colored box overlays in a separate folder at each size.
         #[arg(long, visible_alias = "previews")]
         preview: bool,
@@ -793,7 +796,8 @@ fn main() -> Result<()> {
             review,
             out,
             preview,
-        } => engine_pairs::run(&dir, &review, &out, preview)?,
+            require_confirmation,
+        } => engine_pairs::run(&dir, &review, &out, preview, require_confirmation)?,
         Action::World { out, prepared } => {
             let study = install::Study::open(&dir, prepared)?;
             world::write(&study, &out)?;

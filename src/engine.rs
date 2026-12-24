@@ -31,6 +31,9 @@ pub(crate) struct Options {
     /// Check one actor per omission for comparison against grouped rendering.
     #[arg(long)]
     individual: bool,
+    /// Recheck every camera in a new engine process with one omission per actor.
+    #[arg(long, conflicts_with = "individual")]
+    confirm: bool,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +97,7 @@ struct RenderInfo {
     unresolved: Vec<String>,
     profile: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 struct Breakables {
     engine: u32,
     #[serde(default)]
@@ -169,6 +172,34 @@ impl Rendered {
             holds.insert("inconsistent_depth");
         }
         holds
+    }
+
+    pub(crate) fn differences(&self, repeat: &Self, count: usize) -> BTreeSet<&'static str> {
+        let mut reasons = BTreeSet::new();
+        if !repeat.omission_codes.is_empty()
+            || repeat
+                .verify(self.index, count, self.check.foreground)
+                .is_err()
+        {
+            reasons.insert("repeat_incomplete_or_unstable");
+        }
+        if self.breakables != repeat.breakables {
+            reasons.insert("repeat_scenery");
+        }
+        if self.depth != repeat.depth || self.background_depth != repeat.background_depth {
+            reasons.insert("repeat_depth");
+        }
+        if self.color != repeat.color
+            || self.background_color != repeat.background_color
+            || self.channels != repeat.channels
+            || (self.omission_codes.is_empty() && self.omission_colors != repeat.omission_colors)
+        {
+            reasons.insert("repeat_color");
+        }
+        if self.ids != repeat.ids || self.color_ids != repeat.color_ids {
+            reasons.insert("repeat_ownership");
+        }
+        reasons
     }
 
     pub(crate) fn check_clock(&self, view: &Value) -> Result<()> {
@@ -792,6 +823,52 @@ fn publish(
     )
 }
 
+fn confirm(
+    work: &Path,
+    expected: &RenderInfo,
+    requests: &[Request<'_>],
+    frames: &mut [Value],
+) -> Result<usize> {
+    let mut total = 0;
+    for rows in segments(requests.iter().map(|r| r.actors.len() + 3)) {
+        let (dir, rerun) = invoke(work, &rows)?;
+        ensure!(
+            &rerun.info == expected && rerun.frames.len() == rows.len(),
+            "Confirmation changed the rendering inputs"
+        );
+        for (i, repeat) in rows.zip(rerun.frames) {
+            let req = &requests[i];
+            ensure!(
+                repeat.index == req.index && repeat.omission_codes.is_empty(),
+                "Expected individual confirmation of row {}",
+                req.index
+            );
+            let path = dir.path().join(req.index.to_string());
+            for (ext, digest) in [
+                ("hdr", &repeat.color),
+                ("empty", &repeat.background_color),
+                ("ids", &repeat.ids),
+                ("colorids", &repeat.color_ids),
+            ] {
+                ensure!(
+                    install::sha(&path.with_extension(ext))? == *digest,
+                    "Damaged confirmation surface"
+                );
+            }
+            let frame = &mut frames[i];
+            let primary: Rendered = serde_json::from_value(frame["native"].clone())?;
+            let reasons = primary.differences(&repeat, req.actors.len());
+            frame["holds"]
+                .as_array_mut()
+                .context("Missing hold list")?
+                .extend(reasons.into_iter().map(Value::from));
+            total += repeat.passes;
+            frame["confirmation"] = json!(repeat);
+        }
+    }
+    Ok(total)
+}
+
 impl Options {
     pub(crate) fn run(self, home: &Path) -> Result<()> {
         ensure!(
@@ -874,8 +951,12 @@ impl Options {
         prepare_child(work, game)?;
         let verified: Value = read(&work.join("world.json"))?;
         let (display, color) = display::Display::prepare(work, game, &verified, self.width)?;
-        let job = json!({"schema":1,"width":self.width,"game":game,"entries":ledger,"cache":home.join("actors"),"rows":requests,"display":color});
-        write(&work.join("job.json"), &job)?;
+        let prepare_job = |rows: &[Request<'_>]| {
+            let job = json!({"schema":1,"width":self.width,"game":game,"entries":ledger,
+                "cache":home.join("actors"),"rows":rows,"display":color});
+            write(&work.join("job.json"), &job)
+        };
+        prepare_job(&requests)?;
         let mut frames = Vec::new();
         let mut total = 0;
         let mut first = None;
@@ -921,6 +1002,13 @@ impl Options {
             }
         }
         let result = first.context("No requests rendered")?;
+        if self.confirm {
+            for req in &mut requests {
+                req.omission_codes.clear();
+            }
+            prepare_job(&requests)?;
+            total += confirm(work, &result, &requests, &mut frames)?;
+        }
         recording.check()?;
         inputs.check()?;
         ensure!(
@@ -929,7 +1017,7 @@ impl Options {
         );
         let summary = json!({"schema":1,"status":"native_review_only","labels_produced":0,"match_id":mid,
             "demo":idx.demo,"source":source,"profile":result.profile,"study_sha256":queue["study_sha256"],
-            "active_play":true,"producer_sha256":install::sha(&std::env::current_exe()?)?,"queue_sha256":install::sha(&self.plan.join("queue.json"))?,"capture_size":[self.width,self.width*9/16],
+            "active_play":true,"confirmation_requested":self.confirm,"producer_sha256":install::sha(&std::env::current_exe()?)?,"queue_sha256":install::sha(&self.plan.join("queue.json"))?,"capture_size":[self.width,self.width*9/16],
             "projection":"horizontal focal length 0.375 times width, free camera",
             "color":color,"boxes":"half-open source xyxy",
             "adapter":result.adapter,"lightmaps":result.lightmaps,

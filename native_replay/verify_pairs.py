@@ -114,13 +114,46 @@ def bounds(pixels):
     return boxes
 
 
+def check_confirmation(frame, requested):
+    repeat = frame.get("confirmation")
+    check(isinstance(repeat, dict) == requested, "Confirmation receipt")
+    if not requested:
+        return
+    original = frame["native"]
+    count = len(frame["actors"])
+    check(
+        repeat["omission_codes"] == []
+        and repeat["passes"] == count + 3
+        and len(repeat["omission_colors"]) == count,
+        "Expected an individual omission for each actor",
+    )
+    for key in (
+        "index", "breakables", "ids", "color_ids", "channels", "restored_channels",
+        "color", "background_color", "depth", "background_depth",
+        "restored_color", "restored_depth", "check", "ambiguous_color", "nonfinite_omissions",
+    ):
+        check(repeat[key] == original[key], f"Independent render differs on {key}")
+    check(
+        repeat["color"] == repeat["restored_color"]
+        and repeat["depth"] == repeat["restored_depth"]
+        and not repeat["nonfinite_omissions"]
+        and not repeat["ambiguous_color"],
+        "Unstable confirmation",
+    )
+    if not original["omission_codes"]:
+        check(repeat["omission_colors"] == original["omission_colors"], "Changed omissions")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paired", type=Path)
     parser.add_argument("--preview", action="store_true")
+    parser.add_argument("--require-confirmation", action="store_true")
     args = parser.parse_args()
     base = args.paired.resolve(strict=True)
     paired = read(base / "paired.json")
+    if args.require_confirmation:
+        check(paired.get("required_confirmation") is True, "Export did not require confirmation")
     approval = read(base / "approved.json")
     samples = approval["samples"]
     classes = approval["classes"]
@@ -179,11 +212,16 @@ def main():
                     and manifest["status"] == "native_review_only",
                     "Render type",
                 )
+                requested = manifest.get("confirmation_requested", False)
+                check(type(requested) is bool, "Invalid confirmation mode")
+                if paired.get("required_confirmation"):
+                    check(requested, "Missing independent run")
                 ordinary = set()
                 for n in run["accepted"]:
                     frames = [f for f in manifest["frames"] if f["row"] == n]
                     check(len(frames) == 1 and not frames[0]["holds"], "Failed approval")
                     frame = frames[0]
+                    check_confirmation(frame, requested)
                     check(frame["image_sha256"] not in approved, "Repeated approval")
                     ordinary.update(
                         (n, tuple(a["actor"]))
@@ -361,6 +399,7 @@ def main():
                 max_source_pixel_error=max_error,
                 preview=args.preview,
                 independent_color=True,
+                required_confirmation=paired.get("required_confirmation", False),
             ),
             sort_keys=True,
         )

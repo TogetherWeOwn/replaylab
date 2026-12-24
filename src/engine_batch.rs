@@ -34,6 +34,9 @@ pub(crate) struct Batch {
     /// Recheck finished matches and continue locally with the original inputs.
     #[arg(long)]
     resume: bool,
+    /// Compare each frame to an independent run that omits one actor at a time.
+    #[arg(long, conflicts_with = "resume")]
+    confirm: bool,
     /// Target families in a fresh plan. Default all eligible small targets.
     #[arg(long,value_enum,conflicts_with_all=["resume","plan"])]
     encounters: Option<Encounters>,
@@ -66,6 +69,8 @@ struct Selection {
     producer_sha256: String,
     profile: String,
     per_zone: u8,
+    #[serde(default)]
+    confirm: bool,
     encounters: Encounters,
     recordings: Vec<Recording>,
 }
@@ -179,6 +184,7 @@ impl Batch {
             producer_sha256: producer.to_owned(),
             profile: profile_digest(),
             per_zone: self.per_zone.unwrap_or(1),
+            confirm: self.confirm,
             encounters: self.encounters.unwrap_or(Encounters::All),
             recordings,
         })
@@ -238,7 +244,7 @@ impl Batch {
             "Game changed during capture"
         );
         let review = json!({"schema":1,"reviewed_sizes":[320,640],"runs":runs});
-        let summary = json!({"schema":1,"status":"review_required","labels_produced":0,"masks":stats,"matches":matches,"source":source,
+        let summary = json!({"schema":1,"status":"review_required","labels_produced":0,"confirmation_requested":input.confirm,"masks":stats,"matches":matches,"source":source,
             "note":"Counts cover visible mask instances in all captured frames, including held frames. They are not approved samples."});
         persist(&self.out.join("review-template.json"), &review)?;
         persist(&self.out.join("summary.json"), &summary)?;
@@ -319,6 +325,7 @@ impl Recording {
                 width: 2560,
                 rows: Vec::new(),
                 individual: false,
+                confirm: input.confirm,
             }
             .run(home)?;
         }
@@ -332,6 +339,7 @@ impl Recording {
                 && report["labels_produced"] == 0
                 && report["capture_size"] == json!([2560, 1440])
                 && report["profile"] == input.profile
+                && report["confirmation_requested"] == input.confirm
                 && report["producer_sha256"] == input.producer_sha256
                 && report["match_id"] == mid
                 && report["demo"] == self.demo
@@ -350,7 +358,9 @@ impl Recording {
         );
         for (i, (frame, view)) in frames.iter().zip(rows).enumerate() {
             ensure!(
-                frame["row"] == i && frame["view"] == *view,
+                frame["row"] == i
+                    && frame["view"] == *view
+                    && frame["confirmation"].is_object() == input.confirm,
                 "Camera changed"
             );
             stats.observe(mid, &dir, i, frame)?;
@@ -431,6 +441,8 @@ mod tests {
             "--resume",
             "--matches 100,200",
             "--plan foo --plan bar",
+            "--plan foo --confirm",
+            "--matches 100 --confirm",
             "--download 2 --max-lookups 6",
             "--download 2 --fill-from sample --group-goal 2",
         ] {
@@ -445,6 +457,7 @@ mod tests {
             "--matches 8 --download 2",
             "--resume --download 1",
             "--resume --per-zone 2",
+            "--resume --confirm",
             "--matches 5 --per-zone 33",
             "--plan foo --max-lookups 12",
             "--resume --hero 5",
