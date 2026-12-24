@@ -102,8 +102,8 @@ struct RenderInfo {
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Breakables {
     engine: u32,
-    #[serde(default)]
     vaults: usize,
+    vault_actors: Vec<[u32; 2]>,
     active: usize,
     inactive: usize,
     held: usize,
@@ -222,12 +222,33 @@ impl Rendered {
         reasons
     }
 
-    pub(crate) fn check_clock(&self, view: &Value) -> Result<()> {
+    pub(crate) fn check_scene(
+        &self,
+        view: &Value,
+        actors: impl Iterator<Item = [u32; 2]>,
+    ) -> Result<()> {
+        let drawn = actors.collect::<BTreeSet<_>>();
+        let ids = &self.breakables.vault_actors;
         ensure!(
             view["engine"] == self.breakables.engine
                 && self.breakables.bind_pose <= self.breakables.active
-                && self.breakables.vaults <= self.breakables.active,
+                && ids.len() == self.breakables.vaults
+                && ids.len() <= self.breakables.active
+                && ids
+                    .iter()
+                    .all(|v| v[0] != 0 && !drawn.iter().any(|a| a[0] == v[0]))
+                && ids.iter().map(|k| k[0]).collect::<BTreeSet<_>>().len() == ids.len(),
             "Inconsistent breakable evidence"
+        );
+        let watch: Vec<crate::plan::fights::Bystander> =
+            serde_json::from_value(view["comparison"]["bystanders"].clone())?;
+        ensure!(
+            crate::plan::fights::represented(
+                &watch,
+                |key| drawn.contains(&key),
+                |key| ids.contains(&key)
+            ),
+            "Incomplete camera cast"
         );
         Ok(())
     }
@@ -721,7 +742,10 @@ fn publish(
 ) -> Result<Value> {
     use install::sha;
     let height = width * 9 / 16;
-    frame.check_clock(req.view)?;
+    frame.check_scene(
+        req.view,
+        req.identities.iter().map(|&(id, serial, _)| [id, serial]),
+    )?;
     ensure!(
         frame.index == req.index
             && frame.omission_colors.len() + 3 == frame.passes
@@ -1039,7 +1063,7 @@ impl Options {
         );
         let summary = json!({"schema":1,"status":"native_review_only","labels_produced":0,"match_id":mid,
             "demo":idx.demo,"source":source,"profile":result.profile,"study_sha256":queue["study_sha256"],
-            "active_play":true,"visibility_schema":1,"confirmation_requested":self.confirm,"producer_sha256":install::sha(&std::env::current_exe()?)?,"queue_sha256":install::sha(&self.plan.join("queue.json"))?,"capture_size":[self.width,self.width*9/16],
+            "active_play":true,"visibility_schema":2,"confirmation_requested":self.confirm,"producer_sha256":install::sha(&std::env::current_exe()?)?,"queue_sha256":install::sha(&self.plan.join("queue.json"))?,"capture_size":[self.width,self.width*9/16],
             "projection":"horizontal focal length 0.375 times width, free camera",
             "color":color,"boxes":"half-open source xyxy",
             "adapter":result.adapter,"lightmaps":result.lightmaps,

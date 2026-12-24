@@ -582,12 +582,17 @@ class EngineTests(unittest.TestCase):
         props, receipt = select(row)
         self.assertEqual(props, [("models/crate.vmdl", item)])
         self.assertEqual(
-            receipt, dict(engine=201, active=1, vaults=0, bind_pose=1, inactive=2, held=0, other_subclasses=1)
+            receipt,
+            dict(
+                engine=201, active=1, vaults=0, vault_actors=[], bind_pose=1, inactive=2,
+                held=0, other_subclasses=1,
+            ),
         )
         vault = dict(item, entity=4, kind="vault")
         scenery, receipt = select(row, objects=[item, vault])
         self.assertEqual(scenery, [("models/crate.vmdl", item), ("models/crate.vmdl", vault)])
         self.assertEqual((receipt["active"], receipt["vaults"]), (2, 1))
+        self.assertEqual(receipt["vault_actors"], [[4, 89]])
         with self.assertRaisesRegex(ValueError, "prop class"):
             select(row, objects=[dict(vault, kind="unknown")])
         with self.assertRaisesRegex(ValueError, "clock"):

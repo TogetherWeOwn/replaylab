@@ -155,6 +155,31 @@ def check_confirmation(frame, requested):
         check(repeat["omission_colors"] == original["omission_colors"], "Changed omissions")
 
 
+def check_cast(frame):
+    props = frame["native"]["breakables"]
+    ids = {tuple(pair) for pair in props["vault_actors"]}
+    actors = {tuple(a["actor"]) for a in frame["actors"]}
+    check(
+        len(ids) == len(props["vault_actors"]) == props["vaults"] <= props["active"]
+        and all(len(key) == 2 and key[0] > 0 for key in ids)
+        and not {key[0] for key in ids}.intersection(key[0] for key in actors)
+        and len({key[0] for key in ids}) == len(ids),
+        "Invalid vault identities",
+    )
+    for person in frame["view"]["comparison"]["bystanders"]:
+        key = tuple(person["actor"])
+        check(person["transitioning"] is False, "Unresolved respawn")
+        if person["class_in_scope"] is True:
+            check(key in actors, "Actor omitted from the camera")
+        else:
+            check(
+                person["class_in_scope"] is False
+                and person["class"] == "neutral_sinners_sacrifice"
+                and key in ids,
+                "Unverified obstruction",
+            )
+
+
 def check_visibility(frame):
     check(frame["native"].get("snow") is not None, "Missing season evidence")
     repeat = frame.get("confirmation")
@@ -198,7 +223,7 @@ def main():
     if args.require_confirmation:
         check(paired.get("required_confirmation") is True, "Export did not require confirmation")
     visibility = paired.get("visibility_schema")
-    check(visibility is None or type(visibility) is int and visibility == 1, "Unknown visibility format")
+    check(visibility is None or type(visibility) is int and visibility in (1, 2), "Unknown visibility format")
     approval = read(base / "approved.json")
     samples = approval["samples"]
     classes = approval["classes"]
@@ -270,6 +295,8 @@ def main():
                     check_confirmation(frame, requested)
                     if visibility:
                         check_visibility(frame)
+                    if visibility == 2:
+                        check_cast(frame)
                     check(frame["image_sha256"] not in approved, "Repeated approval")
                     ordinary.update(
                         (n, tuple(a["actor"]))

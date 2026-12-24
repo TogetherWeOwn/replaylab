@@ -20,6 +20,7 @@ struct PropClock {
 }
 #[derive(Deserialize)]
 struct PropId {
+    kind: Option<String>,
     entity: u32,
     serial: u32,
 }

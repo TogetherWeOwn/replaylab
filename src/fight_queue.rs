@@ -363,6 +363,27 @@ impl Criteria {
             {
                 continue;
             }
+            if motion.frame == StudyFrame::Native {
+                let t = v.camera.tick;
+                let watch = v
+                    .bystanders
+                    .as_deref()
+                    .context("Missing native watch list")?;
+                let props = motion.breakables.as_ref().and_then(|b| b.frames.get(&t));
+                if !super::super::represented(
+                    watch,
+                    |id| samples.contains_key(&(t, id)),
+                    |id| {
+                        props.is_some_and(|p| {
+                            p.active.iter().any(|a| {
+                                a.kind.as_deref() == Some("vault") && id == [a.entity, a.serial]
+                            })
+                        })
+                    },
+                ) {
+                    continue;
+                }
+            }
             let status = |actor| -> Result<Option<Support>> {
                 let s = samples
                     .get(&(v.camera.tick, actor))

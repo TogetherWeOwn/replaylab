@@ -171,7 +171,9 @@ fn items(frame: &Frame, ordinary: &BTreeSet<[u32; 2]>) -> Result<Vec<Item>> {
         });
     }
     ensure!(!objects.is_empty(), "No visible actors");
-    frame.native.check_clock(&frame.view)?;
+    frame
+        .native
+        .check_scene(&frame.view, frame.actors.iter().map(|a| a.actor))?;
     frame.native.verify(
         frame.row,
         frame.actors.len(),
@@ -340,7 +342,7 @@ fn approved(path: &Path, only: Option<&str>, require_confirmation: bool) -> Resu
                 && report.status == "native_review_only"
                 && report.source == source
                 && report.active_play
-                && report.visibility_schema == 1
+                && report.visibility_schema == 2
                 && report.labels_produced == 0
                 && report.capture_size == [2560, 1440]
                 && report.profile == crate::engine::profile_digest(),
@@ -506,7 +508,7 @@ pub(crate) fn run(
     ensure!(sha(review)? == digest, "Selection changed during export");
     let report = json!({"schema":1,"evidence":"engine_mask","review_sha256":digest,"sizes":[320,640],
         "images_per_size":batch.samples.len(),"objects_per_size":count,"classes":batch.classes.len(),
-        "clock_receipts":0,"visibility_schema":1,"required_confirmation":require_confirmation,"notes":"Native engine renders. No game-window captures or HUD. Coverage only."});
+        "clock_receipts":0,"visibility_schema":2,"required_confirmation":require_confirmation,"notes":"Native engine renders. No game-window captures or HUD. Coverage only."});
     write(&dir.join("paired.json"), &report)?;
     fs::rename(dir, out)?;
     println!("{report}");
@@ -520,18 +522,42 @@ mod tests {
         let sha = "d".repeat(64);
         json!({
             "row":0,
-            "view":{"mode":"fly","engine":9857,"held_peers":0,"comparison":{"hero":[77,98],"unit":[3412,96],"class":"neutral_drain_creature"}},
+            "view":{"mode":"fly","engine":9857,"held_peers":0,"comparison":{"bystanders":[],"hero":[77,98],"unit":[3412,96],"class":"neutral_drain_creature"}},
             "actors":[
                 {"actor":[77,98],"class":"hero_67","source":"hero_67","team":3,"instance":1,"pixels":100,"xyxy":[30,30,40,40],"omitted_pixels":97,"omitted_xyxy":[30,30,40,40],"changed_pixels":99,"changed_xyxy":[30,30,40,40]},
                 {"actor":[3412,96],"class":"neutral_drain_creature","source":"neutral_drain_creature","team":4,"instance":2,"pixels":100,"xyxy":[2550,20,2560,30],"omitted_pixels":100,"omitted_xyxy":[2550,20,2560,30],"changed_pixels":100,"changed_xyxy":[2550,20,2560,30]}
             ],
             "color_mask":"","color_mask_sha256":"","wrong_owner":0,
-            "native":{"snow":{"state":"active","depth_sha256":sha,"stable":true},"breakables":{"engine":9857,"active":8,"held":0,"other_subclasses":1,"inactive":2,"bind_pose":1},"color_ids":sha,"omission_colors":[sha,sha],"ambiguous_color":0,"nonfinite_omissions":0,"index":0,"passes":5,"omission_codes":[],"channels":[sha,sha,sha,sha],"restored_channels":[sha,sha,sha,sha],
+            "native":{"snow":{"state":"active","depth_sha256":sha,"stable":true},"breakables":{"engine":9857,"vaults":0,"vault_actors":[],"active":8,"held":0,"other_subclasses":1,"inactive":2,"bind_pose":1},"color_ids":sha,"omission_colors":[sha,sha],"ambiguous_color":0,"nonfinite_omissions":0,"index":0,"passes":5,"omission_codes":[],"channels":[sha,sha,sha,sha],"restored_channels":[sha,sha,sha,sha],
                 "check":{"nearer":0,"overlaps":0,"unowned":0,"outside":0,"foreground":200,"restored_color":true,"restored_depth":true},
                 "color":sha,"depth":sha,"restored_color":sha,"restored_depth":sha,"ids":sha,"background_depth":sha,"background_color":sha},
             "image":"","mask":"","image_sha256":"","mask_sha256":"","review_views":{},
             "nonfinite_channels":0,"background_nonfinite":0,"outside_color":0,"holds":[]
         })
+    }
+
+    #[test]
+    fn only_a_drawn_vault_can_cover_an_unlabelled_bystander() -> Result<()> {
+        let mut frame = still();
+        frame["view"]["comparison"]["bystanders"] = json!([{
+            "actor":[3467,407],"class":"neutral_sinners_sacrifice","clear":8,
+            "edge_check":false,"surface_mask":0,"transitioning":false,"class_in_scope":false
+        }]);
+        let accept =
+            |value: &Value| items(&serde_json::from_value(value.clone())?, &BTreeSet::new());
+        assert!(accept(&frame).is_err());
+        let props = &mut frame["native"]["breakables"];
+        props["vaults"] = json!(1);
+        props["vault_actors"] = json!([[3467, 407]]);
+        assert_eq!(accept(&frame)?.len(), 2);
+        frame["native"]["breakables"]["vault_actors"][0][1] = json!(408);
+        assert!(accept(&frame).is_err());
+        for actor in [[0, 0], [77, 98], [77, 77]] {
+            frame["view"]["comparison"]["bystanders"][0]["actor"] = json!(actor);
+            frame["native"]["breakables"]["vault_actors"][0] = json!(actor);
+            assert!(accept(&frame).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -629,6 +655,13 @@ mod tests {
             ("/native/index", json!(3)),
             ("/native/breakables/engine", json!(9855)),
             ("/native/breakables/held", json!(1)),
+            ("/native/breakables/vaults", json!(1)),
+            ("/native/breakables/vault_actors", json!([[3828, 862]])),
+            (
+                "/view/comparison/bystanders",
+                json!([{"actor":[83,764],"class":"hero_31",
+                "clear":20,"edge_check":true,"surface_mask":0,"transitioning":true,"class_in_scope":true}]),
+            ),
             ("/native/breakables/bind_pose", json!(9)),
             ("/native/omission_codes", json!([1, 1])),
             ("/native/check/restored_depth", json!(false)),

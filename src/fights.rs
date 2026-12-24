@@ -21,7 +21,7 @@ impl Handle {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Bystander {
+pub(crate) struct Bystander {
     actor: [u32; 2],
     class: String,
     clear: usize,
@@ -29,6 +29,23 @@ struct Bystander {
     transitioning: bool,
     surface_mask: u32,
     class_in_scope: bool,
+}
+
+pub(crate) fn represented(
+    watch: &[Bystander],
+    actor: impl Fn([u32; 2]) -> bool,
+    vault: impl Fn([u32; 2]) -> bool,
+) -> bool {
+    watch.iter().all(|b| {
+        if b.transitioning || b.class_in_scope != npc::target(&b.class) {
+            return false;
+        }
+        if b.class_in_scope {
+            actor(b.actor)
+        } else {
+            b.class == "neutral_sinners_sacrifice" && vault(b.actor)
+        }
+    })
 }
 
 impl Bystander {
@@ -921,6 +938,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(6, [9, 13])]
         );
+    }
+
+    #[test]
+    fn native_cast_covers_the_watch_list_including_edges_and_vaults() {
+        let mut b = Bystander {
+            actor: [3828, 862],
+            class: "hero_31".into(),
+            class_in_scope: true,
+            clear: 0,
+            edge_check: true,
+            transitioning: false,
+            surface_mask: 5,
+        };
+        let found = |k| k == [3828, 862];
+        let match_cast = |b: &Bystander| represented(std::slice::from_ref(b), found, |_| false);
+        assert!(match_cast(&b));
+        b.actor[1] += 1;
+        assert!(!match_cast(&b));
+        b.actor[1] -= 1;
+        b.transitioning = true;
+        assert!(!match_cast(&b));
+        b.transitioning = false;
+        for class in ["guardian_amber", "summon_rat_sapphire", "neutral_rat"] {
+            b.class = class.into();
+            b.class_in_scope = false;
+            assert!(!represented(std::slice::from_ref(&b), found, found));
+            b.class_in_scope = true;
+            assert!(!match_cast(&b));
+        }
+        b.class = "neutral_sinners_sacrifice".into();
+        b.class_in_scope = false;
+        assert!(!match_cast(&b));
+        assert!(represented(std::slice::from_ref(&b), |_| false, found));
     }
 
     #[test]

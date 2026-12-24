@@ -32,6 +32,16 @@ Choose one source for each run.
 
 Download storage limits apply to the managed library. The preparation cache, render scratch space and finished images are separate. A budget failure leaves existing recordings intact. Start with `--per-zone 1` and raise it only after inspecting a small sample. The camera planner can choose fewer views when no reliable pose exists.
 
+### Account for nearby actors
+
+ReplayLab checks the camera's list of potential obstructions before ranking the angles. It only keeps a native camera when each watched actor has a recorded pose or is a separate, active vault. This includes actors flagged at the image edge. A respawning hero, an omitted objective or a moving rat minion can cover a target. A matching entity number alone is insufficient. The serial number and body tick must agree as well.
+
+The renderer and exporter recheck this list against the actual cast and the vault identities in `native.breakables.vault_actors`. The current evidence format is `visibility_schema: 2`. The independent checker can still read older exports. If an older queue no longer agrees with the selector, a new queue can reuse the same verified measurements within a game build. Review each picture for actors and effects the replay might not expose.
+
+To reselect cameras, put the original study files in a new directory without `queue.json`. Keep the prior directory and its renders intact. For a standard native study, run `replaylab fight-queue <new-directory> <new-directory>\\queue.json --min-gap 128 --per-zone 1`. Change `--per-zone` to match the intended batch. The renderer recomputes the selection and checks the file before use. Regenerate the full study after a game update.
+
+### Confirm a batch
+
 For a batch intended for a dataset, add `--confirm`. ReplayLab repeats each view with a fresh engine process and one omission per actor. This costs an additional set of renders. The second pass must reproduce the mounted resources, scenery, raw full and background colors, depth buffers and both instance masks. If the first run also used individual omissions, each omitted color surface must match too. A candidate that passes those checks also gets a visibility check at each training size. ReplayLab saves the individual omissions in temporary storage, verifies the original HDR digests and applies the same tone mapping, Lanczos resizing and centered padding as the export. For each visible actor, `visibility.at_320` and `visibility.at_640` record how many RGB pixels changed inside the scaled box, the largest channel change and the sum of the largest change per pixel. A boundary pixel counts if its area intersects the original half-open box. A subject that changes zero pixels at either size holds the frame. A measurable change alone cannot establish that the object is recognizable. Keep reviewing both sizes.
 
 The confirmation receipt is kept with the frame. A mismatch adds a reason beginning with `repeat_` to the hold list. A damaged or incomplete run blocks publication. Resume remembers the original mode.
