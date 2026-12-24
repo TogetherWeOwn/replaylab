@@ -560,10 +560,13 @@ def overhead_depth(app):
     app.interfaces["light"] = C.addressof(occlusion)
     overhead = snow_camera()
     app.invoke("light", 4, None, ptr(overhead))
-    occlusion.include |= 1
+    # The snow view includes roof glass that the opaque depth prepass omits.
+    occlusion.include |= 0xD000000000
+    occlusion.require_draw |= 0x20
     occlusion.exclude |= 0x100 | REPLAY_OBJECT
     occlusion.exclude_draw |= LEGACY_BLACK | EXCLUDE_SNOW
-    occlusion.flags |= 0x80004
+    occlusion.flags |= 0x4001000004
+    occlusion.target_settings |= 1
     occlusion.depth = app.snow_map
     occlusion.color_count = 0
     occlusion.colors[0] = 2**64 - 1

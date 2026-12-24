@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from actors import mesh_groups
+from actors import REPLAY_OBJECT, mesh_groups
 from engine_host import validate_game
 from environment import SNOW_MATERIAL, cube_fog, environment, metadata, snow_material
 from layers import (
@@ -31,6 +31,7 @@ from layers import (
     baked_buffer,
     bind_actor_lighting,
     light_settings,
+    overhead_depth,
     projection_parameters,
     shader_settings,
     stringtoken,
@@ -89,6 +90,19 @@ class EngineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Snow material"):
                 with environment(app, [sky, probes], {}):
                     self.fail("An unrelated material reached the scene")
+
+    def test_overhead_includes_glass_but_ignores_recorded_bodies(self):
+        roof = Layer()
+        app = SimpleNamespace(interfaces={}, invoke=lambda *args: None)
+        with patch("layers.layer", return_value=roof), patch("layers.target", return_value=9):
+            overhead_depth(app)
+        self.assertEqual(roof.depth, 9)
+        self.assertEqual(roof.color_count, 0)
+        self.assertTrue(roof.include & 0xD000000000)
+        self.assertFalse(roof.include & 1)
+        self.assertTrue(roof.require_draw & 0x20)
+        self.assertTrue(roof.exclude & REPLAY_OBJECT)
+        self.assertTrue(roof.exclude_draw & EXCLUDE_SNOW)
 
     def test_overhead_projects_the_map_extents_and_street_height(self):
         view = snow_camera()
