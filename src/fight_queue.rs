@@ -2,7 +2,7 @@
 use super::{BTreeMap, BTreeSet, FightView, Motion, Projection, Value, json};
 use crate::{
     readout::Reading,
-    viewport::{HudView, Viewport},
+    viewport::{StudyFrame, Viewport},
 };
 use anyhow::{Context, Result, ensure};
 use std::{cmp::Reverse, path::PathBuf};
@@ -37,6 +37,7 @@ pub(super) struct Criteria {
 }
 
 struct Support {
+    front: [u32; 4],
     samples: u32,
     partial: usize,
     uncertain: u32,
@@ -143,6 +144,7 @@ fn support(p: &Projection, area: Viewport) -> Result<Option<Support>> {
         at_edge && (inset[i] - f64::from(bounds[i])).abs() < 1e-6
     });
     Ok(Some(Support {
+        front,
         samples,
         partial: group.held_peers,
         uncertain: map.uncertain_samples,
@@ -156,8 +158,32 @@ struct Candidate<'a> {
     unit: Support,
     hero: Support,
     additional: usize,
+    smallest_bystander: u64,
 }
+impl Support {
+    fn retained_area(&self) -> u64 {
+        // Each center represents a four-pixel cell. Inward movement by one pixel
+        // on all four sides at 320 costs sixteen source pixels on each axis.
+        let [l, t, r, b] = self.front;
+        let w = u64::from(r - l + 4);
+        let h = u64::from(b - t + 4);
+        1000 * w.saturating_sub(16) * h.saturating_sub(16) / (w * h)
+    }
+}
+
 impl Candidate<'_> {
+    fn readability(&self) -> (bool, Reverse<u64>, Reverse<u64>) {
+        let a = self.unit.front;
+        let b = self.hero.front;
+        let overlap = (0..2).all(|i| a[i].max(b[i]) < a[i + 2].min(b[i + 2]));
+        let pair = self.unit.retained_area().min(self.hero.retained_area());
+        (
+            overlap,
+            Reverse(pair.min(self.smallest_bystander)),
+            Reverse(pair),
+        )
+    }
+
     fn row(&self, delay: u32) -> Result<Value> {
         let v = self.view;
         let cam = v.camera;
@@ -172,12 +198,17 @@ impl Candidate<'_> {
         );
         // Keep the original f32 decimals from views.json when embedding a view in a JSON value.
         let comparison: Value = serde_json::from_slice(&serde_json::to_vec(v)?)?;
+        let role = if v.class.starts_with("neutral_") {
+            "neutral"
+        } else {
+            "unit"
+        };
         let row = json!({
             "mode":"fly","position":cam.pose[..3],"angles":cam.pose[3..5],"tick":tick,"engine":engine,
             "clear":v.rays[0].min(v.rays[1]),"pre_roll":tick-128,"study_view":self.index,
             "comparison":comparison,"additional_actors":self.additional,"held_peers":self.unit.partial,
-            "measured_front_samples":{"neutral":self.unit.samples,"hero":self.hero.samples},
-            "uncertain_map_samples":{"neutral":self.unit.uncertain,"hero":self.hero.uncertain},
+            "measured_front_samples":{(role):self.unit.samples,"hero":self.hero.samples},
+            "uncertain_map_samples":{(role):self.unit.uncertain,"hero":self.hero.uncertain},
         });
         Reading {
             tick: tick - 275,
@@ -200,6 +231,7 @@ fn choose<'a>(
     candidates: &'a [Candidate<'a>],
     per_zone: u8,
     min_gap: u32,
+    frame: StudyFrame,
 ) -> Vec<&'a Candidate<'a>> {
     let mut available: BTreeMap<usize, Vec<_>> = BTreeMap::new();
     for c in candidates {
@@ -208,7 +240,7 @@ fn choose<'a>(
     let mut occupied = BTreeSet::new();
     let mut used = BTreeMap::<&str, usize>::new();
     let mut selected = vec![];
-    for _ in 0..per_zone {
+    for round in 0..per_zone {
         let mut order = available
             .iter()
             .map(|(&zone, group)| {
@@ -231,6 +263,7 @@ fn choose<'a>(
                     (
                         used.get(v.class.as_str()).copied().unwrap_or_default(),
                         x.unit.partial > 0,
+                        (frame == StudyFrame::Native && round == 0).then(|| x.readability()),
                         x.additional,
                         x.unit.uncertain > 0 || x.hero.uncertain > 0,
                         v.bystanders.as_ref().map_or(0, Vec::len),
@@ -258,6 +291,16 @@ impl Options {
 }
 
 impl Criteria {
+    pub(super) fn offline(per_zone: u8) -> Self {
+        Self {
+            per_zone,
+            edges_only: false,
+            pause_after: 0,
+            min_gap: 128,
+            exclude_ticks: Vec::new(),
+        }
+    }
+
     pub(super) fn select(
         &self,
         motion: &Motion,
@@ -270,10 +313,10 @@ impl Criteria {
             (1..=32).contains(&self.per_zone) && self.min_gap > 0 && self.pause_after <= 128,
             "Invalid camera selection"
         );
-        let area = HudView::InsetClear.viewport([2560, 1440])?;
+        let area = motion.frame.viewport();
         ensure!(
-            study["viewport"] == json!(area),
-            "Expected the calibrated inset"
+            study["viewport"] == json!(area) && (motion.frame.is_inset() || study["schema"] == 6),
+            "Wrong camera surface for the recorded measurements"
         );
         let samples: BTreeMap<_, _> = motion
             .snapshots
@@ -294,12 +337,22 @@ impl Criteria {
             );
         }
         let excluded: BTreeSet<_> = self.exclude_ticks.iter().copied().collect();
+        let encounters = if study["schema"] == 6 {
+            study
+                .get("encounters")
+                .map(|v| serde_json::from_value::<crate::replay::combat::Encounters>(v.clone()))
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            crate::replay::combat::Encounters::Neutrals
+        };
         let mut candidates = vec![];
         for (index, v) in views.iter().enumerate() {
             ensure!(
                 v.zone < 13
-                    && v.class.starts_with("neutral_")
-                    && crate::npc::target(&v.class)
+                    && encounters.accepts(&v.class)
+                    && (!v.class.starts_with("summon_")
+                        || (v.hero_shot == v.camera.tick && v.retaliation.is_none()))
                     && v.hero[0] != v.unit[0],
                 "Invalid encounter class, pair or zone"
             );
@@ -322,10 +375,31 @@ impl Criteria {
             let (Some(unit), Some(hero)) = (status(v.unit)?, status(v.hero)?) else {
                 continue;
             };
+            if study["schema"] == 6 && (unit.partial > 0 || hero.partial > 0) {
+                continue;
+            }
             if v.zone >= 9 && !unit.edges[v.zone - 9] {
                 continue;
             }
+            let mut smallest_bystander = 1000;
+            if motion.frame == StudyFrame::Native {
+                let t = v.camera.tick;
+                for ((_, key), s) in samples.range((t, [0; 2])..=(t, [u32::MAX; 2])) {
+                    if *key == v.unit || *key == v.hero {
+                        continue;
+                    }
+                    if let Some(p) = s.at(v.camera)?
+                        && p.actor_sightlines
+                            .as_ref()
+                            .is_some_and(|group| group.held_peers == 0)
+                        && let Some(other) = support(p, area)?
+                    {
+                        smallest_bystander = smallest_bystander.min(other.retained_area());
+                    }
+                }
+            }
             candidates.push(Candidate {
+                smallest_bystander,
                 index,
                 view: v,
                 unit,
@@ -333,7 +407,7 @@ impl Criteria {
                 additional: additions.get(&index).copied().unwrap_or_default(),
             });
         }
-        let chosen = choose(&candidates, self.per_zone, self.min_gap);
+        let chosen = choose(&candidates, self.per_zone, self.min_gap, motion.frame);
         ensure!(
             !chosen.is_empty(),
             "No eligible views at the requested zones"
@@ -366,6 +440,7 @@ impl Criteria {
 mod tests {
     use super::super::pose::Camera;
     use super::*;
+    use crate::viewport::HudView;
 
     fn view(zone: usize, tick: u32, class: &str) -> FightView {
         FightView {
@@ -502,6 +577,7 @@ mod tests {
 
     fn candidate(index: usize, v: &FightView) -> Candidate<'_> {
         let ready = || Support {
+            front: [162, 202, 234, 298],
             samples: 50,
             partial: 0,
             uncertain: 0,
@@ -513,9 +589,42 @@ mod tests {
             hero: ready(),
             unit: ready(),
             additional: 0,
+            smallest_bystander: 1000,
         }
     }
 
+    #[test]
+    fn native_first_round_favors_distinct_subjects_readable_at_320() {
+        let views = [
+            view(0, 2400, "neutral_plant"),
+            view(0, 2700, "neutral_plant"),
+            view(0, 3000, "neutral_plant"),
+        ];
+        let mut cases: Vec<_> = views
+            .iter()
+            .enumerate()
+            .map(|(i, v)| candidate(i, v))
+            .collect();
+        cases[0].unit.front = [162, 202, 978, 754];
+        cases[0].hero.front = [202, 302, 1034, 850];
+        cases[1].hero.front = [510, 202, 518, 298];
+        cases[2].hero.front = [510, 202, 730, 490];
+        let selected = |n, frame| {
+            choose(&cases, n, 128, frame)
+                .iter()
+                .map(|c| c.index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selected(1, StudyFrame::Inset), [0]);
+        assert_eq!(selected(1, StudyFrame::Native), [2]);
+        assert_eq!(selected(2, StudyFrame::Native), [0, 2]);
+        assert_eq!(selected(3, StudyFrame::Native), [0, 1, 2]);
+        cases[2].additional = 1;
+        assert_eq!(choose(&cases, 1, 128, StudyFrame::Native)[0].index, 2);
+        cases[1].hero.front = [510, 202, 562, 266];
+        cases[2].smallest_bystander = 50;
+        assert_eq!(choose(&cases, 1, 128, StudyFrame::Native)[0].index, 1);
+    }
     #[test]
     fn scarce_zones_take_priority_and_classes_rotate_without_repeated_ticks() {
         let views = [
@@ -530,7 +639,7 @@ mod tests {
             .map(|(i, v)| candidate(i, v))
             .collect();
         let selected = |n| {
-            choose(&cases, n, 1)
+            choose(&cases, n, 1, StudyFrame::Inset)
                 .iter()
                 .map(|x| x.index)
                 .collect::<Vec<_>>()
@@ -539,7 +648,7 @@ mod tests {
         assert_eq!(selected(2), [3, 2, 0]);
         assert_eq!(selected(32), [3, 2, 0]);
         assert_eq!(
-            choose(&cases, 2, 101)
+            choose(&cases, 2, 101, StudyFrame::Inset)
                 .iter()
                 .map(|x| x.index)
                 .collect::<Vec<_>>(),

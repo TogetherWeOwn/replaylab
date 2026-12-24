@@ -20,12 +20,15 @@ use std::{
 mod placement;
 #[path = "pose_timing.rs"]
 mod timing;
+use crate::viewport::StudyFrame;
 pub(crate) use placement::{Camera, cover::Coverage};
 use placement::{Projection, Views};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
+    #[serde(default, skip_serializing_if = "StudyFrame::is_inset")]
+    pub frame: StudyFrame,
     pub match_id: u32,
     pub actors: Vec<motion::Selection>,
     #[serde(default)]
@@ -80,6 +83,8 @@ impl Row {
 
 #[derive(Serialize)]
 struct Report<'a> {
+    #[serde(skip_serializing_if = "StudyFrame::is_inset")]
+    frame: StudyFrame,
     schema: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     neutral_pose_lag: Option<std::num::NonZeroU32>,
@@ -337,7 +342,7 @@ fn measure_rows(
                     .context("Missing selected meshes")?;
                 let mut hold = None;
                 let mut views = active.get(&row.clock()).and_then(|cameras| {
-                    Views::new(row.anchor(), cameras, map)
+                    Views::new(row.anchor(), cameras, map, request.frame.viewport())
                         .map_err(|why| hold = Some(why))
                         .ok()
                 });
@@ -679,6 +684,7 @@ pub(crate) fn analyze(
         verify_repeats: request.verify_repeats,
         verify_idle: request.verify_idle,
         check_frustum: request.check_frustum,
+        frame: request.frame,
         match_id: mid,
         demo: recording.digest().to_owned(),
         entity: single.map(|a| a.entity),

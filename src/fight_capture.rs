@@ -93,6 +93,7 @@ fn pair_control(plan: &pose::Request, proof: &[Value], lag: NonZeroU32) -> Resul
         ]);
     }
     Ok(pose::Request {
+        frame: plan.frame,
         match_id: plan.match_id,
         actors: super::super::selections(rows.into_iter()),
         cameras: plan.cameras.clone(),
@@ -128,7 +129,13 @@ pub(crate) fn measure(
         &views,
         Participants::PairAndEligibleBystanders,
     );
+    ensure!(
+        motion.frame.is_inset(),
+        "A native plan cannot verify a screen capture"
+    );
     request.verify_repeats = motion.verify_repeats;
+    request.verify_idle = motion.verify_idle;
+    request.check_frustum = motion.check_frustum;
     let check_breakables = check_breakables || motion.breakables.is_some();
     request.check_breakables = check_breakables;
     let plan = recorded_plan(request, &expected, proof)?;

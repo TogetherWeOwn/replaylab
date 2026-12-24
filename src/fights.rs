@@ -1,7 +1,8 @@
 //! Candidate camera poses for offline study. No game input or labels.
 use super::*;
-use crate::replay::combat::{self, Exchange, Handle};
+use crate::replay::combat::{self, Encounters, Exchange, Handle};
 use crate::replay::motion::{self, Selection, Snapshot};
+use crate::viewport::StudyFrame;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,6 +57,22 @@ struct FightView {
     bystanders: Option<Vec<Bystander>>,
 }
 
+impl Exchange {
+    fn moments(&self, clock: Clock) -> Option<[u32; 3]> {
+        match self.retaliation {
+            Some(reply) if !self.kind.starts_with("summon_") => Some([
+                self.shot,
+                earlier_tick(self.shot, reply, clock.probe_lead())?,
+                reply,
+            ]),
+            None if matches!(clock, Clock::Aligned(_)) && self.kind.starts_with("summon_") => {
+                Some([self.shot; 3])
+            }
+            _ => None,
+        }
+    }
+}
+
 fn earlier_tick(shot: u32, retaliation: u32, lead: u32) -> Option<u32> {
     if !(1..=128).contains(&retaliation.checked_sub(shot)?) {
         return None;
@@ -100,8 +117,8 @@ fn selections(rows: impl Iterator<Item = ([u32; 2], u32)>) -> Vec<Selection> {
         .collect()
 }
 
-fn request(mid: u32, views: &[FightView], participants: Participants) -> pose::Request {
-    let actors = selections(views.iter().flat_map(|v| {
+fn subjects(views: &[FightView], participants: Participants) -> Vec<Selection> {
+    selections(views.iter().flat_map(|v| {
         let bystanders = match participants {
             Participants::Pair => &[][..],
             Participants::PairAndEligibleBystanders => v.bystanders.as_deref().unwrap_or_default(),
@@ -111,7 +128,11 @@ fn request(mid: u32, views: &[FightView], participants: Participants) -> pose::R
             .into_iter()
             .chain(eligible)
             .map(move |actor| (actor, v.camera.tick))
-    }));
+    }))
+}
+
+fn request(mid: u32, views: &[FightView], participants: Participants) -> pose::Request {
+    let actors = subjects(views, participants);
     let mut cameras = vec![];
     for v in views {
         if !cameras.contains(&v.camera) {
@@ -119,6 +140,7 @@ fn request(mid: u32, views: &[FightView], participants: Participants) -> pose::R
         }
     }
     pose::Request {
+        frame: StudyFrame::Inset,
         match_id: mid,
         neutral_pose_lag: None,
         verify_repeats: false,
@@ -238,7 +260,7 @@ pub fn run(
     let exchange: Vec<Exchange> = read(pairs)?;
     let windows = windows(&idx, &exchange, Clock::Fixed(0))?;
     let eligible = windows.len();
-    let views = candidates(&windows, &map, area)?;
+    let views = candidates(&windows, &map, StudyFrame::Inset)?;
     let report = json!({"purpose":"Offline candidates only. No visual verification, commands, labels or game input.","match":idx.match_id,"demo":idx.demo,"index":install::sha(&source)?,"pairs":install::sha(pairs)?,"build":source_build.build,"reference":reference,"viewport":area,"eligible":eligible,"views":views});
     let mut tmp = tempfile::NamedTempFile::new_in(out.parent().context("Missing parent")?)?;
     serde_json::to_writer_pretty(&mut tmp, &report)?;
@@ -263,12 +285,10 @@ fn windows<'a>(idx: &'a Index, exchange: &'a [Exchange], clock: Clock) -> Result
         .iter()
         .filter(|x| x.mid == idx.match_id && npc::target(&x.kind))
     {
-        let Some(tick) = earlier_tick(pair.shot, pair.retaliation, clock.probe_lead()) else {
+        let Some([_, tick, anchor]) = pair.moments(clock) else {
             continue;
         };
-        let (Some(&start), Some(&response)) =
-            (frames.get(&pair.shot), frames.get(&pair.retaliation))
-        else {
+        let (Some(&start), Some(&response)) = (frames.get(&pair.shot), frames.get(&anchor)) else {
             continue;
         };
         let valid = |fr: &Frame| {
@@ -276,10 +296,28 @@ fn windows<'a>(idx: &'a Index, exchange: &'a [Exchange], clock: Clock) -> Result
                 && fr.net.checked_sub(start.net) == Some(fr.tick - start.tick)
                 && pair.hero.resolve(fr).is_some_and(Actor::living_hero)
                 && pair.unit.resolve(fr).is_some_and(|x| {
-                    x.team == Some(4)
-                        && x.unit
-                            .as_ref()
-                            .is_some_and(|u| u.in_stream && u.class.as_deref() == Some(&pair.kind))
+                    let Some(u) = x.unit.as_ref().filter(|u| u.in_stream) else {
+                        return false;
+                    };
+                    let Some(role) = u.class.as_deref() else {
+                        return false;
+                    };
+                    if npc::visual(role) != pair.kind {
+                        return false;
+                    }
+                    if pair.kind.starts_with("neutral_") {
+                        return x.team == Some(4);
+                    }
+                    let Some(team @ (2 | 3)) = x.team else {
+                        return false;
+                    };
+                    let side = pair.hero.resolve(fr).and_then(|a| a.team);
+                    matches!(clock, Clock::Aligned(_))
+                        && matches!(side, Some(2 | 3))
+                        && side != Some(team)
+                        && npc::source_matches(role, Some(team.into()))
+                        && npc::validate_team(&pair.kind, Some(team.into()))
+                        && ready_for_camera(x)
                 })
         };
         if !valid(start) || !valid(response) {
@@ -302,9 +340,15 @@ fn windows<'a>(idx: &'a Index, exchange: &'a [Exchange], clock: Clock) -> Result
 
 #[derive(Default, Serialize)]
 struct Alignment {
+    #[serde(skip_serializing_if = "is_zero")]
+    direct_hit: usize,
     response: usize,
     one_tick_earlier: usize,
     held: usize,
+}
+
+fn is_zero(x: &usize) -> bool {
+    *x == 0
 }
 
 type Samples = BTreeMap<(Handle, u32), Snapshot>;
@@ -346,7 +390,7 @@ impl<'a> Window<'a> {
                 engine: f.net,
                 pose,
             },
-            retaliation: (f.tick != pair.retaliation).then_some(pair.retaliation),
+            retaliation: pair.retaliation.filter(|&t| f.tick != t),
             hero: [pair.hero.id, pair.hero.serial],
             unit: [pair.unit.id, pair.unit.serial],
             neutral_xy: [n.x, n.y],
@@ -410,6 +454,14 @@ fn probes(windows: &[Window<'_>]) -> Vec<Selection> {
     }))
 }
 
+fn format_holds(unsupported: &motion::Unsupported, actors: &[Selection]) -> motion::Unsupported {
+    actors
+        .iter()
+        .flat_map(|s| s.ticks.iter().map(|t| (*t, [s.entity, s.serial])))
+        .filter_map(|k| unsupported.get(&k).map(|&format| (k, format)))
+        .collect()
+}
+
 fn align(windows: &mut Vec<Window<'_>>, snapshots: Vec<Snapshot>) -> Alignment {
     let samples: Samples = snapshots
         .into_iter()
@@ -427,7 +479,9 @@ fn align(windows: &mut Vec<Window<'_>>, snapshots: Vec<Snapshot>) -> Alignment {
             counts.held += 1;
             return false;
         };
-        if frame.tick == w.response.tick {
+        if w.pair.retaliation.is_none() {
+            counts.direct_hit += 1;
+        } else if frame.tick == w.response.tick {
             counts.response += 1;
         } else {
             counts.one_tick_earlier += 1;
@@ -438,7 +492,8 @@ fn align(windows: &mut Vec<Window<'_>>, snapshots: Vec<Snapshot>) -> Alignment {
     counts
 }
 
-fn candidates(windows: &[Window<'_>], map: &Map, area: Viewport) -> Result<Vec<FightView>> {
+fn candidates(windows: &[Window<'_>], map: &Map, frame: StudyFrame) -> Result<Vec<FightView>> {
+    let area = frame.viewport();
     let targets = zones(area);
     let mut views = vec![];
     for window in windows {
@@ -457,7 +512,8 @@ fn candidates(windows: &[Window<'_>], map: &Map, area: Viewport) -> Result<Vec<F
                     [4., 12., 1.][(i + zone) % 3] - ((xy[1] - 720.) / 960.).atan().to_degrees();
                 let angles = [pitch, ((i % 16) as f32) * 22.5];
                 let eye = eye_for(pivot, angles, depth, *xy);
-                if map.trace(Vec3::from(eye), pivot).wall.is_some()
+                if (frame == StudyFrame::Native && map.clips_lens(eye))
+                    || map.trace(Vec3::from(eye), pivot).wall.is_some()
                     || map.enclosure(eye).suspect
                     || !lens_risks(f, eye, target.entity).is_empty()
                 {
@@ -513,15 +569,33 @@ fn candidates(windows: &[Window<'_>], map: &Map, area: Viewport) -> Result<Vec<F
     Ok(views)
 }
 
+pub(crate) enum StudyMode {
+    Standard {
+        verify_repeats: bool,
+        check_breakables: bool,
+    },
+    Offline {
+        per_zone: u8,
+        encounters: Encounters,
+    },
+}
+
 pub(crate) fn study(
     home: &Path,
     mid: u32,
     out: &Path,
     clock: Clock,
     prepared: Option<install::Generation>,
-    verify_repeats: bool,
-    check_breakables: bool,
+    mode: StudyMode,
 ) -> Result<()> {
+    let (verify_repeats, check_breakables) = match mode {
+        StudyMode::Offline { .. } => (true, true),
+        StudyMode::Standard {
+            verify_repeats,
+            check_breakables,
+        } => (verify_repeats, check_breakables),
+    };
+    let offline = matches!(mode, StudyMode::Offline { .. });
     ensure!(
         !(verify_repeats || check_breakables)
             || matches!(
@@ -536,30 +610,40 @@ pub(crate) fn study(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let stage = tempfile::tempdir_in(parent)?;
+    let frame = if offline && prepared.is_none() {
+        let (_, source) = install::identity()?;
+        replay::Recording::open(home, mid, source.client)?;
+        install::build(home, false, false)?;
+        StudyFrame::Native
+    } else {
+        StudyFrame::Inset
+    };
     let inputs = install::Study::open(home, prepared)?;
     let build = &inputs.source;
     let recording = replay::Recording::open(home, mid, build.client)?;
-    let (pairs, catalog) = combat::exchanges(&recording, inputs.catalog()?)?;
+    let encounters = match mode {
+        StudyMode::Offline { encounters, .. } => encounters,
+        StudyMode::Standard { .. } => Encounters::Neutrals,
+    };
+    let (pairs, catalog) = combat::exchanges(encounters, &recording, inputs.catalog()?)?;
     inputs
         .check()
         .context("Source changed during combat scan")?;
     let ticks: BTreeSet<_> = pairs
         .iter()
-        .filter_map(|pair| {
-            let tick = earlier_tick(pair.shot, pair.retaliation, clock.probe_lead())?;
-            Some([pair.shot, tick, pair.retaliation])
-        })
+        .filter_map(|pair| pair.moments(clock))
         .flatten()
         .collect();
     ensure!(
         !ticks.is_empty(),
-        "No qualifying neutral exchanges at this lead time"
+        "No qualifying encounters at this lead time"
     );
-    let area = viewport::HudView::InsetClear.viewport([2560, 1440])?;
+    let area = frame.viewport();
+    let mut holds = motion::Unsupported::new();
     let (eligible, views, alignment) = {
         let temp = tempfile::tempdir_in(parent)?;
         let src = temp.path().join("input");
-        replay::index_study(
+        let unsupported = replay::index_study(
             &inputs,
             &recording.path,
             &src,
@@ -572,17 +656,36 @@ pub(crate) fn study(
             "Recording changed before planning"
         );
         let mut windows = windows(&idx, &pairs, clock)?;
+        if offline {
+            holds = format_holds(&unsupported, &probes(&windows));
+            let bad = holds.keys().map(|k| k.0).collect::<BTreeSet<_>>();
+            windows.retain(|w| !bad.contains(&w.response.tick) && !bad.contains(&w.sample.tick));
+        }
         let alignment = match clock {
             Clock::Fixed(_) => None,
             Clock::Aligned(_) => {
                 let actors = probes(&windows);
-                ensure!(!actors.is_empty(), "No eligible neutral exchanges");
+                ensure!(!actors.is_empty(), "No eligible encounters");
                 let snapshots = motion::sample(&recording.path, mid, build.client, &actors)?;
                 Some(align(&mut windows, snapshots))
             }
         };
         let map = Map::open(&inputs.map()?)?;
-        (windows.len(), candidates(&windows, &map, area)?, alignment)
+        let mut views = candidates(&windows, &map, frame)?;
+        if offline {
+            // Angles at one tick share a single cast. Never solve a partial scene by removing an actor.
+            holds.extend(format_holds(
+                &unsupported,
+                &subjects(&views, Participants::PairAndEligibleBystanders),
+            ));
+            let bad = holds.keys().map(|k| k.0).collect::<BTreeSet<_>>();
+            views.retain(|v| !bad.contains(&v.camera.tick));
+            ensure!(
+                !views.is_empty(),
+                "No complete camera groups use supported animation formats"
+            );
+        }
+        (windows.len(), views, alignment)
     };
     let (schema, selection) = match clock {
         Clock::Fixed(_) => (1, None),
@@ -592,6 +695,9 @@ pub(crate) fn study(
     let mut plan = request(mid, &views, selection.unwrap_or(Participants::Pair));
     plan.verify_repeats = verify_repeats;
     plan.check_breakables = check_breakables;
+    plan.verify_idle = offline;
+    plan.check_frustum = offline;
+    plan.frame = frame;
     let dir = stage.path();
     write(&dir.join("exchanges.json"), &pairs)?;
     write(&dir.join("views.json"), &views)?;
@@ -608,6 +714,11 @@ pub(crate) fn study(
     for name in ["exchanges.json", "views.json", "plan.json", "motion.json"] {
         files.insert(name, install::sha(&dir.join(name))?);
     }
+    if offline {
+        let path = dir.join("world.json");
+        crate::world::write(&inputs, &path)?;
+        files.insert("world.json", install::sha(&path)?);
+    }
     let (key, timing) = match alignment {
         Some(counts) => ("alignment", json!(counts)),
         None => ("lead_ticks", json!(clock.probe_lead())),
@@ -618,6 +729,14 @@ pub(crate) fn study(
         "cameras":camera_count,"viewport":area,"counts":counts,"sha256":files,
         "labels_produced":0,"note":"Numerical study of selected participants. Other actors and effects may hide them. No rendered image or label."
     });
+    if !holds.is_empty() {
+        summary["unsupported_poses"] = serde_json::Value::Array(
+            holds
+                .into_iter()
+                .map(|((tick, actor), format)| json!({"tick":tick,"actor":actor,"format":format}))
+                .collect(),
+        );
+    }
     if let Some(participants) = selection {
         if verify_repeats {
             summary["schema"] = json!(4);
@@ -627,10 +746,23 @@ pub(crate) fn study(
             summary["schema"] = json!(5);
             summary["check_breakables"] = json!(true);
         }
+        if offline {
+            summary["schema"] = json!(6);
+            if encounters != Encounters::Neutrals {
+                summary["encounters"] = json!(encounters);
+            }
+            summary["verify_idle"] = json!(true);
+            summary["check_frustum"] = json!(true);
+        }
         summary["selection"] = json!(participants);
         summary["cross_view"] = review::summarize(&views, &summary, dir)?;
     }
     write(&dir.join("study.json"), &summary)?;
+    if let StudyMode::Offline { per_zone, .. } = mode {
+        review::offline(dir, per_zone)?;
+        recording.check()?;
+        inputs.check()?;
+    }
     ensure!(!out.exists(), "Study destination changed");
     std::fs::rename(stage.path(), out)?;
     println!(
@@ -666,7 +798,7 @@ mod tests {
             hero: Handle { id: 8, serial: 2 },
             unit: Handle { id: 9, serial: 3 },
             shot: 100,
-            retaliation: 102,
+            retaliation: Some(102),
         }
     }
 
@@ -711,6 +843,84 @@ mod tests {
             shrine_only: false,
             primary: id == 9,
         }
+    }
+
+    #[test]
+    fn summons_use_the_actual_shot_without_inventing_a_reply() -> Result<()> {
+        let mut idx = index();
+        let pairs = [Exchange {
+            kind: "summon_turret".to_owned(),
+            retaliation: None,
+            ..exchange()
+        }];
+        assert_eq!(pairs[0].moments(WITH_BYSTANDERS), Some([100; 3]));
+        assert!(pairs[0].moments(Clock::Fixed(0)).is_none());
+        assert!(
+            Exchange {
+                retaliation: None,
+                ..exchange()
+            }
+            .moments(ALIGNED)
+            .is_none()
+        );
+        let cast = &mut idx.frames[0].actors;
+        cast[0].team = Some(2);
+        cast[1].team = Some(3);
+        cast[1].kind = "CNPC_ShieldedSentry".to_owned();
+        cast[1].unit.as_mut().unwrap().class = Some("summon_turret_sapphire".to_owned());
+        let complete = windows(&idx, &pairs, WITH_BYSTANDERS)?;
+        assert_eq!(complete.len(), 1);
+        assert_eq!(complete[0].sample.tick, 100);
+        idx.frames[0].actors[0].team = Some(3);
+        assert!(windows(&idx, &pairs, WITH_BYSTANDERS)?.is_empty());
+        idx.frames[0].actors[0].team = Some(2);
+        idx.frames[0].actors[1].team = Some(2);
+        assert!(windows(&idx, &pairs, WITH_BYSTANDERS)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn trooper_identity_and_appearance_must_be_continuous() -> Result<()> {
+        let mut idx = index();
+        let pairs = [Exchange {
+            kind: "trooper_ranged_amber".to_owned(),
+            ..exchange()
+        }];
+        for f in &mut idx.frames {
+            f.actors[0].team = Some(3);
+            let u = &mut f.actors[1];
+            u.team = Some(2);
+            u.kind = "CNPC_Trooper".to_owned();
+            u.trooper_history = Some(true);
+            u.unit.as_mut().unwrap().class = Some(pairs[0].kind.clone());
+        }
+        assert_eq!(windows(&idx, &pairs, WITH_BYSTANDERS)?.len(), 1);
+        idx.frames[2].actors[1].trooper_history = Some(false);
+        assert!(windows(&idx, &pairs, WITH_BYSTANDERS)?.is_empty());
+        idx.frames[2].actors[1].trooper_history = Some(true);
+        idx.frames[2].actors[1].team = Some(3);
+        assert!(windows(&idx, &pairs, WITH_BYSTANDERS)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_formats_are_local_to_a_selected_actor_serial_and_tick() {
+        let format = motion::Format {
+            algorithm: Some(2),
+            version: Some(0),
+        };
+        let rejected = motion::Unsupported::from([
+            ((5, [9, 15]), format),
+            ((6, [9, 13]), format),
+            ((7, [9, 13]), format),
+        ]);
+        let actors = selections([([9, 13], 5), ([9, 13], 6), ([9, 14], 7)].into_iter());
+        assert_eq!(
+            format_holds(&rejected, &actors)
+                .into_keys()
+                .collect::<Vec<_>>(),
+            [(6, [9, 13])]
+        );
     }
 
     #[test]

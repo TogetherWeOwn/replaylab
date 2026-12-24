@@ -1,4 +1,4 @@
-use crate::{geo::Hits, viewport::HudView};
+use crate::{geo::Hits, viewport::Viewport};
 use glam::{DVec2, DVec3};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ pub(crate) struct Sight {
     pub(crate) surface_mask: u32,
     pub(crate) clear_centers_xyxy_in_source: Option<[u32; 4]>,
     #[serde(skip)]
-    clear_depths: Vec<(u32, f64)>,
+    clear_depths: Vec<([u32; 2], f64)>,
 }
 
 #[derive(Default, Serialize)]
@@ -55,17 +55,14 @@ struct Nearest {
 
 #[derive(Default)]
 pub(super) struct ActorDepths {
-    nearest: HashMap<u32, Nearest>,
+    nearest: HashMap<[u32; 2], Nearest>,
 }
 
 impl Grid {
-    fn new() -> Self {
-        let inset = HudView::InsetClear
-            .viewport(super::SOURCE)
-            .expect("fixed replay inset");
+    fn new(area: Viewport) -> Self {
         Self {
-            first: inset.offset.map(|n| n + STEP / 2),
-            size: inset.size.map(|n| n / STEP),
+            first: area.offset.map(|n| n + STEP / 2),
+            size: area.size.map(|n| n / STEP),
         }
     }
 
@@ -88,12 +85,10 @@ impl Sight {
         &'a self,
         peers: &'a ActorDepths,
     ) -> impl Iterator<Item = ([f64; 3], bool)> + 'a {
-        let grid = Grid::new();
-        self.clear_depths.iter().map(move |&(index, depth)| {
-            let [x, y] = grid.center(index);
+        self.clear_depths.iter().map(move |&([x, y], depth)| {
             let front = peers
                 .nearest
-                .get(&index)
+                .get(&[x, y])
                 .is_none_or(|hit| hit.depth == depth && !hit.tied);
             ([x.into(), y.into(), depth], front)
         })
@@ -110,9 +105,9 @@ pub(super) fn include(bounds: &mut Option<[u32; 4]>, [x, y]: [u32; 2]) {
 
 impl ActorDepths {
     pub(super) fn observe(&mut self, map: &Sight) {
-        for &(index, depth) in &map.clear_depths {
+        for &(point, depth) in &map.clear_depths {
             self.nearest
-                .entry(index)
+                .entry(point)
                 .and_modify(|front| {
                     if depth < front.depth {
                         *front = Nearest { depth, tied: false };
@@ -133,17 +128,16 @@ impl ActorDepths {
             peer_count,
             ..ActorSight::default()
         };
-        let grid = Grid::new();
         let mut nearer = 0;
         let mut tied = 0;
-        for (index, depth) in depths {
-            let front = &self.nearest[&index];
+        for (point, depth) in depths {
+            let front = &self.nearest[&point];
             if front.depth < depth {
                 nearer += 1;
             } else if front.tied {
                 tied += 1;
             } else {
-                include(&mut result.front_centers_xyxy_in_source, grid.center(index));
+                include(&mut result.front_centers_xyxy_in_source, point);
             }
         }
         result.nearer_actor_samples = Some(nearer);
@@ -154,8 +148,8 @@ impl ActorDepths {
 }
 
 impl Footprint {
-    pub(super) fn new() -> Self {
-        let grid = Grid::new();
+    pub(super) fn new(area: Viewport) -> Self {
+        let grid = Grid::new(area);
         Self {
             depth: vec![0.; (grid.size[0] * grid.size[1]) as usize],
             grid,
@@ -216,7 +210,7 @@ impl Footprint {
                 sight.uncertain_samples += 1;
             } else {
                 sight.clear_samples += 1;
-                sight.clear_depths.push((index as u32, depth));
+                sight.clear_depths.push(([x, y], depth));
                 include(&mut sight.clear_centers_xyxy_in_source, [x, y]);
             }
         }
@@ -229,17 +223,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn measured_edges_follow_the_output_surface() {
+        use crate::viewport::StudyFrame;
+        let measure = |frame: StudyFrame| {
+            let mut grid = Footprint::new(frame.viewport());
+            grid.observe([[0., 0., 12.], [7., 0., 12.], [0., 7., 12.]]);
+            grid.observe([[2560., 1440., 4.], [2553., 1440., 4.], [2560., 1433., 4.]]);
+            let mut map = grid.measure(|_| Hits::default());
+            let mut peers = ActorDepths::default();
+            peers.observe(&map);
+            let actual: Vec<_> = map.clear_centers(&peers).collect();
+            let support = peers.measure(&mut map, 1).unwrap();
+            assert_eq!(
+                map.clear_centers_xyxy_in_source,
+                support.front_centers_xyxy_in_source
+            );
+            actual
+        };
+        assert_eq!(
+            measure(StudyFrame::Native),
+            [([2., 2., 12.], true), ([2558., 1438., 4.], true)]
+        );
+        assert!(measure(StudyFrame::Inset).is_empty());
+    }
+    #[test]
     fn prop_checks_see_the_same_front_and_ties_as_actor_checks() {
         let mut depths = ActorDepths::default();
         let mut map = Sight {
             clear_samples: 3,
-            clear_depths: vec![(0, 1.), (1, 2.), (2, 3.)],
+            clear_depths: vec![([130, 74], 1.), ([134, 74], 2.), ([138, 74], 3.)],
             ..Sight::default()
         };
         depths.observe(&map);
         depths.observe(&Sight {
             clear_samples: 3,
-            clear_depths: vec![(0, 2.), (1, 2.), (2, 1.)],
+            clear_depths: vec![([130, 74], 2.), ([134, 74], 2.), ([138, 74], 1.)],
             ..Sight::default()
         });
         let front = map
@@ -255,11 +273,11 @@ mod tests {
 
     #[test]
     fn comparisons_release_sparse_depths_even_without_measured_peers() {
-        let mut grid = Footprint::new();
+        let mut grid = Footprint::new(crate::viewport::StudyFrame::Inset.viewport());
         grid.observe([[128., 72., 3.], [132., 72., 3.], [128., 76., 3.]]);
         for peers in [0, 1] {
             let mut map = grid.measure(|_| Hits::default());
-            assert_eq!(map.clear_depths, [(0, 3.)]);
+            assert_eq!(map.clear_depths, [([130, 74], 3.)]);
             let mut depths = ActorDepths::default();
             depths.observe(&map);
             let _ = depths.measure(&mut map, peers);
@@ -272,7 +290,7 @@ mod tests {
         let sloped = [[128., 72., 1.], [128., 80., 4.], [136., 72., 2.]];
         let flat = [[128., 72., 2.], [136., 72., 2.], [128., 80., 2.]];
         for triangles in [[sloped, flat], [flat, sloped]] {
-            let mut grid = Footprint::new();
+            let mut grid = Footprint::new(crate::viewport::StudyFrame::Inset.viewport());
             for tri in triangles {
                 grid.observe(tri);
             }
@@ -291,7 +309,7 @@ mod tests {
 
     #[test]
     fn walls_take_precedence_and_only_clear_centers_set_the_extrema() {
-        let mut grid = Footprint::new();
+        let mut grid = Footprint::new(crate::viewport::StudyFrame::Inset.viewport());
         grid.observe([[128., 72., 5.], [136., 72., 5.], [128., 80., 5.]]);
         let sight = grid.measure(|[x, y, _]| {
             let mut hit = Hits::default();
@@ -321,7 +339,7 @@ mod tests {
 
     #[test]
     fn no_rays_for_degenerate_offscreen_or_subgrid_triangles() {
-        let mut grid = Footprint::new();
+        let mut grid = Footprint::new(crate::viewport::StudyFrame::Inset.viewport());
         grid.observe([[130., 74., 1.], [134., 78., 2.], [138., 82., 3.]]);
         grid.observe([[0., 0., 1.], [127., 0., 1.], [127., 400., 1.]]);
         grid.observe([[131., 75., 1.], [133., 75., 1.], [131., 77., 1.]]);
@@ -333,7 +351,7 @@ mod tests {
     #[test]
     fn a_subpixel_triangle_keeps_the_center_between_its_edges() {
         let (x, y) = (130_f64, 74_f64);
-        let mut grid = Footprint::new();
+        let mut grid = Footprint::new(crate::viewport::StudyFrame::Inset.viewport());
         grid.observe([
             [x.next_down(), y.next_down(), 2.],
             [x.next_up(), y.next_down(), 2.],
@@ -346,7 +364,7 @@ mod tests {
 
     #[test]
     fn huge_triangle_is_clipped_to_the_source_inset() {
-        let mut grid = Footprint::new();
+        let mut grid = Footprint::new(crate::viewport::StudyFrame::Inset.viewport());
         let m = f64::from(f32::MAX);
         grid.observe([[-m, -m, 3.], [m, -m, 3.], [0., m, 3.]]);
         let sight = grid.measure(|[_, _, depth]| {

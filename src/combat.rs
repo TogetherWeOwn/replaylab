@@ -33,7 +33,7 @@ pub(crate) struct Exchange {
     pub(crate) hero: Handle,
     pub(crate) unit: Handle,
     pub(crate) shot: u32,
-    pub(crate) retaliation: u32,
+    pub(crate) retaliation: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -201,15 +201,59 @@ fn verified_scan(recording: &Recording, catalog: npc::Catalog) -> Result<(Play, 
     Ok((window, data))
 }
 
-fn pair_hits(mid: u32, hits: &[Hit]) -> Vec<Exchange> {
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Encounters {
+    #[default]
+    Neutrals,
+    Troopers,
+    Summons,
+    All,
+}
+
+impl Encounters {
+    pub(crate) fn accepts(self, class: &str) -> bool {
+        npc::target(class)
+            && match self {
+                Self::Neutrals => class.starts_with("neutral_"),
+                Self::Troopers => class.starts_with("trooper_"),
+                Self::Summons => class.starts_with("summon_"),
+                Self::All => !class.starts_with("hero_"),
+            }
+    }
+
+    fn eligible(self, hit: &Hit) -> bool {
+        self.accepts(&hit.class)
+            && if hit.class.starts_with("neutral_") {
+                hit.team == 4
+            } else {
+                matches!(hit.team, 2 | 3)
+                    && npc::validate_team(&hit.class, Some(u32::from(hit.team)))
+            }
+    }
+}
+fn pair_hits(encounters: Encounters, mid: u32, hits: &[Hit]) -> Vec<Exchange> {
     let mut last = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut pairs = Vec::new();
     for hit in hits {
-        if hit.team != 4 || !hit.class.starts_with("neutral_") || !npc::target(&hit.class) {
+        if !encounters.eligible(hit) {
             continue;
         }
-        let key = (hit.class.as_str(), hit.hero, hit.unit);
+        let key = (hit.class.as_str(), hit.team, hit.hero, hit.unit);
+        if hit.class.starts_with("summon_") {
+            if hit.bullet && seen.insert(key) {
+                pairs.push(Exchange {
+                    mid,
+                    kind: hit.class.clone(),
+                    hero: hit.hero,
+                    unit: hit.unit,
+                    shot: hit.tick,
+                    retaliation: None,
+                });
+            }
+            continue;
+        }
         if hit.bullet {
             last.insert(key, hit);
         }
@@ -232,25 +276,33 @@ fn pair_hits(mid: u32, hits: &[Hit]) -> Vec<Exchange> {
             hero: hit.hero,
             unit: hit.unit,
             shot: shot.tick,
-            retaliation: hit.tick,
+            retaliation: Some(hit.tick),
         });
     }
     pairs
 }
 
 pub(crate) fn exchanges(
+    encounters: Encounters,
     recording: &Recording,
     catalog: npc::Catalog,
 ) -> Result<(Vec<Exchange>, npc::Catalog)> {
     let (_, data) = verified_scan(recording, catalog)?;
-    let pairs = pair_hits(recording.match_id(), &data.hits);
+    let pairs = pair_hits(encounters, recording.match_id(), &data.hits);
     Ok((pairs, data.catalog.context("Missing unit catalog")?))
 }
 
-pub(crate) fn run(home: &Path, mid: u32, out: &Path) -> Result<()> {
+pub(crate) fn run(
+    home: &Path,
+    mid: u32,
+    out: &Path,
+    prepared: Option<install::Generation>,
+) -> Result<()> {
     ensure!(!out.exists(), "Choose a new report");
-    let recording = Recording::open(home, mid, install::identity()?.1.client)?;
-    let (window, data) = verified_scan(&recording, npc::Catalog::current(home)?)?;
+    let study = install::Study::open(home, prepared)?;
+    let recording = Recording::open(home, mid, study.source.client)?;
+    let (window, data) = verified_scan(&recording, study.catalog()?)?;
+    study.check()?;
     let cat = data.catalog.as_ref().context("Missing unit catalog")?;
     let report = serde_json::json!({"match_id":mid,"client":recording.client(),"demo":recording.digest(),"units":cat.digest,"play":window,"unresolved":data.unresolved,"unclassified":data.unclassified,"fields":data.fields,"samples":data.samples,"unknown":data.unknown,"hits":data.hits,"note":"Research only. Positive hero and NPC health loss events. A missing event cannot establish immunity."});
     let mut tmp = tempfile::NamedTempFile::new_in(out.parent().context("Missing parent")?)?;
@@ -299,15 +351,15 @@ mod tests {
 
     #[test]
     fn requires_a_hero_bullet_and_a_reply() {
-        assert!(pair_hits(7, &[]).is_empty());
-        assert!(pair_hits(7, &[hit(100, true)]).is_empty());
-        assert!(pair_hits(7, &[hit(100, false)]).is_empty());
+        assert!(pair_hits(Encounters::Neutrals, 7, &[]).is_empty());
+        assert!(pair_hits(Encounters::Neutrals, 7, &[hit(100, true)]).is_empty());
+        assert!(pair_hits(Encounters::Neutrals, 7, &[hit(100, false)]).is_empty());
         let ability = Hit {
             kind: Some(2),
             bullet: false,
             ..hit(100, true)
         };
-        assert!(pair_hits(7, &[ability, hit(101, false)]).is_empty());
+        assert!(pair_hits(Encounters::Neutrals, 7, &[ability, hit(101, false)]).is_empty());
     }
 
     #[test]
@@ -317,10 +369,13 @@ mod tests {
                 net,
                 ..hit(tick, false)
             };
-            assert!(pair_hits(7, &[hit(100, true), reply]).is_empty());
+            assert!(pair_hits(Encounters::Neutrals, 7, &[hit(100, true), reply]).is_empty());
         }
         for tick in [101, 228] {
-            assert_eq!(pair_hits(7, &[hit(100, true), hit(tick, false)]).len(), 1);
+            assert_eq!(
+                pair_hits(Encounters::Neutrals, 7, &[hit(100, true), hit(tick, false)]).len(),
+                1
+            );
         }
     }
 
@@ -336,7 +391,7 @@ mod tests {
             hit(141, false),
         ];
         assert_eq!(
-            json!(pair_hits(7, &hits)),
+            json!(pair_hits(Encounters::Neutrals, 7, &hits)),
             json!([{
                 "match": 7, "kind": "neutral_plant",
                 "hero": {"id": 1, "serial": 5}, "unit": {"id": 2, "serial": 6},
@@ -377,9 +432,48 @@ mod tests {
             },
             hit(107, false),
         ];
-        let pairs = pair_hits(7, &hits);
-        let order: Vec<_> = pairs.iter().map(|p| (p.shot, p.retaliation)).collect();
+        let pairs = pair_hits(Encounters::Neutrals, 7, &hits);
+        let order: Vec<_> = pairs
+            .iter()
+            .map(|p| (p.shot, p.retaliation.unwrap()))
+            .collect();
         assert_eq!(order, [(104, 105), (103, 106), (100, 107)]);
+    }
+
+    #[test]
+    fn target_families_require_damage_correct_sides_and_exact_identity() {
+        let lane = [hit(90, true), hit(91, false)].map(|h| Hit {
+            class: "trooper_ranged_amber".into(),
+            team: 2,
+            ..h
+        });
+        assert!(pair_hits(Encounters::Neutrals, 1, &lane).is_empty());
+        assert!(pair_hits(Encounters::Troopers, 1, &lane[..1]).is_empty());
+        assert_eq!(
+            pair_hits(Encounters::All, 1, &lane)[0].retaliation,
+            Some(91)
+        );
+        let bad = lane.map(|h| Hit { team: 3, ..h });
+        assert!(pair_hits(Encounters::All, 1, &bad).is_empty());
+        let summons = [hit(5, false), hit(9, true), hit(10, true)].map(|h| Hit {
+            class: "summon_turret".into(),
+            team: 3,
+            ..h
+        });
+        assert!(pair_hits(Encounters::Troopers, 1, &summons).is_empty());
+        let paired = pair_hits(Encounters::Summons, 1, &summons);
+        assert_eq!(paired.len(), 1);
+        assert_eq!((paired[0].shot, paired[0].retaliation), (9, None));
+        for key in [
+            "hero_12",
+            "guardian_amber",
+            "walker_amber",
+            "neutral_midboss",
+            "summon_bishop",
+            "neutral_sinners_sacrifice",
+        ] {
+            assert!(!Encounters::All.accepts(key));
+        }
     }
 
     #[test]
@@ -395,12 +489,12 @@ mod tests {
                 class: class.into(),
                 ..h
             });
-            assert!(pair_hits(7, &hits).is_empty());
+            assert!(pair_hits(Encounters::Neutrals, 7, &hits).is_empty());
         }
         let other = Hit {
             class: "neutral_lantern".into(),
             ..hit(110, false)
         };
-        assert!(pair_hits(7, &[hit(100, true), other]).is_empty());
+        assert!(pair_hits(Encounters::Neutrals, 7, &[hit(100, true), other]).is_empty());
     }
 }

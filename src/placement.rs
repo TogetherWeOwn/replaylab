@@ -2,7 +2,7 @@ use crate::{
     geo::{METERS_PER_UNIT, Map},
     plan,
     replay::motion::Snapshot,
-    viewport::HudView,
+    viewport::Viewport,
 };
 use anyhow::{Result, ensure};
 use glam::{DQuat, DVec2, DVec3};
@@ -335,6 +335,7 @@ impl<'a> Views<'a> {
         s: &Snapshot,
         cameras: &[Camera],
         map: Option<&'a Map>,
+        area: Viewport,
     ) -> Result<Self, &'static str> {
         let actor = Transform::new(
             s.origin,
@@ -343,9 +344,6 @@ impl<'a> Views<'a> {
             s.parent_handle,
             s.root_bone_offset,
         )?;
-        let area = HudView::InsetClear
-            .viewport(SOURCE)
-            .map_err(|_| "unknown_inset")?;
         let [x, y] = area.offset;
         let [w, h] = area.size;
         let cameras = cameras
@@ -355,7 +353,7 @@ impl<'a> Views<'a> {
                 view: Pinhole::new(camera.pose),
                 raw: Bounds::default(),
                 inside: Bounds::default(),
-                footprint: map.map(|m| (m, sight::Footprint::new())),
+                footprint: map.map(|m| (m, sight::Footprint::new(area))),
                 failed: false,
             })
             .collect();
@@ -568,7 +566,7 @@ mod tests {
         let view = Pinhole::new([0., 8192., 0., 0., 0., 0.]);
         let project = |y, z| view.project(DVec3::new(960., y, z)).unwrap();
         for (edge, expected) in [(8190_f64.next_down(), 0), (8190_f64.next_up(), 1)] {
-            let mut grid = sight::Footprint::new();
+            let mut grid = sight::Footprint::new(crate::viewport::StudyFrame::Inset.viewport());
             grid.observe([project(edge, -1.), project(edge, -3.), project(8189., -2.)]);
             let sight = grid.measure(|_| Hits::default());
             assert_eq!(sight.covered_samples, expected);
@@ -580,7 +578,7 @@ mod tests {
     }
 
     fn projection(depths: &[f64], trace: impl FnMut([f64; 3]) -> Hits) -> Projection {
-        let mut grid = sight::Footprint::new();
+        let mut grid = sight::Footprint::new(crate::viewport::StudyFrame::Inset.viewport());
         let centers = [[130., 74.], [134., 74.], [130., 78.]];
         for ([x, y], &z) in centers.into_iter().zip(depths) {
             grid.observe([

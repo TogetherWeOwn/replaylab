@@ -12,6 +12,30 @@ pub(crate) enum HudView {
     InsetClear,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StudyFrame {
+    #[default]
+    Inset,
+    Native,
+}
+
+impl StudyFrame {
+    pub fn is_inset(&self) -> bool {
+        *self == Self::Inset
+    }
+
+    pub fn viewport(self) -> Viewport {
+        const SOURCE: [u32; 2] = [2560, 1440];
+        match self {
+            Self::Inset => HudView::InsetClear
+                .viewport(SOURCE)
+                .expect("fixed replay inset"),
+            Self::Native => Viewport::full(SOURCE),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct Viewport {
     pub source: [u32; 2],

@@ -21,6 +21,7 @@ use std::{
 };
 #[derive(Default)]
 struct Study {
+    formats: Option<motion::Unsupported>,
     units: Option<crate::npc::Catalog>,
     prior_troopers: Map<u32, Set<Presence>>,
     helpers: HelperMap,
@@ -338,6 +339,16 @@ impl Observer for Study {
             } else {
                 None
             };
+            if let Some(unsupported) = &mut self.formats
+                && (name == "CCitadelPlayerPawn" || name.starts_with("CNPC_"))
+                && !x.left_stream()
+                && hp.is_some_and(|v| v > 0)
+            {
+                let format = motion::Format::read(x);
+                if !format.supported() {
+                    unsupported.insert((tick, [x.index(), x.serial()]), format);
+                }
+            }
             actors.push(Actor {
                 hero_model: None,
                 zipline_lane: if name == "CCitadelPlayerPawn" {
@@ -615,6 +626,13 @@ pub fn run_with_units(
 ) -> anyhow::Result<()> {
     build_index(input, out, ticks, stride, client, units, false).map(|_| ())
 }
+pub(crate) fn initial_client(input: &Path) -> anyhow::Result<u32> {
+    let mut parser = Parser::from_reader(BufReader::new(File::open(input)?))?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.run_to_tick(1)))
+        .map_err(|_| anyhow::anyhow!("Unrecognized replay preamble"))??;
+    Ok(parser.context().game_build())
+}
+
 pub(crate) fn build_index(
     input: &Path,
     out: &Path,
@@ -633,6 +651,7 @@ pub(crate) fn build_index(
         event_evidence,
         None,
     )
+    .map(|result| result.0)
 }
 
 pub(crate) fn index_study(
@@ -641,7 +660,7 @@ pub(crate) fn index_study(
     out: &Path,
     ticks: Vec<u32>,
     units: crate::npc::Catalog,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<motion::Unsupported> {
     index(
         input,
         out,
@@ -650,8 +669,8 @@ pub(crate) fn index_study(
         (study.source.client, Some(units)),
         false,
         Some(study),
-    )?;
-    Ok(())
+    )
+    .map(|result| result.1)
 }
 
 fn index(
@@ -662,7 +681,7 @@ fn index(
     (client, units): (u32, Option<crate::npc::Catalog>),
     event_evidence: bool,
     study: Option<&crate::install::Study<'_>>,
-) -> anyhow::Result<Option<evidence::Report>> {
+) -> anyhow::Result<(Option<evidence::Report>, motion::Unsupported)> {
     ensure!(!out.exists(), "Choose a new index directory");
     let demo = crate::install::sha(input)?;
     let mut p = Parser::from_reader(BufReader::new(File::open(input)?))?;
@@ -670,6 +689,7 @@ fn index(
     let history = p.register_observer::<appearance::History>();
     let evidence = event_evidence.then(|| p.register_observer::<evidence::Messages>());
     let r = p.register_observer::<Study>();
+    r.borrow_mut().formats = study.map(|_| Map::new());
     r.borrow_mut().ticks = ticks.into_iter().collect();
     r.borrow_mut().stride = stride;
     r.borrow_mut().units = units;
@@ -784,7 +804,7 @@ fn index(
         launches.len(),
         s.skulls.len()
     );
-    Ok(evidence)
+    Ok((evidence, s.formats.take().unwrap_or_default()))
 }
 #[test]
 fn pause_intervals() {

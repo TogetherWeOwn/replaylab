@@ -143,13 +143,16 @@ pub fn valid(dir: &Path, s: &Source) -> Result<Manifest> {
     );
     Ok(m)
 }
-fn selected(home: &Path, s: &Source) -> Result<PathBuf> {
+fn pointed_dir(home: &Path) -> Result<PathBuf> {
     let name = fs::read_to_string(home.join("current"))?;
     ensure!(
         name.starts_with("build-") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "Bad cache pointer"
     );
-    let p = home.join(name);
+    Ok(home.join(name))
+}
+fn selected(home: &Path, s: &Source) -> Result<PathBuf> {
+    let p = pointed_dir(home)?;
     valid(&p, s)?;
     Ok(p)
 }
@@ -378,6 +381,94 @@ fn report_warnings<'a>(warnings: impl Iterator<Item = &'a str>) {
         eprintln!("Extractor warning: {warning}");
     }
 }
+fn extract_definitions(v: &Path, game: &Path, d: &Path) -> Result<()> {
+    for n in ["heroes", "misc", "abilities"] {
+        let f = format!("{n}.vdata");
+        extract(
+            v,
+            game,
+            "pak01_dir.vpk",
+            &format!("scripts/{f}_c"),
+            d,
+            false,
+        )?;
+        let p = d.join("scripts").join(&f);
+        ensure!(p.metadata()?.len() > 1024, "Empty {f}");
+        fs::rename(p, d.join(f))?;
+    }
+    Ok(())
+}
+
+fn compatible_export(before: &Source, after: &Source) -> bool {
+    before.build != after.build
+        && before.revision == after.revision
+        && [
+            "maps/dl_midtown.vpk",
+            "extractor",
+            "shaders_pc_dir.vpk",
+            "shaders_vulkan_dir.vpk",
+        ]
+        .iter()
+        .all(|&key| {
+            before
+                .hashes
+                .get(key)
+                .is_some_and(|hash| Some(hash) == after.hashes.get(key))
+        })
+}
+
+fn recover_export(home: &Path, source: &Source, game: &Path) -> Result<tempfile::TempDir> {
+    let prior = pointed_dir(home)?;
+    let manifest: Manifest = read(&prior.join("manifest.json"))?;
+    ensure!(
+        manifest.geometry_version == geo::GEOMETRY_VERSION
+            && manifest.artifacts.get("recipe.json") == Some(&sha(&prior.join("recipe.json"))?),
+        "No compatible map recipe"
+    );
+    let old = &manifest.source;
+    let recipe = checked_recipe(&prior, old)?;
+    let mut expected: BTreeMap<String, String> =
+        serde_json::from_value(recipe["source_geometry"].clone())?;
+    if old != source {
+        ensure!(
+            compatible_export(old, source) && crate::world::same_map(home, game, old, source)?,
+            "Map inputs changed across builds"
+        );
+    }
+    let stage = tempfile::Builder::new()
+        .prefix("rebuild-")
+        .tempdir_in(home)?;
+    let target = stage.path();
+    fs::create_dir(target.join("maps"))?;
+    for name in scene_files(&prior)?
+        .iter()
+        .map(String::as_str)
+        .chain(["extract.log"])
+    {
+        fs::copy(prior.join(name), target.join(name))?;
+    }
+    if old == source {
+        for name in ["heroes.vdata", "abilities.vdata", "misc.vdata"] {
+            fs::copy(prior.join(name), target.join(name))?;
+        }
+    } else {
+        extract_definitions(&vrf()?, game, target)?;
+        for name in ["heroes.vdata", "abilities.vdata", "misc.vdata"] {
+            expected.insert(name.into(), sha(&target.join(name))?);
+        }
+    }
+    ensure!(stage_hashes(target)? == expected, "Rebuild inputs changed");
+    write(&target.join("digests.json"), &expected)?;
+    write(&target.join("complete.json"), source)?;
+    if old != source {
+        eprintln!(
+            "Verified unchanged Midtown dependencies from build {}. Refreshed definitions for build {}",
+            old.build, source.build
+        );
+    }
+    Ok(stage)
+}
+
 pub fn build(home: &Path, force: bool, extract_only: bool) -> Result<()> {
     use fs2::FileExt;
     fs::create_dir_all(home)?;
@@ -403,34 +494,29 @@ pub fn build(home: &Path, force: bool, extract_only: bool) -> Result<()> {
         && stage.join("extract.log").is_file()
         && verify_stage(&stage).is_ok();
     if !prior || force {
-        let tmp = tempfile::Builder::new().prefix("stage-").tempdir_in(home)?;
-        let d = tmp.path();
-        for n in ["heroes", "misc", "abilities"] {
-            let f = format!("{n}.vdata");
+        let tmp = if !force && let Ok(copy) = recover_export(home, &s, &game) {
+            eprintln!("Rebuilding from verified map inputs");
+            copy
+        } else {
+            let tmp = tempfile::Builder::new().prefix("stage-").tempdir_in(home)?;
+            let d = tmp.path();
+            extract_definitions(&v, &game, d)?;
             extract(
                 &v,
                 &game,
-                "pak01_dir.vpk",
-                &format!("scripts/{f}_c"),
+                "maps/dl_midtown.vpk",
+                "maps/dl_midtown.vmap_c",
                 d,
-                false,
+                true,
             )?;
-            let p = d.join("scripts").join(&f);
-            ensure!(p.metadata()?.len() > 1024, "Empty {f}");
-            fs::rename(p, d.join(f))?;
-        }
-        extract(
-            &v,
-            &game,
-            "maps/dl_midtown.vpk",
-            "maps/dl_midtown.vmap_c",
-            d,
-            true,
-        )?;
-        ensure!(identity()?.1 == s, "Game changed during extraction");
-        let digests = stage_hashes(d)?;
-        write(&d.join("digests.json"), &digests)?;
-        write(&d.join("complete.json"), &s)?;
+            ensure!(identity()?.1 == s, "Game changed during extraction");
+            let digests = stage_hashes(d)?;
+            write(&d.join("digests.json"), &digests)?;
+            write(&d.join("complete.json"), &s)?;
+            tmp
+        };
+        let d = tmp.path();
+        ensure!(identity()?.1 == s, "Game changed while staging map inputs");
         if stage.exists() {
             fs::rename(
                 &stage,
@@ -628,10 +714,7 @@ mod tests {
             ]),
         }
     }
-    #[test]
-    fn verify_images_physics_and_buffers_on_resume() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path();
+    fn write_fixture(root: &Path) -> Result<()> {
         let m = root.join("maps");
         fs::create_dir(&m)?;
         for name in ["heroes.vdata", "misc.vdata", "abilities.vdata"] {
@@ -648,6 +731,90 @@ mod tests {
                 }),
             )?;
         }
+        Ok(())
+    }
+    #[test]
+    fn only_a_different_build_with_matching_map_extractor_and_shaders_can_reuse_a_scene() {
+        let mut a = source();
+        assert!(!compatible_export(&a, &a));
+        let keys = [
+            "maps/dl_midtown.vpk",
+            "extractor",
+            "shaders_pc_dir.vpk",
+            "shaders_vulkan_dir.vpk",
+        ];
+        for key in keys {
+            a.hashes.insert(key.to_string(), "old".into());
+        }
+        let mut b = a.clone();
+        b.build += 1;
+        b.client += 2;
+        b.hashes.insert("pak01_dir.vpk".into(), "new".into());
+        assert!(compatible_export(&a, &b));
+        for key in keys {
+            let mut changed = b.clone();
+            changed.hashes.insert(key.to_string(), "different".into());
+            assert!(!compatible_export(&a, &changed));
+            changed.hashes.remove(key);
+            assert!(!compatible_export(&a, &changed));
+        }
+        b.revision += 1;
+        assert!(!compatible_export(&a, &b));
+    }
+
+    #[test]
+    fn recovery_uses_only_intact_map_sources_even_when_derived_data_is_missing() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("build-1-2");
+        fs::create_dir(&root)?;
+        fs::write(home.path().join("current"), "build-1-2")?;
+        write_fixture(&root)?;
+        let mut s = source();
+        s.hashes
+            .insert("maps/dl_midtown.vpk".into(), "testmap".into());
+        write(&root.join("complete.json"), &s)?;
+        fs::write(root.join("extract.log"), "ok")?;
+        let hashes = stage_hashes(&root)?;
+        write(&root.join("digests.json"), &hashes)?;
+        write(
+            &root.join("recipe.json"),
+            &serde_json::json!({
+                "source_geometry":hashes,"unit_definition_sha256":"a".repeat(64),
+                "spawns":{"map_sha256":"testmap"}
+            }),
+        )?;
+        write(
+            &root.join("manifest.json"),
+            &Manifest {
+                geometry_version: geo::GEOMETRY_VERSION,
+                source: s.clone(),
+                artifacts: BTreeMap::from([(
+                    "recipe.json".into(),
+                    sha(&root.join("recipe.json"))?,
+                )]),
+                layers: [1; 8],
+            },
+        )?;
+        assert!(selected(home.path(), &s).is_err());
+        let copy = recover_export(home.path(), &s, home.path())?;
+        assert_eq!(verify_stage(copy.path())?, hashes);
+        let mut changed = s.clone();
+        changed.client += 1;
+        assert!(recover_export(home.path(), &changed, home.path()).is_err());
+        fs::write(root.join("maps/dl_midtown.bin"), b"BBBB")?;
+        assert!(recover_export(home.path(), &s, home.path()).is_err());
+        write(&root.join("digests.json"), &stage_hashes(&root)?)?;
+        assert!(recover_export(home.path(), &s, home.path()).is_err());
+        assert_eq!(verify_stage(copy.path())?, hashes);
+        assert_eq!(pointed_dir(home.path())?, root);
+        Ok(())
+    }
+    #[test]
+    fn verify_images_physics_and_buffers_on_resume() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        write_fixture(root)?;
+        let m = root.join("maps");
         let image = m.join("dl_midtown.png");
         let bytes = fs::read(&image)?;
         fs::write(&image, &bytes[..bytes.len() / 2])?;

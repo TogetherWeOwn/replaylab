@@ -349,7 +349,10 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
         );
         ensure!(
             !row.group.trim().is_empty()
-                && matches!(row.evidence.as_str(), "reviewed" | "synthetic_mask")
+                && matches!(
+                    row.evidence.as_str(),
+                    "reviewed" | "synthetic_mask" | "engine_mask"
+                )
                 && matches!(row.size, 320 | 640),
             "Invalid audit metadata"
         );
@@ -357,6 +360,17 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             !npcs || (!row.pooled && row.excluded_mask_ids.values().all(|v| v == "orb")),
             "Unsupported NPC exclusion"
         );
+        if row.evidence == "engine_mask" {
+            ensure!(
+                npcs && !row.objects.is_empty()
+                    && row.view == "fly"
+                    && row.source_dimensions == [2560, 1440]
+                    && row.hud_view == viewport::HudView::FullClear
+                    && row.excluded_mask_ids.is_empty()
+                    && row.group.starts_with("match-"),
+                "Invalid engine mask evidence"
+            );
+        }
         let proof = if let Some(clock) = &row.clock {
             ensure!(
                 row.evidence == "reviewed"
@@ -411,7 +425,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             if row.evidence == "reviewed" {
                 "manual_review"
             } else {
-                "synthetic_mask"
+                row.evidence.as_str()
             }
         };
         *capture_frames
@@ -486,7 +500,10 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
         let view = row.hud_view.viewport(row.source_dimensions)?;
         ensure!(
             row.hud_view == viewport::HudView::Unconfirmed
-                || (row.evidence == "reviewed" && row.view == "fly"),
+                || (row.evidence == "reviewed" && row.view == "fly")
+                || (row.evidence == "engine_mask"
+                    && row.view == "fly"
+                    && row.hud_view == viewport::HudView::FullClear),
             "Unexpected HUD review"
         );
         let mut found = Set::new();
@@ -625,7 +642,8 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
                 a.by_source
                     .get("synthetic_mask")
                     .copied()
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    + a.by_source.get("engine_mask").copied().unwrap_or_default(),
                 a.by_source_team.get("amber").copied().unwrap_or_default(),
                 a.by_source_team
                     .get("sapphire")

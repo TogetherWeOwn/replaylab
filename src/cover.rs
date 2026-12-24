@@ -459,7 +459,7 @@ mod tests {
             models: vec![],
             note: "",
         };
-        let mut grid = Footprint::new();
+        let mut grid = Footprint::new(crate::viewport::StudyFrame::Inset.viewport());
         grid.observe([
             [1278., 718., 2.54],
             [1290., 718., 2.54],

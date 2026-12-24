@@ -1,5 +1,6 @@
 *
 !/.gitignore
+!/.gitattributes
 !/Cargo.toml
 !/Cargo.lock
 !/README.md
@@ -31,3 +32,13 @@
 !/OFFLINE-STUDY.md
 !/docs/
 !/docs/local-assets.md
+!/compare_assets.py
+!/paired_dataset.py
+!/paired_dataset_test.py
+!/docs/paired-dataset.md
+!/docs/offline-plan.md
+
+!/native_replay/
+!/native_replay/*.py
+!/native_replay/profile.json
+!/docs/native-replay.md

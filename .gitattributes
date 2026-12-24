@@ -1,0 +1,2 @@
+native_replay/*.py text eol=lf
+native_replay/profile.json text eol=lf

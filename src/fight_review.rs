@@ -30,6 +30,8 @@ struct PropFrames {
 
 #[derive(Deserialize)]
 struct Motion {
+    #[serde(default)]
+    frame: crate::viewport::StudyFrame,
     breakables: Option<PropFrames>,
     schema: u32,
     #[serde(default)]
@@ -50,7 +52,16 @@ struct Motion {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdleClock {
+    tick: u32,
+    net: u32,
+    repeated_at: Option<crate::replay::motion::RecipeSource>,
+}
+
+#[derive(Deserialize)]
 struct Sample {
+    idle_from: Option<IdleClock>,
     tick: u32,
     net: u32,
     entity: u32,
@@ -85,18 +96,18 @@ fn repeat_provenance_needs_both_clocks_and_an_explicit_study() -> Result<()> {
         "entity":10,"serial":4,"tick":40,"net":103,"kind":"CNPC_Trooper","graph_update_enabled":true,
         "prefix_u32":102,"net_minus_prefix":1,"repeated_from":{"tick":39,"net":102}
     }))?;
-    row.check_stamp(true)?;
-    assert!(row.check_stamp(false).is_err());
+    row.check_stamp(true, false)?;
+    assert!(row.check_stamp(false, false).is_err());
     row.tick += 1;
-    assert!(row.check_stamp(true).is_err());
+    assert!(row.check_stamp(true, false).is_err());
     row.tick -= 1;
     row.net += 1;
-    assert!(row.check_stamp(true).is_err());
+    assert!(row.check_stamp(true, false).is_err());
     row.net -= 1;
     row.repeated_from = None;
-    assert!(row.check_stamp(true).is_err());
+    assert!(row.check_stamp(true, false).is_err());
     row.playback_hold = Some("different_network_tick".into());
-    row.check_stamp(true)
+    row.check_stamp(true, false)
 }
 
 #[derive(Deserialize)]
@@ -207,7 +218,28 @@ fn check_group(
 }
 
 impl Sample {
-    fn check_stamp(&self, verify: bool) -> Result<()> {
+    fn check_stamp(&self, verify: bool, idle: bool) -> Result<()> {
+        if let Some(old) = &self.idle_from {
+            let elapsed = self
+                .tick
+                .checked_sub(old.tick)
+                .context("Future stationary reference")?;
+            ensure!(
+                idle && self.repeated_from.is_none()
+                    && self.kind.as_deref() == Some("CNPC_TrooperNeutral")
+                    && self.graph_update_enabled == Some(false)
+                    && self.prefix_u32 == Some(old.net)
+                    && self.net.checked_sub(old.net) == Some(elapsed)
+                    && self.net_minus_prefix == Some(i64::from(elapsed))
+                    && elapsed > 0
+                    && old.repeated_at.is_none_or(|r| verify
+                        && elapsed > 1
+                        && old.tick.checked_add(1) == Some(r.tick)
+                        && old.net.checked_add(1) == Some(r.net)),
+                "Invalid stationary animation clock"
+            );
+            return Ok(());
+        }
         if let Some(old) = self.repeated_from {
             ensure!(
                 verify
@@ -289,7 +321,7 @@ fn additions(views: &[FightView], motion: &Motion, plan: &pose::Request) -> Resu
     }
     let mut by_tick = BTreeMap::new();
     for s in &motion.snapshots {
-        s.check_stamp(motion.verify_repeats)?;
+        s.check_stamp(motion.verify_repeats, motion.verify_idle)?;
         ensure!(
             expected.remove(&(s.tick, s.entity, s.serial)),
             "Unexpected or repeated actor sample"
@@ -362,7 +394,21 @@ pub(super) fn summarize(views: &[FightView], study: &Value, dir: &Path) -> Resul
 fn validated(views: &[FightView], study: &Value, dir: &Path) -> Result<(Motion, Value)> {
     let verify = study["verify_repeats"] == true;
     let props = study["check_breakables"] == true;
-    let schema = if props {
+    let offline = study["schema"] == 6;
+    if offline {
+        ensure!(
+            verify && props && study["verify_idle"] == true && study["check_frustum"] == true,
+            "Incomplete offline checks"
+        );
+    } else {
+        ensure!(
+            study.get("verify_idle").is_none() && study.get("check_frustum").is_none(),
+            "Unexpected offline settings"
+        );
+    }
+    let schema = if offline {
+        6
+    } else if props {
         5
     } else if verify {
         4
@@ -385,6 +431,11 @@ fn validated(views: &[FightView], study: &Value, dir: &Path) -> Result<(Motion, 
         views,
         Participants::PairAndEligibleBystanders,
     );
+    ensure!(
+        motion.frame.is_inset() || offline,
+        "Unexpected native measurement"
+    );
+    plan.frame = motion.frame;
     plan.verify_repeats = verify;
     plan.check_breakables = props;
     if let Some(b) = &motion.breakables {
@@ -405,13 +456,18 @@ fn validated(views: &[FightView], study: &Value, dir: &Path) -> Result<(Motion, 
     }
     ensure!(
         motion.schema
-            == (if props {
+            == (if offline {
+                12
+            } else if props {
                 10
             } else if verify {
                 9
             } else {
                 7
             })
+            && motion.verify_idle == offline
+            && motion.check_frustum == offline
+            && (!offline || (motion.measurements_requested && motion.neutral_pose_lag.is_none()))
             && motion.breakables.is_some() == props
             && motion.verify_repeats == verify
             && motion.labels_produced == 0
@@ -428,6 +484,44 @@ fn validated(views: &[FightView], study: &Value, dir: &Path) -> Result<(Motion, 
     Ok((motion, cross_view))
 }
 
+fn selected_queue(dir: &Path, per_zone: u8) -> Result<Value> {
+    let checked = checked(dir)?;
+    let selection = queue::Criteria::offline(per_zone);
+    selection.select(
+        &checked.motion,
+        &checked.views,
+        &checked.review,
+        &checked.study,
+        &checked.digest,
+    )
+}
+
+pub(crate) fn engine_queue(dir: &Path) -> Result<Value> {
+    let path = dir.join("queue.json");
+    let queue: Value = read(&path)?;
+    let per_zone = queue["per_zone"]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .context("Queue zone budget")?;
+    let expected = selected_queue(dir, per_zone)?;
+    ensure!(
+        serde_json::to_vec(&expected)? == std::fs::read(path)?,
+        "Camera queue differs from the verified offline study"
+    );
+    Ok(expected)
+}
+
+pub(super) fn offline(dir: &Path, per_zone: u8) -> Result<()> {
+    let queue = selected_queue(dir, per_zone)?;
+    std::fs::write(dir.join("queue.json"), serde_json::to_vec(&queue)?)?;
+    audit::save(
+        &dir.join("motion.json"),
+        &dir.join("visibility.json"),
+        Some(dir),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn run(dir: &Path, out: &Path) -> Result<()> {
     publish(dir, out, None)
 }
@@ -437,6 +531,12 @@ fn verify_files(dir: &Path, study: &Value, digest: &str) -> Result<()> {
         install::sha(&dir.join("study.json"))? == digest,
         "Study changed"
     );
+    if study["schema"] == 6 {
+        ensure!(
+            study["sha256"]["world.json"] == install::sha(&dir.join("world.json"))?,
+            "World inventory changed"
+        );
+    }
     for name in ["exchanges.json", "views.json", "plan.json", "motion.json"] {
         ensure!(
             study["sha256"][name] == install::sha(&dir.join(name))?,
@@ -693,4 +793,36 @@ mod tests {
         assert!(!later.exists());
         Ok(())
     }
+}
+
+#[test]
+fn stationary_pose_must_have_a_consistent_earlier_clock() -> Result<()> {
+    let source = json!({
+        "entity":10,"serial":4,"tick":40,"net":103,"kind":"CNPC_TrooperNeutral",
+        "graph_update_enabled":false,"prefix_u32":99,"net_minus_prefix":4,
+        "idle_from":{"tick":36,"net":99,"repeated_at":{"tick":37,"net":100}}
+    });
+    let row: Sample = serde_json::from_value(source.clone())?;
+    row.check_stamp(true, true)?;
+    assert!(row.check_stamp(false, true).is_err());
+    assert!(row.check_stamp(true, false).is_err());
+    for (field, value) in [
+        ("net", json!(104)),
+        ("tick", json!(41)),
+        ("kind", json!("CCitadelPlayerPawn")),
+        ("graph_update_enabled", json!(true)),
+        ("net_minus_prefix", json!(3)),
+        ("repeated_from", json!({"tick":39,"net":102})),
+        ("prefix_u32", json!(101)),
+        (
+            "idle_from",
+            json!({"tick":36,"net":99,"repeated_at":{"tick":38,"net":101}}),
+        ),
+    ] {
+        let mut bad = source.clone();
+        bad[field] = value;
+        let row: Sample = serde_json::from_value(bad)?;
+        assert!(row.check_stamp(true, true).is_err(), "{field}");
+    }
+    Ok(())
 }

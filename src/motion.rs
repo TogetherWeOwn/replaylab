@@ -136,23 +136,43 @@ fn dynamic_bytes<'a>(
     Ok(bytes.into_values().collect())
 }
 
-fn check_format(algorithm: u8, version: i32) -> Result<()> {
-    ensure!(
-        (algorithm, version) == (2, 3),
-        "Unsupported animation algorithm {algorithm} and AG2 version {version}"
-    );
-    Ok(())
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct Format {
+    pub algorithm: Option<u8>,
+    pub version: Option<i32>,
 }
+
+impl Format {
+    pub fn read(x: &Entity) -> Self {
+        let anim = |name: &str| x.get_property(&format!("{CONTROLLER}.{name}")).ok();
+        Self {
+            algorithm: match anim("m_nAnimationAlgorithm") {
+                Some(&FieldValue::Unsigned8(n)) => Some(n),
+                _ => None,
+            },
+            version: match anim("m_nSerializePoseRecipeVersionAG2") {
+                Some(&FieldValue::Signed32(n)) => Some(n),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn supported(self) -> bool {
+        matches!((self.algorithm, self.version), (Some(2), Some(3)))
+    }
+}
+
+pub(crate) type Unsupported = BTreeMap<(u32, [u32; 2]), Format>;
 
 fn snapshot(x: &Entity, tick: u32, net: u32) -> Result<Snapshot> {
     let anim = |name: &str| x.get_property(&format!("{CONTROLLER}.{name}")).ok();
-    let Some(&FieldValue::Unsigned8(algorithm)) = anim("m_nAnimationAlgorithm") else {
-        bail!("Missing animation algorithm")
-    };
-    let Some(&FieldValue::Signed32(version)) = anim("m_nSerializePoseRecipeVersionAG2") else {
-        bail!("Missing AG2 version")
-    };
-    check_format(algorithm, version)?;
+    let format = Format::read(x);
+    let algorithm = format.algorithm.context("Missing animation algorithm")?;
+    let version = format.version.context("Missing AG2 version")?;
+    ensure!(
+        format.supported(),
+        "Unsupported animation algorithm {algorithm} and AG2 version {version}"
+    );
     let Some(&FieldValue::Unsigned32(slot)) = anim("m_nSerializePoseRecipeAG2ActiveSlot") else {
         bail!("Missing AG2 active slot")
     };
@@ -493,9 +513,17 @@ mod tests {
 
     #[test]
     fn unknown_recipe_formats_cannot_reach_the_decoder() {
-        assert!(check_format(2, 3).is_ok());
-        assert!(check_format(3, 3).is_err());
-        assert!(check_format(2, 4).is_err());
+        let accepted = |algorithm, version| Format { algorithm, version }.supported();
+        assert!(accepted(Some(2), Some(3)));
+        for (algo, version) in [
+            (Some(3), Some(3)),
+            (Some(2), Some(4)),
+            (Some(2), Some(0)),
+            (Some(2), None),
+            (None, Some(3)),
+        ] {
+            assert!(!accepted(algo, version));
+        }
     }
 
     #[test]

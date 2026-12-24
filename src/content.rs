@@ -146,7 +146,7 @@ struct Record<'a> {
     resource: Option<resource::Header<'a>>,
 }
 
-fn copy_from(f: &mut File, offset: u64, len: u64, data: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn copy_from(f: &mut File, offset: u64, len: u64, data: &mut Vec<u8>) -> Result<()> {
     f.seek(SeekFrom::Start(offset))?;
     ensure!(
         f.take(len).read_to_end(data)? as u64 == len,
@@ -332,6 +332,17 @@ pub(crate) struct Index {
     pub summary: Summary,
 }
 impl Index {
+    pub(crate) fn same_search_paths(&self, other: &Self) -> bool {
+        fn configs(index: &Index) -> impl Iterator<Item = (&String, &String)> {
+            index
+                .summary
+                .installation
+                .libraries
+                .iter()
+                .filter(|(name, _)| name.ends_with(".gi"))
+        }
+        configs(self).eq(configs(other))
+    }
     pub(crate) fn animation_library(&self) -> Option<&str> {
         self.summary
             .installation

@@ -318,7 +318,7 @@ struct Receipt {
 }
 
 fn write_receipt(
-    home: &Path,
+    units: Option<&npc::Catalog>,
     dir: &Path,
     idx: &replay::Index,
     heroes: BTreeSet<u32>,
@@ -327,9 +327,13 @@ fn write_receipt(
     transport: Transport,
 ) -> Result<()> {
     let index = dir.join("index");
-    let npc_sha256 = if idx.pickup_scan {
+    ensure!(
+        units.is_some() == idx.pickup_scan,
+        "NPC verification and recording selection differ"
+    );
+    let npc_sha256 = if let Some(catalog) = units {
         let path = index.join("npcs.json");
-        npc::Catalog::current(home)?.verify(idx, &path)?;
+        catalog.verify(idx, &path)?;
         Some(install::sha(&path)?)
     } else {
         None
@@ -430,7 +434,7 @@ fn publish_import(
     let dest = root.join(mid.to_string());
     fs::rename(file, stage.join(format!("{mid}.dem")))?;
     write_receipt(
-        home,
+        None,
         stage,
         &idx,
         hero_ids(&idx),
@@ -685,12 +689,12 @@ fn balance_real_recordings_and_stop_at_need() {
 }
 
 pub fn run(home: &Path, a: Fetch) -> Result<()> {
-    acquire(home, a, None)
+    acquire(home, a, None).map(|_| ())
 }
-pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Result<()> {
+pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Result<Vec<u32>> {
     if demand.as_ref().is_some_and(Demand::done) {
         println!("Recording needs met locally. No network request.");
-        return Ok(());
+        return Ok(vec![]);
     }
     ensure!(
         (1..=100).contains(&a.count)
@@ -730,7 +734,7 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
         )?;
         let Some(&next) = ids.first() else {
             println!("Training count targets met. This does not certify accuracy.");
-            return Ok(());
+            return Ok(vec![]);
         };
         println!(
             "{} identities below the training count targets. Prioritizing hero {next}.",
@@ -769,7 +773,7 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
     };
     ids.sort_unstable_by(|a, b| b.cmp(a));
     ids.dedup();
-    let mut got = 0;
+    let mut acquired = Vec::new();
     let mut tried = 0;
     let mut ignored = 0;
     let budget = u64::from(a.budget_gib) * GIB;
@@ -778,7 +782,7 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
     let mut ids = ids.into_iter();
     let mut queried = BTreeSet::new();
     let mut considered = BTreeSet::new();
-    while got < a.count && tried < a.max_lookups {
+    while acquired.len() < a.count as usize && tried < a.max_lookups {
         let next = if let Some(d) = &demand {
             loop {
                 if let Some(mid) = d.take(&mut pool) {
@@ -842,7 +846,22 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
             }
         };
         let index = tmp.path().join("index");
-        let units = a.npcs.then(|| npc::Catalog::current(home)).transpose()?;
+        if let Ok(build) = replay::initial_client(&file)
+            && build != 0
+            && build != source.client
+        {
+            note(&log, mid, source.client, "incompatible")?;
+            eprintln!(
+                "Held match {mid}, replay client {build} differs from installed {}",
+                source.client
+            );
+            continue;
+        }
+        let units = a
+            .npcs
+            .then(|| npc::Catalog::prepare(home, &game, &source))
+            .transpose()?;
+        let definitions = units.as_ref().map(|cat| cat.digest.clone());
         if replay::run_with_units(&file, &index, vec![], a.stride, source.client, units).is_err() {
             note(&log, mid, source.client, "incompatible")?;
             eprintln!("Held match {mid}, replay validation failed");
@@ -879,7 +898,29 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
         } else {
             Transport::Http
         };
-        write_receipt(home, tmp.path(), &idx, heroes, length, a.stride, transport)?;
+        let catalog = definitions
+            .map(|hash| {
+                let cat = npc::Catalog::prepare(home, &game, &source)?;
+                ensure!(
+                    hash == cat.digest,
+                    "NPC definitions changed during indexing"
+                );
+                Ok::<_, anyhow::Error>(cat)
+            })
+            .transpose()?;
+        write_receipt(
+            catalog.as_ref(),
+            tmp.path(),
+            &idx,
+            heroes,
+            length,
+            a.stride,
+            transport,
+        )?;
+        ensure!(
+            install::identity()?.1 == source,
+            "Game changed during receipt verification"
+        );
         occupied += used(tmp.path())?;
         ensure!(occupied <= budget, "Storage ceiling exceeded");
         fs::rename(tmp.path(), dest)?;
@@ -887,19 +928,41 @@ pub(crate) fn acquire(home: &Path, a: Fetch, mut demand: Option<Demand>) -> Resu
         if let Some(d) = demand.as_mut() {
             d.credit(&present);
         }
-        got += 1;
+        acquired.push(mid);
     }
+    let got = acquired.len();
     println!(
         "New {got} of {}, looked up {tried}, skipped {ignored} known. Library {} MiB",
         a.count,
         occupied / MIB
     );
-    Ok(())
+    Ok(acquired)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn npc_index_needs_verified_definitions_before_a_receipt_can_be_published() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let idx: replay::Index = serde_json::from_value(json!({
+            "match_id":7,"client":3,"demo":"a".repeat(64),"pickup_scan":true,"frames":[],"pauses":{}
+        }))?;
+        let err = write_receipt(
+            None,
+            dir.path(),
+            &idx,
+            BTreeSet::new(),
+            1,
+            640,
+            Transport::Https,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("NPC verification"));
+        assert!(!dir.path().join("verified.json").exists());
+        Ok(())
+    }
 
     #[test]
     fn import_replay_rejects_invalid_input_without_publishing() -> Result<()> {

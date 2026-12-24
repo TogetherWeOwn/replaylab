@@ -154,6 +154,7 @@ pub(crate) fn validate_origin(s: &Sample) -> Result<()> {
             }
         }
         "reviewed" => review::check_decision(&origin.file, s)?,
+        "engine_mask" => crate::engine_pairs::verify(&origin.file, s)?,
         _ => bail!("Unsupported evidence"),
     }
     Ok(())
@@ -268,7 +269,10 @@ pub(crate) fn bounds(
 pub(crate) fn validate(s: &Sample, wh: (u32, u32), size: u32) -> Result<()> {
     ensure!(s.reviewed_sizes.contains(&size), "Unreviewed size");
     ensure!(
-        matches!(s.evidence.as_str(), "reviewed" | "synthetic_mask"),
+        matches!(
+            s.evidence.as_str(),
+            "reviewed" | "synthetic_mask" | "engine_mask"
+        ),
         "Frame must be reviewed or mask verified"
     );
     let mut ids = Set::new();
@@ -290,7 +294,7 @@ pub(crate) fn validate(s: &Sample, wh: (u32, u32), size: u32) -> Result<()> {
             "Reviewed frames cannot bypass a supplied mask"
         );
     }
-    if s.evidence == "synthetic_mask" {
+    if matches!(s.evidence.as_str(), "synthetic_mask" | "engine_mask") {
         let p = s.mask.as_ref().context("No mask")?;
         ensure!(Some(sha(p)?) == s.mask_hash, "Mask changed");
         let im = image::open(p)?;
@@ -430,6 +434,16 @@ pub fn export(
         let mut hud_view = viewport::HudView::Unconfirmed;
         if s.evidence == "reviewed" {
             hud_view = review::scope(s, registry.as_ref())?;
+        } else if s.evidence == "engine_mask" {
+            ensure!(
+                options.npcs
+                    && !pool
+                    && s.view == "fly"
+                    && !s.objects.is_empty()
+                    && s.mask_excludes.is_empty(),
+                "Native views require complete target masks"
+            );
+            hud_view = viewport::HudView::FullClear;
         } else if let Some(reg) = &registry {
             if let Some(reason) = reg.populate(s, (w, h), size)? {
                 held.push(serde_json::json!({"index":i,"input":s.hash,"group":s.group,"split":s.split,"reason":reason}));

@@ -285,7 +285,7 @@ fn audit(motion: &Motion) -> Result<(Totals, Vec<View>)> {
     Ok((totals, views))
 }
 
-pub(crate) fn run(input: &Path, out: &Path, study: Option<&Path>) -> Result<()> {
+pub(super) fn save(input: &Path, out: &Path, study: Option<&Path>) -> Result<serde_json::Value> {
     ensure!(!out.exists(), "Choose a new report");
     let digest = install::sha(input)?;
     let motion: Motion = read(input)?;
@@ -312,6 +312,11 @@ pub(crate) fn run(input: &Path, out: &Path, study: Option<&Path>) -> Result<()> 
     tmp.as_file().sync_all()?;
     ensure!(install::sha(input)? == digest, "Motion file changed");
     tmp.persist_noclobber(out)?;
+    Ok(result["totals"].take())
+}
+
+pub(crate) fn run(input: &Path, out: &Path, study: Option<&Path>) -> Result<()> {
+    let totals = save(input, out, study)?;
     println!(
         "{}",
         json!({"report":out,"totals":totals,"labels_produced":0})

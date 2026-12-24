@@ -12,6 +12,8 @@ mod chain;
 mod collect;
 mod content;
 mod dataset;
+mod engine;
+mod engine_pairs;
 mod fetch;
 mod geo;
 mod graphs;
@@ -42,6 +44,7 @@ mod shape;
 mod slots;
 mod spawns;
 mod viewport;
+mod world;
 fn write(p: &Path, v: &impl Serialize) -> Result<()> {
     fs::write(p, serde_json::to_vec_pretty(v)?)?;
     Ok(())
@@ -59,6 +62,20 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Plan verified recordings, render HUD-free encounters and prepare an empty review.
+    EngineBatch(engine::batch::Batch),
+    /// Render selected HUD-free stills and depth masks with the installed engine components.
+    EngineRender(engine::Options),
+    /// Export verified, visually reviewed native stills at both training sizes.
+    EnginePairs {
+        /// Selection tied to the exact render manifests and both review sizes.
+        review: PathBuf,
+        /// New parent directory for both datasets.
+        out: PathBuf,
+        /// Draw class-colored box overlays in a separate folder at each size.
+        #[arg(long, visible_alias = "previews")]
+        preview: bool,
+    },
     /// List an installed model's clips or measure one clip at an explicit time in seconds.
     Model {
         /// A 16 digit hexadecimal resource ID from a motion report or actor manifest.
@@ -118,6 +135,9 @@ enum Action {
     Combat {
         match_id: u32,
         out: PathBuf,
+        /// Use the same sealed generation as a saved offline plan.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
     },
     /// Find actors missed by the first camera check in a saved study with bystanders.
     FightReview {
@@ -134,6 +154,30 @@ enum Action {
     },
     /// Select a balanced, numeric free-camera queue from a saved fight study.
     FightQueue(plan::fights::review::queue::Options),
+    /// Resolve compiled Midtown files and verify their bytes on the installed build.
+    World {
+        /// New JSON file for the resource inventory.
+        out: PathBuf,
+        /// Trace references from a saved generation without opening the game files.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
+    },
+    /// Prepare assets and plan HUD-free replay views, including alternate angles. No game input.
+    OfflinePlan {
+        /// Verified match in the local library.
+        match_id: u32,
+        /// New folder for the study, camera queue and visibility audit.
+        out: PathBuf,
+        /// Use a sealed generation without Steam or repairs.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
+        /// Choose target families. Neutral and trooper exchanges require a returning hit.
+        #[arg(long, value_enum, default_value = "neutrals")]
+        encounters: replay::combat::Encounters,
+        /// Maximum encounters per screen zone, including the four edges.
+        #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u8).range(1..=32))]
+        per_zone: u8,
+    },
     /// Find and measure both participants in neutral counterattacks from one verified demo.
     FightStudy {
         match_id: u32,
@@ -168,7 +212,11 @@ enum Action {
         out: PathBuf,
     },
     /// Display the installed game, data directory and extractor.
-    Doctor,
+    Doctor {
+        /// Check installed engine and Python compatibility without loading the game.
+        #[arg(long)]
+        engine: bool,
+    },
     /// Hold complete low-support training scenes and preserve fixed evaluation.
     Screen(screen::Screen),
     /// Print the currently released hero IDs and display names.
@@ -603,6 +651,7 @@ fn main() -> Result<()> {
         } => pose::report(
             &dir,
             pose::Request {
+                frame: viewport::StudyFrame::Inset,
                 match_id,
                 neutral_pose_lag: None,
                 verify_repeats: false,
@@ -729,12 +778,51 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string(&dataset::filter(&classes, &exclude)?)?
         ),
-        Action::Combat { match_id, out } => replay::combat::run(&dir, match_id, &out)?,
+        Action::Combat {
+            match_id,
+            out,
+            prepared,
+        } => replay::combat::run(&dir, match_id, &out, prepared)?,
         Action::FightReview { study, out } => plan::fights::review::run(&study, &out)?,
         Action::ViewAudit { motion, out, study } => {
             plan::fights::review::audit::run(&motion, &out, study.as_deref())?
         }
+        Action::EngineBatch(batch) => batch.run(&dir)?,
+        Action::EngineRender(options) => options.run(&dir)?,
+        Action::EnginePairs {
+            review,
+            out,
+            preview,
+        } => engine_pairs::run(&dir, &review, &out, preview)?,
+        Action::World { out, prepared } => {
+            let study = install::Study::open(&dir, prepared)?;
+            world::write(&study, &out)?;
+            println!(
+                "{}",
+                serde_json::json!({"world":out,"client":study.source.client})
+            );
+        }
         Action::FightQueue(options) => options.run()?,
+        Action::OfflinePlan {
+            match_id,
+            out,
+            prepared,
+            per_zone,
+            encounters,
+        } => {
+            use plan::fights::{Clock, Participants, StudyMode};
+            plan::fights::study(
+                &dir,
+                match_id,
+                &out,
+                Clock::Aligned(Participants::PairAndEligibleBystanders),
+                prepared,
+                StudyMode::Offline {
+                    per_zone,
+                    encounters,
+                },
+            )?;
+        }
         Action::FightStudy {
             match_id,
             out,
@@ -759,8 +847,10 @@ fn main() -> Result<()> {
                 &out,
                 clock,
                 prepared,
-                verify_repeats,
-                check_breakables,
+                plan::fights::StudyMode::Standard {
+                    verify_repeats,
+                    check_breakables,
+                },
             )?;
         }
         Action::Fights {
@@ -783,8 +873,11 @@ fn main() -> Result<()> {
                 )
             },
         )?,
-        Action::Doctor => {
+        Action::Doctor { engine } => {
             let (g, s) = install::identity()?;
+            if engine {
+                return engine::doctor(&g, &s);
+            }
             println!(
                 "Game {}\nCache {}\nExtractor {}\n{}",
                 g.display(),
@@ -811,4 +904,39 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn offline_plan_requires_an_explicit_match_and_bounded_zone_budget() {
+    let parse = |args: &[&str]| {
+        Args::try_parse_from(
+            ["replaylab", "offline-plan", "44", "out"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    assert!(matches!(
+        parse(&[]).unwrap().command,
+        Action::OfflinePlan {
+            per_zone: 1,
+            prepared: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse(&["--prepared", "build-77-1", "--per-zone", "32"])
+            .unwrap()
+            .command,
+        Action::OfflinePlan {
+            per_zone: 32,
+            prepared: Some(_),
+            ..
+        }
+    ));
+    assert!(parse(&["--encounters", "all"]).is_ok());
+    assert!(parse(&["--encounters", "bosses"]).is_err());
+    assert!(parse(&["--per-zone", "0"]).is_err());
+    assert!(parse(&["--per-zone", "33"]).is_err());
+    assert!(parse(&["--prepared", "current"]).is_err());
+    assert!(parse(&["--pause-after", "2"]).is_err());
 }
