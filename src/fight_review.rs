@@ -6,6 +6,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
 
+#[path = "view_audit.rs"]
+pub(crate) mod audit;
 #[path = "fight_capture.rs"]
 pub(crate) mod capture;
 #[path = "fight_queue.rs"]
@@ -30,6 +32,13 @@ struct PropFrames {
 struct Motion {
     breakables: Option<PropFrames>,
     schema: u32,
+    #[serde(default)]
+    measurements_requested: bool,
+    #[serde(default)]
+    verify_idle: bool,
+    #[serde(default)]
+    check_frustum: bool,
+    neutral_pose_lag: Option<u32>,
     #[serde(default)]
     verify_repeats: bool,
     match_id: u32,
@@ -93,6 +102,7 @@ fn repeat_provenance_needs_both_clocks_and_an_explicit_study() -> Result<()> {
 #[derive(Deserialize)]
 struct World {
     step_px: Option<u32>,
+    surface_mask: Option<u32>,
     covered_samples: u32,
     blocked_samples: u32,
     uncertain_samples: u32,
@@ -137,10 +147,26 @@ fn check_group(
         .count();
     for p in group.iter().filter_map(|(_, p)| *p) {
         let map = p.map_sightlines.as_ref().context("Missing map counts")?;
-        let peers = p
-            .actor_sightlines
-            .as_ref()
-            .context("Missing actor counts")?;
+        let solo;
+        let peers = if group.len() == 1 {
+            ensure!(
+                p.actor_sightlines.is_none() && p.measured_actor_sightlines.is_none(),
+                "Unexpected peers for a single actor"
+            );
+            solo = Peers {
+                peer_count: 0,
+                held_peers: 0,
+                nearer_actor_samples: Some(0),
+                tied_samples: Some(0),
+                front_samples: Some(map.clear_samples),
+                front_centers_xyxy_in_source: map.clear_centers_xyxy_in_source,
+            };
+            &solo
+        } else {
+            p.actor_sightlines
+                .as_ref()
+                .context("Missing actor counts")?
+        };
         ensure!(
             peers.peer_count == group.len() - 1
                 && peers.held_peers == absent
@@ -237,6 +263,7 @@ impl Sample {
                 ensure!(
                     p.map_sightlines.is_none()
                         && p.actor_sightlines.is_none()
+                        && p.measured_actor_sightlines.is_none()
                         && p.breakable_sightlines.is_none(),
                     "Held projection contains measurements"
                 );

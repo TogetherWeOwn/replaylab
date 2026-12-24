@@ -124,6 +124,11 @@ enum Action {
         study: PathBuf,
         out: PathBuf,
     },
+    /// Explain missing and uncertain visibility in a motion report with breakable checks.
+    ViewAudit {
+        motion: PathBuf,
+        out: PathBuf,
+    },
     /// Select a balanced, numeric free-camera queue from a saved fight study.
     FightQueue(plan::fights::review::queue::Options),
     /// Find and measure both participants in neutral counterattacks from one verified demo.
@@ -723,6 +728,7 @@ fn main() -> Result<()> {
         ),
         Action::Combat { match_id, out } => replay::combat::run(&dir, match_id, &out)?,
         Action::FightReview { study, out } => plan::fights::review::run(&study, &out)?,
+        Action::ViewAudit { motion, out } => plan::fights::review::audit::run(&motion, &out)?,
         Action::FightQueue(options) => options.run()?,
         Action::FightStudy {
             match_id,

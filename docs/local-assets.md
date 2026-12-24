@@ -247,6 +247,25 @@ With **--check-frustum**, motion schema 12 tests a failed depth projection again
 
 If a box could cross the visible region, the depth hold stays. A missing pose stays unresolved. This check also works without **--verify-idle**. It only rules out geometry for this camera. It cannot certify an empty training frame or exclude particles, unmeasured actors and other effects.
 
+### Check views before looking for empty scenes
+
+Run a measured camera plan with map sightlines and breakable checks. Use new file names.
+
+```powershell
+& $lab motion-batch .\crowd-repeats\plan.json .\measured-views.json --measure --verify-idle --check-frustum --check-breakables
+& $lab view-audit .\measured-views.json .\view-review.json
+```
+
+**view-audit** reads an existing single-clock report from schemas 10 to 12. It runs offline with no game, model or map files. Each row gives the camera index, replay tick and engine tick. The report includes the hash of the input and writes no labels.
+
+A front sample is a point on a selected actor that cleared the map, the other measured actors and the tested breakables. Check **held** first. When a pose or projection is missing, any front samples only describe the actors that could be measured. **outside** counts actors outside the crop. **unsampled** counts projected shapes the four-pixel grid missed.
+
+Each camera has a **review** list. It names each selected actor without a front sample by entity and serial, except actors known to be outside the crop. **held** means evidence is missing. **unsampled** means the grid missed the shape. **no_front** counts where samples stopped. Check the list even in busy scenes. **supported_with_uncertain_peer** counts views where one actor has front samples and another has only unresolved or obstructed samples, including at least one uncertain map ray.
+
+The **surface_bits** key decodes the combined mask for each actor. A set bit means a ray encountered that material group. Even blocked rays can contribute bits. The mask alone cannot tell you what was visible.
+
+**Zero front samples cannot establish an empty scene.** Look for uncertain map surfaces, breakable hits, tied depths, missing poses and small objects between samples. These reasons can overlap. A sheet of glass can leave a target visible in the screenshot even if every ray is uncertain. Actors omitted from the plan are outside the check. Keep these views out of automatic negative labels.
+
 ### Measure replay samples
 
 ```powershell
