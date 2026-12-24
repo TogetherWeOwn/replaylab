@@ -45,6 +45,7 @@ struct Report {
     demo: String,
     match_id: u32,
     active_play: bool,
+    visibility_schema: u32,
     #[serde(default)]
     confirmation_requested: bool,
     profile: String,
@@ -77,6 +78,7 @@ struct Frame {
 #[derive(Deserialize)]
 struct Actor {
     actor: [u32; 2],
+    visibility: Option<crate::engine::visibility::Visibility>,
     instance: u16,
     class: Option<String>,
     source: Option<String>,
@@ -133,7 +135,10 @@ fn items(frame: &Frame, ordinary: &BTreeSet<[u32; 2]>) -> Result<Vec<Item>> {
             "Color bounds differ from depth"
         );
         let Some(bbox) = actor.xyxy else {
-            ensure!(actor.pixels == 0, "Hidden instance has pixels");
+            ensure!(
+                actor.pixels == 0 && actor.visibility.is_none(),
+                "Hidden instance has pixels"
+            );
             continue;
         };
         let class = actor.class.as_ref().context("Unresolved visible actor")?;
@@ -178,6 +183,20 @@ fn items(frame: &Frame, ordinary: &BTreeSet<[u32; 2]>) -> Result<Vec<Item>> {
             changes.is_empty(),
             "Confirmation disagrees on row {}: {changes:?}",
             frame.row
+        );
+        for (i, actor) in frame.actors.iter().enumerate() {
+            if let Some(bbox) = actor.xyxy {
+                actor
+                    .visibility
+                    .as_ref()
+                    .context("Missing training-size evidence")?
+                    .verify(bbox, repeat, i)?;
+            }
+        }
+    } else {
+        ensure!(
+            frame.actors.iter().all(|actor| actor.visibility.is_none()),
+            "Unexpected training-size evidence"
         );
     }
     for role in ["unit", "hero"] {
@@ -321,6 +340,7 @@ fn approved(path: &Path, only: Option<&str>, require_confirmation: bool) -> Resu
                 && report.status == "native_review_only"
                 && report.source == source
                 && report.active_play
+                && report.visibility_schema == 1
                 && report.labels_produced == 0
                 && report.capture_size == [2560, 1440]
                 && report.profile == crate::engine::profile_digest(),
@@ -486,7 +506,7 @@ pub(crate) fn run(
     ensure!(sha(review)? == digest, "Selection changed during export");
     let report = json!({"schema":1,"evidence":"engine_mask","review_sha256":digest,"sizes":[320,640],
         "images_per_size":batch.samples.len(),"objects_per_size":count,"classes":batch.classes.len(),
-        "clock_receipts":0,"required_confirmation":require_confirmation,"notes":"Native engine renders. No game-window captures or HUD. Coverage only."});
+        "clock_receipts":0,"visibility_schema":1,"required_confirmation":require_confirmation,"notes":"Native engine renders. No game-window captures or HUD. Coverage only."});
     write(&dir.join("paired.json"), &report)?;
     fs::rename(dir, out)?;
     println!("{report}");
@@ -536,9 +556,33 @@ mod tests {
     #[test]
     fn approved_confirmation_must_match_raw_surfaces_and_instances() -> Result<()> {
         let mut frame = still();
+        frame["native"]["omission_colors"] = json!(["1".repeat(64), "2".repeat(64)]);
         frame["confirmation"] = frame["native"].clone();
+        for (i, actor) in frame["actors"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            let signal = json!({"changed":2,"peak":33,"total":44});
+            actor["visibility"] =
+                json!({"omitted":(i+1).to_string().repeat(64),"at_320":signal,"at_640":signal});
+        }
         let verify = |v: Value| items(&serde_json::from_value(v)?, &BTreeSet::new());
         assert_eq!(verify(frame.clone())?.len(), 2);
+        for (path, replacement) in [
+            ("/actors/0/visibility", Value::Null),
+            ("/actors/0/visibility/omitted", json!("2".repeat(64))),
+            ("/actors/0/visibility/at_320/changed", json!(0)),
+            ("/actors/1/visibility/at_640/peak", json!(0)),
+            ("/actors/1/visibility/at_640/total", json!(67)),
+            ("/actors/1/visibility/at_640/total", json!(33)),
+            ("/actors/0/visibility/at_320/changed", json!(5)),
+        ] {
+            let mut changed = frame.clone();
+            *changed.pointer_mut(path).unwrap() = replacement;
+            assert!(verify(changed).is_err(), "{path}");
+        }
         for (path, replacement) in [
             ("/depth", json!("1".repeat(64))),
             ("/background_depth", json!("2".repeat(64))),

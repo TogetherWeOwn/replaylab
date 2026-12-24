@@ -155,6 +155,38 @@ def check_confirmation(frame, requested):
         check(repeat["omission_colors"] == original["omission_colors"], "Changed omissions")
 
 
+def check_visibility(frame):
+    check(frame["native"].get("snow") is not None, "Missing season evidence")
+    repeat = frame.get("confirmation")
+    for index, actor in enumerate(frame["actors"]):
+        proof = actor.get("visibility")
+        if repeat is None or not actor["pixels"]:
+            check(proof is None, "Unexpected response measurement")
+            continue
+        check(isinstance(proof, dict), "Missing training-size response")
+        omitted = proof["omitted"]
+        check(
+            len(omitted) == 64
+            and all(c in "0123456789abcdef" for c in omitted)
+            and omitted == repeat["omission_colors"][index]
+            and omitted != repeat["color"],
+            "Wrong actor omission",
+        )
+        l, t, r, b = actor["xyxy"]
+        for size in (320, 640):
+            row = proof[f"at_{size}"]
+            n, peak, total = row["changed"], row["peak"], row["total"]
+            width = math.ceil(r * size / 2560) - math.floor(l * size / 2560)
+            height = math.ceil(b * size / 2560) - math.floor(t * size / 2560)
+            check(
+                all(type(v) is int for v in (n, peak, total))
+                and 0 < n <= width * height
+                and 0 < peak <= 255
+                and peak + n - 1 <= total <= peak * n,
+                "No valid response at training size",
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paired", type=Path)
@@ -165,6 +197,8 @@ def main():
     paired = read(base / "paired.json")
     if args.require_confirmation:
         check(paired.get("required_confirmation") is True, "Export did not require confirmation")
+    visibility = paired.get("visibility_schema")
+    check(visibility is None or type(visibility) is int and visibility == 1, "Unknown visibility format")
     approval = read(base / "approved.json")
     samples = approval["samples"]
     classes = approval["classes"]
@@ -216,6 +250,7 @@ def main():
                 rp = origin.parent / run["render"]
                 check(sha(rp) == run["sha256"], "Render digest")
                 manifest = read(rp)
+                check(manifest.get("visibility_schema") == visibility, "Visibility format changed")
                 check(
                     manifest["active_play"]
                     and manifest["capture_size"] == [2560, 1440]
@@ -233,6 +268,8 @@ def main():
                     check(len(frames) == 1 and not frames[0]["holds"], "Failed approval")
                     frame = frames[0]
                     check_confirmation(frame, requested)
+                    if visibility:
+                        check_visibility(frame)
                     check(frame["image_sha256"] not in approved, "Repeated approval")
                     ordinary.update(
                         (n, tuple(a["actor"]))
@@ -411,6 +448,7 @@ def main():
                 preview=args.preview,
                 independent_color=True,
                 required_confirmation=paired.get("required_confirmation", False),
+                visibility_schema=visibility,
             ),
             sort_keys=True,
         )

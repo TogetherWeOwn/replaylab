@@ -15,6 +15,8 @@ use std::process::Command;
 pub(crate) mod batch;
 #[path = "engine_display.rs"]
 mod display;
+#[path = "engine_visibility.rs"]
+pub(crate) mod visibility;
 
 #[derive(Args)]
 pub(crate) struct Options {
@@ -846,6 +848,7 @@ fn confirm(
     expected: &RenderInfo,
     requests: &[Request<'_>],
     frames: &mut [Value],
+    display: &display::Display,
 ) -> Result<usize> {
     let mut total = 0;
     for rows in segments(requests.iter().map(|r| r.actors.len() + 3)) {
@@ -880,6 +883,7 @@ fn confirm(
                 .as_array_mut()
                 .context("Missing hold list")?
                 .extend(reasons.into_iter().map(Value::from));
+            visibility::measure(&path, frame, &repeat, display)?;
             total += repeat.passes;
             frame["confirmation"] = json!(repeat);
         }
@@ -969,12 +973,12 @@ impl Options {
         prepare_child(work, game)?;
         let verified: Value = read(&work.join("world.json"))?;
         let (display, color) = display::Display::prepare(work, game, &verified, self.width)?;
-        let prepare_job = |rows: &[Request<'_>]| {
+        let prepare_job = |rows: &[Request<'_>], save_omissions: bool| {
             let job = json!({"schema":1,"width":self.width,"game":game,"entries":ledger,
-                "cache":home.join("actors"),"rows":rows,"display":color});
+                "cache":home.join("actors"),"rows":rows,"display":color,"save_omissions":save_omissions});
             write(&work.join("job.json"), &job)
         };
-        prepare_job(&requests)?;
+        prepare_job(&requests, false)?;
         let mut frames = Vec::new();
         let mut total = 0;
         let mut first = None;
@@ -1024,8 +1028,8 @@ impl Options {
             for req in &mut requests {
                 req.omission_codes.clear();
             }
-            prepare_job(&requests)?;
-            total += confirm(work, &result, &requests, &mut frames)?;
+            prepare_job(&requests, self.width == 2560)?;
+            total += confirm(work, &result, &requests, &mut frames, &display)?;
         }
         recording.check()?;
         inputs.check()?;
@@ -1035,7 +1039,7 @@ impl Options {
         );
         let summary = json!({"schema":1,"status":"native_review_only","labels_produced":0,"match_id":mid,
             "demo":idx.demo,"source":source,"profile":result.profile,"study_sha256":queue["study_sha256"],
-            "active_play":true,"confirmation_requested":self.confirm,"producer_sha256":install::sha(&std::env::current_exe()?)?,"queue_sha256":install::sha(&self.plan.join("queue.json"))?,"capture_size":[self.width,self.width*9/16],
+            "active_play":true,"visibility_schema":1,"confirmation_requested":self.confirm,"producer_sha256":install::sha(&std::env::current_exe()?)?,"queue_sha256":install::sha(&self.plan.join("queue.json"))?,"capture_size":[self.width,self.width*9/16],
             "projection":"horizontal focal length 0.375 times width, free camera",
             "color":color,"boxes":"half-open source xyxy",
             "adapter":result.adapter,"lightmaps":result.lightmaps,

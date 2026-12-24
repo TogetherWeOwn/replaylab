@@ -331,6 +331,9 @@ def capture(app, job, item, rows, assets, dest, table, background_objects):
         item["identities"] == [[r["entity"], r["serial"], r["kind"]] for r in rows],
         "Replay identity mismatch",
     )
+    base = dest / str(item["index"])
+    save_omissions = job["save_omissions"]
+    require(not save_omissions or not item["omission_codes"], "Individual omissions required")
     props, receipt = background_objects
     with at_tick(app, rows, assets, props) as placed:
 
@@ -347,16 +350,18 @@ def capture(app, job, item, rows, assets, dest, table, background_objects):
         colors = ColorOwnership(hdr, codes, table)
 
         def omissions():
-            for missing in exclusions:
+            for index, missing in enumerate(exclusions, 1):
                 rgb, depth = render(missing, True)
                 colors.observe(rgb)
+                if save_omissions and rgb != hdr:
+                    with base.with_suffix(f".without-{index}.hdr").open("xb") as f:
+                        f.write(rgb)
                 yield depth
 
         labels, stats = ownership(full, empty, omissions(), codes)
         color_ids, ambiguous = colors.decode()
         again, restored = render(set(), True)
         stats.update(restored_color=hdr == again, restored_depth=full == restored)
-    base = dest / str(item["index"])
     with base.with_suffix(".empty").open("xb") as f:
         f.write(background)
     with base.with_suffix(".hdr").open("xb") as f:
