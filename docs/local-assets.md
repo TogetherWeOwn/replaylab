@@ -218,6 +218,35 @@ The flag leaves the cameras and encounter selection unchanged. It produces study
 
 In a **motion-batch** plan the same option is **"verify_repeats": true**. Use **--measure** and omit **neutral_pose_lag**. The default continues to hold mismatched stamps. For a comparison, use the same recording and prepared data for both runs and compare their **motion.json** files.
 
+### Check stationary neutral creatures
+
+A replay can preserve the last animation recipe of a neutral creature after it stops sending graph updates. To test that pose, use the same camera plan twice. Use a new output name for each run.
+
+```powershell
+& $lab motion-batch .\crowd-repeats\plan.json .\standard.json --measure
+& $lab motion-batch .\crowd-repeats\plan.json .\stationary.json --measure --verify-idle
+```
+
+The second command checks the creature from its last fresh animation through the requested tick in one pass. The demo and network clocks must advance together, one tick at a time. Updates must switch off immediately after the fresh recipe. If the plan also sets **verify_repeats** to true, a single verified repeat can precede the switch. In that case **idle_from.repeated_at** gives the extra enabled tick and network clock.
+
+The actor must stay in the stream with the same identity, positive health, body transform, mesh selection, graph state and animation bytes. Even a turn on the repeated tick blocks this check. A missing tick or a change that later reverses breaks the chain. The normal pose and camera checks still apply.
+
+Look for **verify_idle** in motion schema 11 and **idle_from** on each supported history. The row retains the current body, clocks and disabled update flag. The source gives the earlier demo tick and network stamp. Compare **measurement** with the corresponding source pose and **projections** with the original camera report. An additional creature can change the measured visibility of another actor.
+
+Use **--verify-idle** only with **motion-batch --measure**. It works alongside the optional one-tick repeat and breakable checks. Omit **neutral_pose_lag**. The option stays out of camera selection, capture verification and label export. A continuous replay history alone cannot establish what the game rendered.
+
+### Rule out actors beyond the camera
+
+For a plan with cameras and **map_sightlines** enabled, run the following comparison.
+
+```powershell
+& $lab motion-batch .\crowd-repeats\plan.json .\view-bounds.json --measure --verify-idle --check-frustum
+```
+
+With **--check-frustum**, motion schema 12 tests a failed depth projection against the posed bounds of every selected mesh. The report can record **outside_inset** only when a single plane separates all those bounds from the visible crop by more than one game unit. Its fields give the plane, minimum clearance in game units and number of meshes. In this case **no_area_in_inset** has zero samples and no box. The actor can no longer make another actor's depth comparison uncertain.
+
+If a box could cross the visible region, the depth hold stays. A missing pose stays unresolved. This check also works without **--verify-idle**. It only rules out geometry for this camera. It cannot certify an empty training frame or exclude particles, unmeasured actors and other effects.
+
 ### Measure replay samples
 
 ```powershell

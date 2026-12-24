@@ -483,6 +483,7 @@ mod tests {
             breakable_sightlines: None,
             actor_sightlines: None,
             measured_actor_sightlines: None,
+            outside_inset: None,
             hold: None,
         };
         assert!(scene.measure(&mut view, &Default::default()).is_err());

@@ -62,6 +62,12 @@ struct MeshMeasurement {
     max_vertex_displacement: f64,
 }
 impl Measurement {
+    pub(crate) fn mesh_bounds(&self) -> impl Iterator<Item = (DVec3, DVec3)> + '_ {
+        self.meshes
+            .iter()
+            .map(|m| (DVec3::from(m.aabb_min), DVec3::from(m.aabb_max)))
+    }
+
     pub(crate) fn select(&mut self, indices: &[usize]) {
         self.meshes.retain(|mesh| indices.contains(&mesh.mesh));
     }

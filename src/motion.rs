@@ -1,6 +1,8 @@
 use super::{flag, integer, origin, play::Rules, time, uint};
 use anyhow::{Context as _, Result, bail, ensure};
 use source2_demo::prelude::*;
+#[path = "idle.rs"]
+mod idle;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -37,6 +39,8 @@ pub(crate) struct Snapshot {
     pub dynamic: Vec<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repeated_from: Option<RecipeSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_from: Option<idle::Source>,
     pub kind: String,
     pub origin: Option<[f32; 3]>,
     pub eye_angles: Option<[f32; 3]>,
@@ -74,7 +78,14 @@ impl Snapshot {
         if !fresh || !matches!(self.kind.as_str(), "CNPC_Trooper" | "CNPC_TrooperNeutral") {
             return None;
         }
-        let same = prev.entity == self.entity
+        self.same_recipe(prev).then_some(RecipeSource {
+            tick: prev.tick,
+            net: prev.net,
+        })
+    }
+
+    fn same_recipe(&self, prev: &Self) -> bool {
+        prev.entity == self.entity
             && prev.serial == self.serial
             && prev.kind == self.kind
             && prev.model == self.model
@@ -94,11 +105,7 @@ impl Snapshot {
             && prev.algorithm == self.algorithm
             && prev.version == self.version
             && prev.dynamic == self.dynamic
-            && prev.topology == self.topology;
-        same.then_some(RecipeSource {
-            tick: prev.tick,
-            net: prev.net,
-        })
+            && prev.topology == self.topology
     }
 }
 
@@ -173,6 +180,7 @@ fn snapshot(x: &Entity, tick: u32, net: u32) -> Result<Snapshot> {
     let offset = |axis| time(x, &format!("{MODEL}.m_flRootBoneOffset_{axis}"));
     Ok(Snapshot {
         repeated_from: None,
+        idle_from: None,
         entity: x.index(),
         serial: x.serial(),
         tick,
@@ -238,6 +246,7 @@ struct Motion {
     snapshots: Vec<Snapshot>,
     verify_repeats: bool,
     previous: BTreeMap<(u32, u32), Snapshot>,
+    idle: Option<idle::History>,
 }
 impl Motion {
     fn select(actors: &[Selection]) -> Result<Self> {
@@ -262,10 +271,23 @@ impl Motion {
 
 impl Observer for Motion {
     fn interests(&self) -> Interests {
-        Interests::ENTITY_STATE | Interests::TICK_END
+        let mut interests = Interests::ENTITY_STATE | Interests::TICK_END;
+        if self.idle.is_some() {
+            interests |= Interests::ENTITY_EVENTS;
+        }
+        interests
+    }
+    fn on_entity(&mut self, _: &Context, event: EntityEvents, x: &Entity) -> ObserverResult {
+        if let Some(history) = &mut self.idle {
+            history.observe(event, x);
+        }
+        Ok(())
     }
     fn on_tick_end(&mut self, c: &Context) -> ObserverResult {
         let tick = c.tick();
+        if let Some(history) = &mut self.idle {
+            history.advance(c);
+        }
         if self.prop_ticks.remove(&tick) {
             self.props.insert(tick, super::breakables::Frame::read(c)?);
         }
@@ -288,6 +310,9 @@ impl Observer for Motion {
                 })?;
                 if let Some(old) = self.previous.get(&(entity, serial)) {
                     s.repeated_from = s.repeat_source(old);
+                }
+                if let Some(history) = &self.idle {
+                    s.idle_from = history.source(&s);
                 }
                 self.snapshots.push(s);
             }
@@ -315,7 +340,7 @@ pub(crate) fn sample(
     client: u32,
     actors: &[Selection],
 ) -> Result<Vec<Snapshot>> {
-    Ok(sample_with_history(demo, mid, client, actors, false, BTreeSet::new())?.snapshots)
+    Ok(sample_with_history(demo, mid, client, actors, false, false, BTreeSet::new())?.snapshots)
 }
 
 pub(crate) fn sample_with_history(
@@ -324,15 +349,16 @@ pub(crate) fn sample_with_history(
     client: u32,
     actors: &[Selection],
     verify_repeats: bool,
+    verify_idle: bool,
     prop_ticks: BTreeSet<u32>,
 ) -> Result<Samples> {
     let mut plan = Motion::select(actors)?;
     plan.verify_repeats = verify_repeats;
+    plan.idle = verify_idle.then(|| idle::History::new(actors, verify_repeats));
     plan.prop_ticks = prop_ticks;
     let mut p = Parser::from_reader(BufReader::new(File::open(demo)?))?;
     let rules = p.register_observer::<Rules>();
-    let motion = p.register_observer::<Motion>();
-    *motion.borrow_mut() = plan;
+    let motion = p.add_observer(plan);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.run_to_end()))
         .map_err(|_| anyhow::anyhow!("Unrecognized replay encoding. Hold recording"))??;
     ensure!(
@@ -345,8 +371,9 @@ pub(crate) fn sample_with_history(
         play.check(tick)?;
         ensure!(missing.is_empty(), "Missing demo tick {tick}");
     }
-    if verify_repeats {
+    if verify_repeats || verify_idle {
         for sample in &mut motion.snapshots {
+            sample.idle_from = sample.idle_from.filter(|source| play.contains(source.tick));
             sample.repeated_from = sample
                 .repeated_from
                 .filter(|source| play.check(source.tick).is_ok());

@@ -100,6 +100,8 @@ fn pair_control(plan: &pose::Request, proof: &[Value], lag: NonZeroU32) -> Resul
         check_breakables: plan.check_breakables,
         neutral_pose_lag: Some(lag),
         verify_repeats: false,
+        verify_idle: false,
+        check_frustum: false,
     })
 }
 

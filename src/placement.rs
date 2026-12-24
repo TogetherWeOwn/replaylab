@@ -121,6 +121,80 @@ impl Transform {
     }
 }
 
+#[derive(Serialize, Debug)]
+struct Outside {
+    plane: &'static str,
+    clearance_units: f64,
+    meshes: usize,
+}
+
+impl Pinhole {
+    fn outside(
+        &self,
+        actor: &Transform,
+        [l, t, r, b]: [f64; 4],
+        bounds: impl Iterator<Item = (DVec3, DVec3)>,
+    ) -> Option<Outside> {
+        let planes = [
+            ("behind_camera", self.dir),
+            (
+                "left",
+                self.right + self.dir * ((Self::CENTER.x - l) / Self::FOCAL),
+            ),
+            (
+                "right",
+                -self.right + self.dir * ((r - Self::CENTER.x) / Self::FOCAL),
+            ),
+            (
+                "above",
+                self.down + self.dir * ((Self::CENTER.y - t) / Self::FOCAL),
+            ),
+            (
+                "below",
+                -self.down + self.dir * ((b - Self::CENTER.y) / Self::FOCAL),
+            ),
+        ]
+        .map(|(name, n)| (name, n.normalize()));
+        let mut upper = [f64::NEG_INFINITY; 5];
+        let mut meshes = 0;
+        for (min, max) in bounds {
+            if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
+                return None;
+            }
+            let center = actor.place((min + max) * 0.5);
+            let half = (max - min) * (actor.scale * 0.5 / METERS_PER_UNIT);
+            let radii = DVec3::new(half.z, half.x, half.y);
+            if !center.is_finite()
+                || !radii.is_finite()
+                || center.abs().max_element() + radii.length() > f64::from(f32::MAX)
+            {
+                return None;
+            }
+            // The farthest corner of this posed box along the inward plane normal.
+            for ((_, n), edge) in planes.iter().zip(&mut upper) {
+                let local = actor.rotation.conjugate() * *n;
+                let maximum = (center - self.eye).dot(*n) + local.abs().dot(radii);
+                if !maximum.is_finite() {
+                    return None;
+                }
+                *edge = edge.max(maximum);
+            }
+            meshes += 1;
+        }
+        // Keep a full world unit of clearance even at the last mesh.
+        planes
+            .into_iter()
+            .zip(upper)
+            .find_map(|((plane, _), distance)| {
+                (meshes > 0 && distance < -1.).then_some(Outside {
+                    plane,
+                    clearance_units: -distance,
+                    meshes,
+                })
+            })
+    }
+}
+
 #[derive(Default)]
 struct Bounds(Option<[f64; 4]>);
 
@@ -196,6 +270,8 @@ pub(crate) struct Projection {
     actor_sightlines: Option<sight::ActorSight>,
     #[serde(skip_serializing_if = "Option::is_none")]
     measured_actor_sightlines: Option<sight::ActorSight>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outside_inset: Option<Outside>,
     hold: Option<&'static str>,
 }
 
@@ -322,31 +398,46 @@ impl<'a> Views<'a> {
         Ok(())
     }
 
-    pub fn finish(self) -> Vec<Projection> {
+    pub fn finish(self, check: Option<&crate::geo::clip::Measurement>) -> Vec<Projection> {
         self.cameras
             .into_iter()
-            .map(|state| Projection {
-                camera: state.camera,
-                source_size: SOURCE,
-                inset_rect: self.inset,
-                unbounded_xyxy: if state.failed { None } else { state.raw.0 },
-                inset_xyxy_in_source: if state.failed { None } else { state.inside.0 },
-                map_sightlines: state.footprint.map(|(map, grid)| {
-                    grid.measure(|sample| {
-                        let (eye, point) = state.view.sightline(sample);
-                        map.trace(eye.as_vec3(), point.as_vec3())
-                    })
-                }),
-                actor_sightlines: None,
-                measured_actor_sightlines: None,
-                breakable_sightlines: None,
-                hold: if state.failed {
-                    Some("near_plane_or_invalid_point")
-                } else if state.inside.0.is_none() {
-                    Some("no_area_in_inset")
+            .map(|state| {
+                let outside_inset = check.filter(|_| state.failed).and_then(|measurement| {
+                    state
+                        .view
+                        .outside(&self.actor, self.inset, measurement.mesh_bounds())
+                });
+                let map_sightlines = if outside_inset.is_some() {
+                    Some(sight::Sight::empty())
                 } else {
-                    None
-                },
+                    state.footprint.map(|(map, grid)| {
+                        grid.measure(|sample| {
+                            let (eye, point) = state.view.sightline(sample);
+                            map.trace(eye.as_vec3(), point.as_vec3())
+                        })
+                    })
+                };
+                Projection {
+                    camera: state.camera,
+                    source_size: SOURCE,
+                    inset_rect: self.inset,
+                    unbounded_xyxy: if state.failed { None } else { state.raw.0 },
+                    inset_xyxy_in_source: if state.failed { None } else { state.inside.0 },
+                    map_sightlines,
+                    actor_sightlines: None,
+                    measured_actor_sightlines: None,
+                    breakable_sightlines: None,
+                    hold: if outside_inset.is_some() {
+                        Some("no_area_in_inset")
+                    } else if state.failed {
+                        Some("near_plane_or_invalid_point")
+                    } else if state.inside.0.is_none() {
+                        Some("no_area_in_inset")
+                    } else {
+                        None
+                    },
+                    outside_inset,
+                }
             })
             .collect()
     }
@@ -357,6 +448,66 @@ mod tests {
     use super::*;
     use crate::geo::Hits;
     use serde_json::json;
+
+    #[test]
+    fn only_a_common_exterior_plane_proves_an_empty_crop() {
+        let view = Pinhole::new([0.; 6]);
+        let actor = Transform {
+            origin: DVec3::ZERO,
+            rotation: DQuat::IDENTITY,
+            scale: METERS_PER_UNIT,
+        };
+        let classify = |boxes: &[(DVec3, DVec3)]| {
+            view.outside(&actor, [128., 72., 2432., 1368.], boxes.iter().copied())
+        };
+        let unit = |x, y, z| {
+            let center = DVec3::new(x, y, z);
+            (center - DVec3::ONE, center + DVec3::ONE)
+        };
+        let back = unit(0., 0., -4.);
+        let left = unit(64., 0., 20.);
+        let inside = unit(0., 0., 20.);
+        for (box_, plane) in [
+            (back, "behind_camera"),
+            (left, "left"),
+            (unit(-64., 0., 20.), "right"),
+            (unit(0., 64., 20.), "above"),
+            (unit(0., -64., 20.), "below"),
+        ] {
+            let proof = classify(&[box_]).unwrap();
+            assert_eq!(proof.plane, plane);
+            assert!(proof.clearance_units > 1.);
+            assert!(classify(&[box_, inside]).is_none());
+        }
+        assert!(classify(&[left, unit(-64., 0., 20.)]).is_none());
+        assert!(classify(&[unit(0., 0., -2.)]).is_none());
+        assert!(classify(&[unit(0., 0., 0.)]).is_none());
+        assert!(classify(&[unit(0., 0., 6.)]).is_none());
+        assert!(classify(&[unit(24., 0., 20.)]).is_none());
+        assert!(classify(&[]).is_none());
+        assert!(classify(&[back, (DVec3::NAN, DVec3::ONE)]).is_none());
+        assert!(classify(&[back, (DVec3::ONE, DVec3::ZERO)]).is_none());
+        assert!(classify(&[back, unit(0., 0., -1e39)]).is_none());
+        let hit = classify(&[unit(0., 0., -5.), back]).unwrap();
+        assert_eq!((hit.meshes, hit.clearance_units), (2, 3.));
+    }
+
+    #[test]
+    fn a_rotated_scaled_mesh_uses_the_world_corner_nearest_the_inset() {
+        let inset = [128., 72., 2432., 1368.];
+        let actor = Transform {
+            origin: DVec3::new(1., 2., 3.),
+            rotation: DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2),
+            scale: 2. * METERS_PER_UNIT,
+        };
+        let view = Pinhole::new([1., 2., 3., 0., 0., 0.]);
+        let bounds = (DVec3::new(2., -3., -4.), DVec3::new(8., 3., 4.));
+        let p = view.outside(&actor, inset, [bounds].into_iter()).unwrap();
+        assert_eq!(p.plane, "behind_camera");
+        assert!((p.clearance_units - 4.).abs() < 1e-10);
+        let turn = Pinhole::new([1., 2., 3., 0., 180., 0.]);
+        assert!(turn.outside(&actor, inset, [bounds].into_iter()).is_none());
+    }
 
     #[test]
     fn reading_a_saved_camera_preserves_the_projection_inputs() -> Result<()> {
@@ -454,6 +605,7 @@ mod tests {
             measured_actor_sightlines: None,
             breakable_sightlines: None,
             hold: depths.is_empty().then_some("no_area_in_inset"),
+            outside_inset: None,
         }
     }
 

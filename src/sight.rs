@@ -78,6 +78,12 @@ impl Grid {
 }
 
 impl Sight {
+    pub(super) fn empty() -> Self {
+        Self {
+            step_px: STEP,
+            ..Self::default()
+        }
+    }
     pub(super) fn clear_centers<'a>(
         &'a self,
         peers: &'a ActorDepths,
@@ -195,10 +201,7 @@ impl Footprint {
     }
 
     pub(super) fn measure(&self, mut trace: impl FnMut([f64; 3]) -> Hits) -> Sight {
-        let mut sight = Sight {
-            step_px: STEP,
-            ..Sight::default()
-        };
+        let mut sight = Sight::empty();
         for (index, &depth) in self.depth.iter().enumerate() {
             if depth == 0. {
                 continue;

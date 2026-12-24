@@ -122,6 +122,8 @@ fn request(mid: u32, views: &[FightView], participants: Participants) -> pose::R
         match_id: mid,
         neutral_pose_lag: None,
         verify_repeats: false,
+        verify_idle: false,
+        check_frustum: false,
         actors,
         cameras,
         map_sightlines: true,

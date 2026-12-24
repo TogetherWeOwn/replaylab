@@ -38,6 +38,10 @@ pub(crate) struct Request {
     pub neutral_pose_lag: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_repeats: bool,
+    #[serde(skip)]
+    pub verify_idle: bool,
+    #[serde(skip)]
+    pub check_frustum: bool,
 }
 
 #[derive(Serialize)]
@@ -81,6 +85,10 @@ struct Report<'a> {
     neutral_pose_lag: Option<std::num::NonZeroU32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     verify_repeats: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    verify_idle: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    check_frustum: bool,
     match_id: u32,
     demo: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -251,10 +259,11 @@ fn measure_rows(
     models: &Map<u64, rig::Evidence>,
     animations: &Animation,
     index: &content::Index,
-    cameras: &[Camera],
+    request: &Request,
     map: Option<&crate::geo::Map>,
     props: Option<&placement::cover::Scene>,
 ) -> Result<()> {
+    let cameras = request.cameras.as_slice();
     let mut tracks = std::fs::File::open(index.tracks())?;
     let mut keys = Map::new();
     for row in rows.iter() {
@@ -358,7 +367,8 @@ fn measure_rows(
                     )
                 })?;
                 if let Some(v) = views {
-                    row.projections.extend(v.finish());
+                    row.projections
+                        .extend(v.finish(request.check_frustum.then_some(&measurement)));
                 }
                 row.measurement = Some(measurement);
                 row.projection_hold = hold;
@@ -436,6 +446,14 @@ pub(crate) fn analyze(
 ) -> Result<Counts> {
     ensure!(!out.exists(), "Choose a new report");
     ensure!(
+        !request.check_frustum || (request.map_sightlines && measure),
+        "Checking the camera frustum requires map sightlines and --measure"
+    );
+    ensure!(
+        !request.verify_idle || (measure && request.neutral_pose_lag.is_none()),
+        "Checking stationary neutrals needs --measure without a neutral timing offset"
+    );
+    ensure!(
         !request.verify_repeats || (measure && request.neutral_pose_lag.is_none()),
         "Checking repeated recipes needs --measure without a neutral timing offset"
     );
@@ -477,6 +495,7 @@ pub(crate) fn analyze(
         source.client,
         &request.actors,
         request.verify_repeats,
+        request.verify_idle,
         prop_ticks,
     )?;
     for (i, camera) in request.cameras.iter().enumerate() {
@@ -564,10 +583,13 @@ pub(crate) fn analyze(
             if !supported {
                 return Err("unsupported_animation_build");
             }
-            if sample.graph_update_enabled != Some(true) {
+            if sample.graph_update_enabled != Some(true) && sample.idle_from.is_none() {
                 return Err("graph_disabled_or_unknown");
             }
-            if stamp != Some(sample.net) && sample.repeated_from.is_none() {
+            if stamp != Some(sample.net)
+                && sample.repeated_from.is_none()
+                && sample.idle_from.is_none()
+            {
                 return Err("different_network_tick");
             }
             if sample.primary_graph_id.as_deref() != Some(pair.1.as_str())
@@ -629,7 +651,7 @@ pub(crate) fn analyze(
             &models,
             &animations,
             index,
-            &request.cameras,
+            &request,
             map.as_ref(),
             breakables.as_ref(),
         )?;
@@ -640,7 +662,11 @@ pub(crate) fn analyze(
         _ => None,
     };
     let body = Report {
-        schema: if request.check_breakables {
+        schema: if request.check_frustum {
+            12
+        } else if request.verify_idle {
+            11
+        } else if request.check_breakables {
             10
         } else if request.verify_repeats {
             9
@@ -651,6 +677,8 @@ pub(crate) fn analyze(
         },
         neutral_pose_lag: request.neutral_pose_lag,
         verify_repeats: request.verify_repeats,
+        verify_idle: request.verify_idle,
+        check_frustum: request.check_frustum,
         match_id: mid,
         demo: recording.digest().to_owned(),
         entity: single.map(|a| a.entity),
@@ -672,7 +700,9 @@ pub(crate) fn analyze(
         cameras: &request.cameras,
         map_geometry,
         breakables,
-        note: if request.verify_repeats {
+        note: if request.verify_idle {
+            "Research only. idle_from identifies the last enabled recipe before a continuous stationary interval. repeated_from identifies a one-tick repeat while enabled. Neither proves how the game rendered the actor."
+        } else if request.verify_repeats {
             "Research only. A repeated_from row uses the current transform and the identical recipe verified on the preceding tick. Final in-game poses and pixel alignment are unverified."
         } else if request.neutral_pose_lag.is_some() {
             "Timing experiment only. A neutral's animation is from its row tick. Its position, rotation and camera clocks are from placement. Simultaneous visibility and image alignment are unverified."

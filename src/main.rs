@@ -86,6 +86,12 @@ enum Action {
         /// Trace standard replay breakables at each camera tick. Requires map sightlines in the plan.
         #[arg(long, requires = "measure")]
         check_breakables: bool,
+        /// Test the last enabled pose of neutral creatures that stayed still on every subsequent tick.
+        #[arg(long, requires = "measure")]
+        verify_idle: bool,
+        /// Check whether all posed mesh bounds lie behind the camera or beyond one inset edge.
+        #[arg(long, requires = "measure")]
+        check_frustum: bool,
     },
     /// Save a recorded actor's animation inputs and the matching game resources.
     Motion {
@@ -425,8 +431,29 @@ fn prepared_studies_require_one_named_generation() {
     ));
     assert!(matches!(
         parse("motion-batch", &[]).unwrap().command,
-        Action::MotionBatch { prepared: None, .. }
+        Action::MotionBatch {
+            prepared: None,
+            verify_idle: false,
+            ..
+        }
     ));
+    assert!(matches!(
+        parse(
+            "motion-batch",
+            &["--measure", "--verify-idle", "--check-breakables"]
+        )
+        .unwrap()
+        .command,
+        Action::MotionBatch {
+            verify_idle: true,
+            check_breakables: true,
+            ..
+        }
+    ));
+    assert!(parse("motion-batch", &["--verify-idle"]).is_err());
+    assert!(parse("fight-study", &["--verify-idle"]).is_err());
+    assert!(parse("motion-batch", &["--check-frustum"]).is_err());
+    assert!(parse("motion-batch", &["--measure", "--check-frustum"]).is_ok());
     assert!(matches!(
         parse("motion", &["--prepared", tag, "--measure"]).unwrap().command,
         Action::Motion { prepared: Some(_), measure: true, ticks, .. } if ticks == [8316, 8317]
@@ -548,9 +575,13 @@ fn main() -> Result<()> {
             measure,
             prepared,
             check_breakables,
+            verify_idle,
+            check_frustum,
         } => {
             let mut request: pose::Request = read(&plan)?;
             request.check_breakables |= check_breakables;
+            request.verify_idle = verify_idle;
+            request.check_frustum = check_frustum;
             pose::report(&dir, request, &out, measure, prepared)?;
         }
         Action::Motion {
@@ -567,6 +598,8 @@ fn main() -> Result<()> {
                 match_id,
                 neutral_pose_lag: None,
                 verify_repeats: false,
+                verify_idle: false,
+                check_frustum: false,
                 cameras: vec![],
                 map_sightlines: false,
                 check_breakables: false,
