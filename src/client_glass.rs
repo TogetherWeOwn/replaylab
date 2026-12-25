@@ -337,16 +337,117 @@ mod tests {
             Ok(err.is::<crate::client_pairs::UnusableView>())
         };
         assert!(held(&record)?);
+        let mut mixed = record.clone();
+        mixed["actors"][1]["token"] = json!(1747206880);
+        assert!(held(&mixed)?);
+        let mut wrong_count = mixed.clone();
+        wrong_count["color_patches"][1]["pixels"] = json!(3);
+        assert!(!held(&wrong_count)?);
         let mut swapped = record.clone();
         swapped["glass"][1]["entity"] = json!(42);
         assert!(!held(&swapped)?);
         let path = temp.path().join("glass-43.rgba");
+        let saved = temp.path().join("saved");
+        fs::rename(&path, &saved)?;
+        mixed["glass"].as_array_mut().unwrap().pop();
+        assert!(held(&mixed)?);
+        mixed["actors"][0]["token"] = json!(1747206880);
+        assert!(!held(&mixed)?);
+        fs::rename(&saved, &path)?;
         let mut damaged = fs::read(&path)?;
         damaged[0] ^= 1;
         fs::write(path, &damaged)?;
         assert!(!held(&record)?);
         record["glass"][1]["sha256"] = json!(format!("{:x}", Sha256::digest(&damaged)));
         assert!(!held(&record)?);
+        Ok(())
+    }
+
+    #[test]
+    fn one_rim_can_extend_the_body_with_an_attached_inner_reflection() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut photo = RgbaImage::new(640, 360);
+        let mut opaque = Mask::new(640, 360);
+        opaque[(120, 50)] = Luma([42]);
+        opaque[(139, 67)] = Luma([42]);
+        for x in 124..128 {
+            for y in 46..53 {
+                photo[(x, y)] = Rgba([80, 20, 0, 255]);
+            }
+            opaque[(x, 53)] = Luma([42]);
+        }
+        for x in 131..134 {
+            for y in 56..61 {
+                photo[(x, y)] = Rgba([80, 20, 0, 255]);
+            }
+        }
+        opaque[(131, 60)] = Luma([42]);
+        opaque[(132, 60)] = Luma([42]);
+        let mut colors = vec![];
+        let mut passes = vec![];
+        for (i, hidden) in [false, true, true, false, true, false]
+            .into_iter()
+            .enumerate()
+        {
+            for y in 44..61 {
+                for x in 122..136 {
+                    colors.extend(if hidden { [0; 4] } else { photo[(x, y)].0 });
+                }
+            }
+            let removed: Vec<_> = if hidden { vec![1] } else { vec![] };
+            passes.push(json!({"step":72+i*8,"removed":removed,"z_sha256":"a","d24s8_sha256":"b"}));
+        }
+        fs::write(temp.path().join("glass-42.rgba"), &colors)?;
+        let mut record = json!({
+            "schema":7, "passes":passes,
+            "actors":[{"entity":42,"kind":"CNPC_TrooperNeutral","token":1747206880,"team":4,"serial":7,
+            "model":"models/npc_units/neutral_specimens/neutral_specimen_01.vmdl","origin":[0.,0.,0.],"drawable":true}],
+            "color_patches":[{"entity":42,"pixels":33,"bbox":[124,46,134,59]}],
+            "glass":[{"entity":42,"sha256":format!("{:x}",Sha256::digest(&colors))}]
+        });
+        let run = |value: &serde_json::Value, base: &Mask| -> Result<Mask> {
+            let proof: Proof = serde_json::from_value(value.clone())?;
+            let mut ids = base.clone();
+            let result = restore(temp.path(), &proof, &photo, &mut ids);
+            if result.is_err() {
+                assert_eq!(&ids, base);
+            }
+            let additions = result?;
+            assert_eq!(additions[0].opaque_bbox, [120, 50, 140, 68]);
+            assert_eq!(additions[0].added_pixels, 41);
+            Ok(ids)
+        };
+        let merged = run(&record, &opaque)?;
+        assert_eq!(dataset::bounds(&merged)[&42].0, [120, 46, 140, 68]);
+        assert_eq!(merged[(133, 60)][0], 42);
+        assert_eq!(merged[(129, 55)][0], 0);
+        let mut two_edges = opaque.clone();
+        two_edges[(139, 67)] = Luma([0]);
+        two_edges[(132, 67)] = Luma([42]);
+        assert!(run(&record, &two_edges).unwrap_err().is::<UnusableView>());
+        let mut low = opaque.clone();
+        low[(139, 67)] = Luma([0]);
+        low[(139, 66)] = Luma([42]);
+        assert!(run(&record, &low).unwrap_err().is::<UnusableView>());
+        let mut one_contact = opaque.clone();
+        one_contact[(131, 60)] = Luma([0]);
+        assert!(run(&record, &one_contact).unwrap_err().is::<UnusableView>());
+        one_contact[(131, 60)] = Luma([54]);
+        assert!(!run(&record, &one_contact).unwrap_err().is::<UnusableView>());
+        for (key, value) in [
+            ("kind", json!("CNPC_Trooper")),
+            ("team", json!(2)),
+            ("model", json!("other.vmdl")),
+            ("token", json!(2124493431)),
+        ] {
+            let mut changed = record.clone();
+            changed["actors"][0][key] = value;
+            assert!(!run(&changed, &opaque).unwrap_err().is::<UnusableView>());
+        }
+        record["actors"][0]["token"] = json!(377425891);
+        assert_eq!(run(&record, &opaque)?, merged);
+        record["color_patches"][0]["pixels"] = json!(24);
+        assert!(!run(&record, &two_edges).unwrap_err().is::<UnusableView>());
         Ok(())
     }
 

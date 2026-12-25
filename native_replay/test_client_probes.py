@@ -6,6 +6,7 @@ import zlib
 from pathlib import Path
 from unittest.mock import patch
 
+import client_glass
 from client_instances import Instance, actor_kind, measurement_layout, rear_camp
 from client_probes import FIRST, STRIDE, Measurements, delta, omissions, verify_probe
 from engine_host import sha
@@ -354,6 +355,46 @@ class Evidence(unittest.TestCase):
 
 
 class Draw(unittest.TestCase):
+    def test_normal_glass_requires_the_full_set_or_a_legacy_weak_only_record(self):
+        actor = {
+            "kind": "CNPC_TrooperNeutral",
+            "team": 4,
+            "model": "models/npc_units/neutral_specimens/neutral_specimen_01.vmdl",
+            "drawable": True,
+            "token": 1747206880,
+        }
+        actors = [
+            dict(actor, entity=41),
+            dict(actor, entity=42, token=377425891),
+            dict(actor, entity=43),
+            dict(actor, entity=44, token=2124493431),
+            dict(actor, entity=45, kind="CNPC_Trooper"),
+            dict(actor, entity=46, team=2),
+            dict(actor, entity=47, model="other.vmdl"),
+            dict(actor, entity=48, drawable=False),
+        ]
+        record = {
+            "actors": actors,
+            "color_patches": [
+                {"entity": a["entity"], "bbox": [10, 0, 14, 1], "pixels": 4}
+                for a in actors
+            ],
+            "passes": list(omissions(7)),
+        }
+        frames = [bytes([i]) * (640 * 4) for i in range(len(record["passes"]))]
+        receipt = {"source": {"build": 27671643}, "width": 640, "height": 1}
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            client_glass.save(folder, record, 640, frames)
+            samples = record["glass"]
+            self.assertEqual([s["entity"] for s in samples], [41, 42, 43])
+            client_glass.verify(folder, record, receipt)
+            (folder / "glass-43.rgba").unlink()
+            with self.assertRaises(ValueError):
+                client_glass.verify(folder, dict(record, glass=samples[:2]), receipt)
+            (folder / "glass-41.rgba").unlink()
+            client_glass.verify(folder, dict(record, glass=samples[1:2]), receipt)
+
     @patch("client_probes.measurement_layout", return_value=object())
     @patch("client_probes.read_depth", return_value=bytes(640 * 4))
     @patch("client_probes.show")
