@@ -42,6 +42,8 @@ A pixel may move farther away when the visible actor disappears. It must change 
 
 `visibility.json` lists actors and omissions. `depth\0.z` holds compressed little-endian D24S8 words. Each later file contains the compressed bytewise XOR with the first sample. Playback and review check the file and unpacked data hashes. The Rust reader derives ownership from the low 24 bits. Boxes use the outermost owned pixels with exclusive right and bottom edges. A shadow, effect, translucent layer or an actor without a depth-writing component may be visible in color alone. A complete depth partition cannot guarantee the entire visible scene has labels.
 
+For public matches, review and export compare the complete player and NPC list with the original recording at the capture tick. Each actor must match its entity number, serial, class, team and hero or NPC ID. This also distinguishes weak and normal Specimens that use the same model. A missing actor, a different ID or a mismatched replay clock stops the check. The client still supplies the visible positions and pixels.
+
 ## Check for spectator highlights
 
 The client can draw a colored silhouette over a crate without changing the crate's depth. In one practice shot the trooper behind the crate owned zero visible depth pixels. A second shot had a partly hidden hero with 857 visible pixels. Checking only actors without depth would miss the second case.
@@ -64,7 +66,9 @@ The worker checks both client switches before and after each measurement and res
 
 On clients 6961 (Steam 27669078) and 6962 (Steam 27671643), a Neutral Specimen can have a bright glass rim above the body that writes depth. A capture with a qualifying patch on that exact model uses version 6 or the extended public schedule in versions 7 and 8. Keep each `glass-<entity>.rgba` beside `visibility.json`. It contains the original color rectangle in draw order, padded on all sides by one pixel at training size 320 and clipped to the native frame. The first rectangle comes from the unmarked image.
 
-Review and export both check the sample hashes, original pixels and actor identity. The measured color must reproduce the original patch count and bounds. A single connected surface must touch the Specimen's own depth pixels, avoid other actors and overlap the upper body. Only measured pixels join the instance mask. The training photo stays unchanged.
+ReplayLab records this extra evidence for the weak and normal Specimens. Earlier captures can contain only the weak variant's samples. If a normal sample appears, the review requires samples for every qualifying weak and normal Specimen in the original order.
+
+Review and export check the sample hashes, original pixels and actor identity. The measured color must reproduce the original patch count and bounds. Each region must touch the Specimen's own depth pixels and avoid other actors. A rim can extend the box when the color overlaps the upper body. If the color breaks into several regions, exactly one can extend the box. All other regions must sit inside the original depth box. Only measured pixels join the mask. The training photo stays unchanged.
 
 Inspect `study.glass` for the opaque box and added pixel count. Check that the new box includes the rim and excludes nearby lights, shadows and spectator effects. Use the same `confirmed_effects` rule for every flagged actor, including the Specimen. A different actor's unresolved effect still holds the whole frame. An older withheld review needs a new measurement.
 

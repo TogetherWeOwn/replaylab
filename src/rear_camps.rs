@@ -73,6 +73,40 @@ impl Observer for Positions {
     }
 }
 
+fn same_actor(a: &Actor, x: &Entity) -> bool {
+    !x.left_stream()
+        && x.index() == u32::from(a.entity)
+        && x.serial() == a.serial
+        && x.class().name() == a.kind
+        && matches!(x.get_property("m_iTeamNum"), Ok(FieldValue::Unsigned8(team)) if *team == a.team)
+        && if let Some(hero) = a.hero {
+            uint(x, "m_CCitadelHeroComponent.m_spawnedHero.m_nHeroID") == Some(hero)
+        } else {
+            uint(x, "m_nSubclassID") == a.token
+        }
+}
+
+fn check_cast(c: &Context, actors: &[Actor]) -> Result<()> {
+    let mut recorded = c.entities().iter().filter(|x| {
+        let name = x.class().name();
+        !x.left_stream() && (name == "CCitadelPlayerPawn" || name.starts_with("CNPC_"))
+    });
+    for a in actors {
+        ensure!(
+            recorded.next().is_some_and(|x| same_actor(a, x)),
+            "Actor {} differs from recording at tick {}",
+            a.entity,
+            c.tick()
+        );
+    }
+    ensure!(
+        recorded.next().is_none(),
+        "Missing recorded actor at tick {}",
+        c.tick()
+    );
+    Ok(())
+}
+
 impl Camp {
     fn new(a: &Actor, [x, y, z, pitch, yaw, _, _]: [f64; 7]) -> Result<Self> {
         ensure!(
@@ -104,14 +138,7 @@ impl Camp {
 
     fn matches(&self, x: &Entity) -> bool {
         let a = &self.actor;
-        if x.left_stream()
-            || x.index() != u32::from(a.entity)
-            || x.serial() != a.serial
-            || x.class().name() != a.kind
-            || uint(x, "m_nSubclassID") != a.token
-            || !matches!(x.get_property("m_iTeamNum"), Ok(FieldValue::Unsigned8(4)))
-            || origin(x) != Some(a.origin)
-        {
+        if !same_actor(a, x) || origin(x) != Some(a.origin) {
             return false;
         }
         resting(x)
@@ -125,7 +152,9 @@ impl Camp {
 }
 
 struct History {
+    actors: Vec<Actor>,
     camps: Vec<Camp>,
+    lead: u32,
     tick: u32,
     net: u32,
     checked: u32,
@@ -136,14 +165,17 @@ impl Observer for History {
         Interests::ENTITY_STATE | Interests::TICK_END
     }
     fn on_tick_end(&mut self, c: &Context) -> ObserverResult {
-        let Some(delta) = self.tick.checked_sub(c.tick()).filter(|&n| n <= LEAD) else {
+        let Some(delta) = self.tick.checked_sub(c.tick()).filter(|&n| n <= self.lead) else {
             return Ok(());
         };
         ensure!(
-            delta + self.checked == LEAD && c.net_tick().checked_add(delta) == Some(self.net),
-            "Off-camera evidence lacks a continuous recording clock at tick {}",
+            delta + self.checked == self.lead && c.net_tick().checked_add(delta) == Some(self.net),
+            "Recording clock differs at tick {}",
             c.tick()
         );
+        if delta == 0 {
+            check_cast(c, &self.actors)?;
+        }
         for camp in &self.camps {
             let id = camp.actor.entity;
             let unit = c
@@ -174,12 +206,12 @@ pub(crate) fn verify(
         .filter(|a| !a.drawable && a.model.is_some())
         .map(|a| Camp::new(a, camera))
         .collect::<Result<Vec<_>>>()?;
-    if camps.is_empty() {
-        return Ok(());
-    }
+    let lead = if camps.is_empty() { 0 } else { LEAD };
     let mut parser = Parser::from_reader(BufReader::new(File::open(&rec.path)?))?;
     let history = parser.add_observer(History {
+        actors: actors.to_vec(),
         camps,
+        lead,
         tick,
         net,
         checked: 0,
@@ -187,10 +219,10 @@ pub(crate) fn verify(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         parser.run_to_tick(tick.saturating_add(1))
     }))
-    .map_err(|_| anyhow::anyhow!("Unrecognized off-camera replay encoding"))??;
+    .map_err(|_| anyhow::anyhow!("Unrecognized actor replay encoding"))??;
     ensure!(
-        parser.context().game_build() == rec.client() && history.borrow().checked == LEAD + 1,
-        "Incomplete off-camera neutral history"
+        parser.context().game_build() == rec.client() && history.borrow().checked == lead + 1,
+        "Incomplete recorded actor history"
     );
     rec.check()
 }

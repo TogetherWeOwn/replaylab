@@ -8,12 +8,15 @@ use anyhow::{Result, ensure};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 type Point = (u32, u32);
 type Region = BTreeSet<Point>;
+
+const WEAK: u32 = 377425891;
+const NORMAL: u32 = 1747206880;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +37,7 @@ fn specimen(a: &Actor) -> bool {
     a.drawable
         && a.kind == "CNPC_TrooperNeutral"
         && a.team == 4
-        && a.token == Some(377425891)
+        && matches!(a.token, Some(WEAK | NORMAL))
         && a.model.as_deref() == Some("models/npc_units/neutral_specimens/neutral_specimen_01.vmdl")
 }
 
@@ -133,25 +136,41 @@ fn track(
     Ok(tracked)
 }
 
-fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask, opaque_pixels: u64) -> Result<Region> {
+struct Measurement {
+    surfaces: Vec<Region>,
+    all_attached: bool,
+}
+
+fn measure(
+    tracked: Region,
+    patch: &ColorPatch,
+    ids: &Mask,
+    opaque_pixels: u64,
+) -> Result<Measurement> {
     let pad = ids.width() / 320;
     let minimum = (pad * pad) as usize;
     let surfaces = components(tracked, minimum);
     let mut core = Region::new();
-    let mut contact = Region::new();
-    for &(x, y) in surfaces.iter().flatten() {
-        for (u, v) in neighbours((x, y)) {
-            if let Some(pixel) = ids.get_pixel_checked(u, v).filter(|pixel| pixel[0] != 0) {
-                ensure!(pixel[0] == patch.entity, "Glass touches another actor");
-                contact.insert((u, v));
+    let mut contacts = Region::new();
+    let mut all_attached = true;
+    for surface in &surfaces {
+        let mut contact = Region::new();
+        for &(x, y) in surface {
+            for (u, v) in neighbours((x, y)) {
+                if let Some(pixel) = ids.get_pixel_checked(u, v).filter(|pixel| pixel[0] != 0) {
+                    ensure!(pixel[0] == patch.entity, "Glass touches another actor");
+                    contact.insert((u, v));
+                }
+            }
+            let clear = (y.saturating_sub(pad - 1)..(y + pad).min(ids.height())).all(|v| {
+                (x.saturating_sub(pad - 1)..(x + pad).min(ids.width())).all(|u| ids[(u, v)][0] == 0)
+            });
+            if clear {
+                core.insert((x, y));
             }
         }
-        let clear = (y.saturating_sub(pad - 1)..(y + pad).min(ids.height())).all(|v| {
-            (x.saturating_sub(pad - 1)..(x + pad).min(ids.width())).all(|u| ids[(u, v)][0] == 0)
-        });
-        if clear {
-            core.insert((x, y));
-        }
+        all_attached &= contact.len() >= pad as usize;
+        contacts.extend(contact);
     }
     let mut pixels = 0;
     let mut bounds = [ids.width(), ids.height(), 0, 0];
@@ -169,17 +188,13 @@ fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask, opaque_pixels: u64) 
         "Glass did not reproduce the measured color patch"
     );
     ensure!(
-        opaque_pixels >= u64::from(pad),
-        UnusableView(format!(
-            "Specimen {} has too few visible pixels to verify glass",
-            patch.entity
-        ))
+        opaque_pixels < u64::from(pad) || contacts.len() >= pad as usize,
+        "Detached glass"
     );
-    ensure!(contact.len() >= pad as usize, "Detached glass");
-    let [surface]: [Region; 1] = surfaces
-        .try_into()
-        .map_err(|_| UnusableView(format!("Specimen {} has disconnected glass", patch.entity)))?;
-    Ok(surface)
+    Ok(Measurement {
+        surfaces,
+        all_attached,
+    })
 }
 
 pub(crate) fn restore(
@@ -201,7 +216,7 @@ pub(crate) fn restore(
         return Ok(vec![]);
     }
     let active: Vec<_> = proof.actors.iter().filter(|a| a.drawable).collect();
-    let expected: Vec<_> = proof
+    let mut expected: Vec<_> = proof
         .color_patches
         .as_deref()
         .unwrap_or_default()
@@ -210,17 +225,23 @@ pub(crate) fn restore(
             active
                 .iter()
                 .position(|a| a.entity == patch.entity && specimen(a))
-                .map(|i| (patch, (i + 1) as u16))
+                .map(|i| (patch, i))
         })
         .collect();
+    if expected.len() != samples.len() {
+        expected.retain(|&(_, i)| active[i].token == Some(WEAK));
+    }
     ensure!(
         expected.len() == samples.len(),
         "Unmatched Specimen evidence"
     );
-    let mut regions = Vec::with_capacity(samples.len());
-    for (sample, (patch, ordinal)) in samples.iter().zip(expected) {
+    let opaque = dataset::bounds(ids);
+    let mut measurements = Vec::with_capacity(samples.len());
+    let mut pending = BTreeMap::new();
+    for (sample, (patch, i)) in samples.iter().zip(expected) {
         let entity = patch.entity;
         ensure!(sample.entity == entity, "Mismatched glass actor");
+        let ordinal = (i + 1) as u16;
         let omitted: Vec<_> = proof
             .passes
             .iter()
@@ -234,36 +255,57 @@ pub(crate) fn restore(
             photo,
             ids,
         )?;
-        regions.push((patch, tracked));
+        let opaque_pixels = opaque.get(&entity).map_or(0, |&(_, n)| n);
+        let measurement = measure(tracked, patch, ids, opaque_pixels)?;
+        for &point in measurement.surfaces.iter().flatten() {
+            ensure!(
+                pending.insert(point, entity).is_none(),
+                "Overlapping glass samples"
+            );
+        }
+        measurements.push((patch, measurement));
     }
 
-    let opaque = dataset::bounds(ids);
     let mut additions = Vec::new();
-    let mut pending = Vec::new();
-    for (patch, tracked) in regions {
+    for (patch, measurement) in measurements {
         let entity = patch.entity;
         let &(opaque_bbox, opaque_pixels) = opaque.get(&entity).ok_or_else(|| {
             UnusableView(format!("Specimen {entity} has color but no visible body"))
         })?;
-        let surface = measure(tracked, patch, ids, opaque_pixels)?;
+        ensure!(
+            opaque_pixels >= u64::from(ids.width() / 320),
+            UnusableView(format!(
+                "Specimen {entity} has too few visible pixels to verify glass"
+            ))
+        );
         let [left, top, right, bottom] = opaque_bbox;
         let [l, t, r, b] = patch.bbox;
-        ensure!(
-            l < right && r > left && b > top && t < bottom && b - top <= (bottom - top) / 2,
-            "Glass is outside the upper body of its Specimen"
-        );
+        let upper = l < right && r > left && b > top && t < bottom && b - top <= (bottom - top) / 2;
+        if measurement.surfaces.len() > 1 {
+            let rims = measurement
+                .surfaces
+                .iter()
+                .filter(|surface| {
+                    surface
+                        .iter()
+                        .any(|&(x, y)| x < left || x >= right || y < top || y >= bottom)
+                })
+                .count();
+            ensure!(
+                upper && measurement.all_attached && rims == 1,
+                UnusableView(format!("Specimen {entity} has disconnected glass"))
+            );
+        } else {
+            ensure!(upper, "Glass is outside the upper body of its Specimen");
+        }
         additions.push(Addition {
             entity,
             opaque_bbox,
-            added_pixels: surface.len(),
+            added_pixels: measurement.surfaces.iter().map(Region::len).sum(),
         });
-        pending.push((entity, surface));
     }
-    for (entity, surface) in pending {
-        for point in surface {
-            ensure!(ids[point][0] == 0, "Overlapping glass samples");
-            ids[point][0] = entity;
-        }
+    for (point, entity) in pending {
+        ids[point][0] = entity;
     }
     Ok(additions)
 }
@@ -337,16 +379,117 @@ mod tests {
             Ok(err.is::<crate::client_pairs::UnusableView>())
         };
         assert!(held(&record)?);
+        let mut mixed = record.clone();
+        mixed["actors"][1]["token"] = json!(1747206880);
+        assert!(held(&mixed)?);
+        let mut wrong_count = mixed.clone();
+        wrong_count["color_patches"][1]["pixels"] = json!(3);
+        assert!(!held(&wrong_count)?);
         let mut swapped = record.clone();
         swapped["glass"][1]["entity"] = json!(42);
         assert!(!held(&swapped)?);
         let path = temp.path().join("glass-43.rgba");
+        let saved = temp.path().join("saved");
+        fs::rename(&path, &saved)?;
+        mixed["glass"].as_array_mut().unwrap().pop();
+        assert!(held(&mixed)?);
+        mixed["actors"][0]["token"] = json!(1747206880);
+        assert!(!held(&mixed)?);
+        fs::rename(&saved, &path)?;
         let mut damaged = fs::read(&path)?;
         damaged[0] ^= 1;
         fs::write(path, &damaged)?;
         assert!(!held(&record)?);
         record["glass"][1]["sha256"] = json!(format!("{:x}", Sha256::digest(&damaged)));
         assert!(!held(&record)?);
+        Ok(())
+    }
+
+    #[test]
+    fn one_rim_can_extend_the_body_with_an_attached_inner_reflection() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut photo = RgbaImage::new(640, 360);
+        let mut opaque = Mask::new(640, 360);
+        opaque[(120, 50)] = Luma([42]);
+        opaque[(139, 67)] = Luma([42]);
+        for x in 124..128 {
+            for y in 46..53 {
+                photo[(x, y)] = Rgba([80, 20, 0, 255]);
+            }
+            opaque[(x, 53)] = Luma([42]);
+        }
+        for x in 131..134 {
+            for y in 56..61 {
+                photo[(x, y)] = Rgba([80, 20, 0, 255]);
+            }
+        }
+        opaque[(131, 60)] = Luma([42]);
+        opaque[(132, 60)] = Luma([42]);
+        let mut colors = vec![];
+        let mut passes = vec![];
+        for (i, hidden) in [false, true, true, false, true, false]
+            .into_iter()
+            .enumerate()
+        {
+            for y in 44..61 {
+                for x in 122..136 {
+                    colors.extend(if hidden { [0; 4] } else { photo[(x, y)].0 });
+                }
+            }
+            let removed: Vec<_> = if hidden { vec![1] } else { vec![] };
+            passes.push(json!({"step":72+i*8,"removed":removed,"z_sha256":"a","d24s8_sha256":"b"}));
+        }
+        fs::write(temp.path().join("glass-42.rgba"), &colors)?;
+        let mut record = json!({
+            "schema":7, "passes":passes,
+            "actors":[{"entity":42,"kind":"CNPC_TrooperNeutral","token":1747206880,"team":4,"serial":7,
+            "model":"models/npc_units/neutral_specimens/neutral_specimen_01.vmdl","origin":[0.,0.,0.],"drawable":true}],
+            "color_patches":[{"entity":42,"pixels":33,"bbox":[124,46,134,59]}],
+            "glass":[{"entity":42,"sha256":format!("{:x}",Sha256::digest(&colors))}]
+        });
+        let run = |value: &serde_json::Value, base: &Mask| -> Result<Mask> {
+            let proof: Proof = serde_json::from_value(value.clone())?;
+            let mut ids = base.clone();
+            let result = restore(temp.path(), &proof, &photo, &mut ids);
+            if result.is_err() {
+                assert_eq!(&ids, base);
+            }
+            let additions = result?;
+            assert_eq!(additions[0].opaque_bbox, [120, 50, 140, 68]);
+            assert_eq!(additions[0].added_pixels, 41);
+            Ok(ids)
+        };
+        let merged = run(&record, &opaque)?;
+        assert_eq!(dataset::bounds(&merged)[&42].0, [120, 46, 140, 68]);
+        assert_eq!(merged[(133, 60)][0], 42);
+        assert_eq!(merged[(129, 55)][0], 0);
+        let mut two_edges = opaque.clone();
+        two_edges[(139, 67)] = Luma([0]);
+        two_edges[(132, 67)] = Luma([42]);
+        assert!(run(&record, &two_edges).unwrap_err().is::<UnusableView>());
+        let mut low = opaque.clone();
+        low[(139, 67)] = Luma([0]);
+        low[(139, 66)] = Luma([42]);
+        assert!(run(&record, &low).unwrap_err().is::<UnusableView>());
+        let mut one_contact = opaque.clone();
+        one_contact[(131, 60)] = Luma([0]);
+        assert!(run(&record, &one_contact).unwrap_err().is::<UnusableView>());
+        one_contact[(131, 60)] = Luma([54]);
+        assert!(!run(&record, &one_contact).unwrap_err().is::<UnusableView>());
+        for (key, value) in [
+            ("kind", json!("CNPC_Trooper")),
+            ("team", json!(2)),
+            ("model", json!("other.vmdl")),
+            ("token", json!(2124493431)),
+        ] {
+            let mut changed = record.clone();
+            changed["actors"][0][key] = value;
+            assert!(!run(&changed, &opaque).unwrap_err().is::<UnusableView>());
+        }
+        record["actors"][0]["token"] = json!(377425891);
+        assert_eq!(run(&record, &opaque)?, merged);
+        record["color_patches"][0]["pixels"] = json!(24);
+        assert!(!run(&record, &two_edges).unwrap_err().is::<UnusableView>());
         Ok(())
     }
 
