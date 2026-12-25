@@ -136,12 +136,10 @@ fn track(
 fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask, opaque_pixels: u64) -> Result<Region> {
     let pad = ids.width() / 320;
     let minimum = (pad * pad) as usize;
-    let [surface]: [Region; 1] = components(tracked, minimum)
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Ambiguous Specimen surface"))?;
+    let surfaces = components(tracked, minimum);
     let mut core = Region::new();
     let mut contact = Region::new();
-    for &(x, y) in &surface {
+    for &(x, y) in surfaces.iter().flatten() {
         for (u, v) in neighbours((x, y)) {
             if let Some(pixel) = ids.get_pixel_checked(u, v).filter(|pixel| pixel[0] != 0) {
                 ensure!(pixel[0] == patch.entity, "Glass touches another actor");
@@ -167,7 +165,7 @@ fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask, opaque_pixels: u64) 
         ];
     }
     ensure!(
-        pixels == patch.pixels && bounds == patch.bbox,
+        pixels > 0 && pixels == patch.pixels && bounds == patch.bbox,
         "Glass did not reproduce the measured color patch"
     );
     ensure!(
@@ -178,6 +176,9 @@ fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask, opaque_pixels: u64) 
         ))
     );
     ensure!(contact.len() >= pad as usize, "Detached glass");
+    let [surface]: [Region; 1] = surfaces
+        .try_into()
+        .map_err(|_| UnusableView(format!("Specimen {} has disconnected glass", patch.entity)))?;
     Ok(surface)
 }
 
