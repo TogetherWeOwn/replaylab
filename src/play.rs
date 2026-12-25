@@ -1,7 +1,7 @@
 // The replay continues after victory. Keep raw samples for research, but
 // select camera targets only during the observed match in demo ticks.
 // Pause counters and the engine clock are independent of these boundaries.
-use super::{integer, uint};
+use super::{Recording, appearance::History, integer, rear_camps::Positions, uint};
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use source2_demo::prelude::*;
@@ -94,25 +94,34 @@ impl Observer for Rules {
 // Read the original once when admitting an existing queue, independently
 // of its claims about the target or any older index.
 pub(crate) fn scan(path: &Path, mid: u32, client: u32) -> Result<Play> {
-    Ok(read_recording(path, mid, client, false)?.0)
+    Ok(read_recording::<History>(path, mid, client, None)?.0)
 }
 
-pub(crate) fn with_models(
-    path: &Path,
-    mid: u32,
-    client: u32,
-) -> Result<(Play, super::appearance::History)> {
-    read_recording(path, mid, client, true)
+pub(crate) fn with_models(path: &Path, mid: u32, client: u32) -> Result<(Play, History)> {
+    read_recording(path, mid, client, Some(History::default()))
 }
-fn read_recording(
+
+pub(crate) fn with_camps(
+    recording: &Recording,
+    ticks: impl Iterator<Item = u32>,
+) -> Result<(Play, Positions)> {
+    read_recording(
+        &recording.path,
+        recording.match_id(),
+        recording.client(),
+        Some(Positions::new(ticks)),
+    )
+}
+
+fn read_recording<T: Observer + Default>(
     path: &Path,
     mid: u32,
     client: u32,
-    models: bool,
-) -> Result<(Play, super::appearance::History)> {
+    observer: Option<T>,
+) -> Result<(Play, T)> {
     let mut p = Parser::from_reader(BufReader::new(File::open(path)?))?;
     let rules = p.register_observer::<Rules>();
-    let history = models.then(|| p.register_observer::<super::appearance::History>());
+    let history = observer.map(|extra| p.add_observer(extra));
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.run_to_end()))
         .map_err(|_| anyhow::anyhow!("Unrecognized replay encoding. Hold recording"))??;
     ensure!(

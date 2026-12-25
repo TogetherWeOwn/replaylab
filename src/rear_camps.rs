@@ -2,6 +2,7 @@ use super::{Recording, flag, integer, origin, time, uint};
 use crate::client_receipt::Actor;
 use anyhow::{Context as _, Result, ensure};
 use source2_demo::prelude::*;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
 
@@ -13,22 +14,73 @@ struct Camp {
     scale: f32,
 }
 
-fn behind(camera: [f64; 7], p: [f32; 3]) -> bool {
-    let [x, y, z, pitch, yaw, _, _] = camera;
+fn behind([x, y, z, pitch, yaw]: [f64; 5], p: [f32; 3]) -> bool {
     let [px, py, pz] = p.map(f64::from);
     let (sy, cy) = yaw.to_radians().sin_cos();
     let (sp, cp) = pitch.to_radians().sin_cos();
     ((px - x) * cy + (py - y) * sy) * cp - (pz - z) * sp < -2048.
 }
 
+fn resting(x: &Entity) -> bool {
+    let health = integer(x, "m_iHealth");
+    health.is_some_and(|v| v > 0)
+        && health == integer(x, "m_iMaxHealth")
+        && matches!(x.get_property("m_lifeState"), Ok(FieldValue::Unsigned8(0)))
+        && uint(x, "m_NPCState") == Some(2)
+        && uint(x, "m_fEffects") == Some(0)
+        && uint(x, "m_pModifierProp.m_bvEnabledStateMask.0001") == Some(18)
+        && uint(x, "m_pModifierProp.m_bvEnabledStateMask.0005") == Some(4)
+        && matches!(
+            x.get_property("CBodyComponent.m_skeletonInstance.m_modelState.m_MeshGroupMask"),
+            Ok(FieldValue::Unsigned64(2))
+        )
+}
+
+#[derive(Default)]
+pub(crate) struct Positions(BTreeMap<u32, Vec<[f32; 3]>>);
+
+impl Positions {
+    pub(super) fn new(ticks: impl Iterator<Item = u32>) -> Self {
+        Self(ticks.map(|t| (t, Vec::new())).collect())
+    }
+
+    pub(crate) fn risk(&self, tick: u32, [x, y, z, pitch, yaw, _]: [f64; 6]) -> bool {
+        self.0
+            .get(&tick)
+            .is_some_and(|camps| camps.iter().any(|&p| !behind([x, y, z, pitch, yaw], p)))
+    }
+}
+
+impl Observer for Positions {
+    fn interests(&self) -> Interests {
+        Interests::ENTITY_STATE | Interests::TICK_END
+    }
+    fn on_tick_end(&mut self, c: &Context) -> ObserverResult {
+        let Some(camps) = self.0.get_mut(&c.tick()) else {
+            return Ok(());
+        };
+        for x in c.entities().iter() {
+            if !x.left_stream()
+                && x.class().name() == "CNPC_TrooperNeutral"
+                && matches!(uint(x, "m_nSubclassID"), Some(2433738403 | 1599666197))
+                && resting(x)
+                && let Some(p) = origin(x)
+            {
+                camps.push(p);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Camp {
-    fn new(a: &Actor, camera: [f64; 7]) -> Result<Self> {
+    fn new(a: &Actor, [x, y, z, pitch, yaw, _, _]: [f64; 7]) -> Result<Self> {
         ensure!(
             !a.drawable
                 && a.hero.is_none()
                 && a.kind == "CNPC_TrooperNeutral"
                 && a.team == 4
-                && behind(camera, a.origin),
+                && behind([x, y, z, pitch, yaw], a.origin),
             "Actor {} is not a disabled neutral behind the camera",
             a.entity
         );
@@ -62,24 +114,13 @@ impl Camp {
         {
             return false;
         }
-        let health = integer(x, "m_iHealth");
-        health.is_some_and(|v| v > 0)
-            && health == integer(x, "m_iMaxHealth")
-            && matches!(x.get_property("m_lifeState"), Ok(FieldValue::Unsigned8(0)))
+        resting(x)
             && matches!(x.get_property("m_MoveType"), Ok(FieldValue::Unsigned8(0)))
-            && uint(x, "m_NPCState") == Some(2)
-            && uint(x, "m_fEffects") == Some(0)
-            && uint(x, "m_pModifierProp.m_bvEnabledStateMask.0001") == Some(18)
-            && uint(x, "m_pModifierProp.m_bvEnabledStateMask.0005") == Some(4)
             && flag(x, "m_bAnimGraphUpdateEnabled") == Some(false)
             && time(x, "CBodyComponent.m_skeletonInstance.m_flScale") == Some(self.scale)
             && uint(x, "CBodyComponent.m_skeletonInstance.m_hParent") == Some(16777215)
             && matches!(x.get_property("CBodyComponent.m_skeletonInstance.m_modelState.m_hModel"),
                 Ok(FieldValue::Unsigned64(model)) if *model==self.model)
-            && matches!(
-                x.get_property("CBodyComponent.m_skeletonInstance.m_modelState.m_MeshGroupMask"),
-                Ok(FieldValue::Unsigned64(2))
-            )
     }
 }
 
@@ -152,6 +193,20 @@ pub(crate) fn verify(
         "Incomplete off-camera neutral history"
     );
     rec.check()
+}
+
+#[test]
+fn an_unshielded_camp_affects_only_its_recorded_tick_and_camera() {
+    let mut positions = Positions::new([41, 42].into_iter());
+    positions
+        .0
+        .get_mut(&42)
+        .unwrap()
+        .extend([[-2049., 0., 0.], [-2048., 0., 0.]]);
+    assert!(!positions.risk(41, [0.; 6]));
+    assert!(positions.risk(42, [0.; 6]));
+    assert!(!positions.risk(42, [1., 0., 0., 0., 0., 0.]));
+    assert!(positions.risk(42, [1., 0., 0., 0., 180., 0.]));
 }
 
 #[test]
