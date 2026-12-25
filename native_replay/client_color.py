@@ -81,7 +81,16 @@ def color_patches(width, frames, depth_delta, entities):
 
     patches = []
     for entity, pixels in sorted(points.items()):
-        area, bounds = max(_components(pixels))
-        if area >= scale**2:
-            patches.append({"entity": entity, "pixels": area, "bbox": bounds})
+        total = 0
+        left, top, right, bottom = width, height, 0, 0
+        for area, (x0, y0, x1, y1) in _components(pixels):
+            if area < scale**2:
+                continue
+            total += area
+            left, top = min(left, x0), min(top, y0)
+            right, bottom = max(right, x1), max(bottom, y1)
+        if total:
+            patches.append(
+                {"entity": entity, "pixels": total, "bbox": [left, top, right, bottom]}
+            )
     return patches

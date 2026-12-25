@@ -12,7 +12,7 @@ from client_plan import read_document
 
 STRIDE = 8
 FIRST = WARMUP + 4 * STRIDE
-SCHEMA = 3
+SCHEMA = 4
 
 
 def omissions(count):

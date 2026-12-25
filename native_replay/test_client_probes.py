@@ -117,7 +117,7 @@ class Evidence(unittest.TestCase):
                 }
             )
 
-    def verify(self, checks=198, schema=3, with_color=True):
+    def verify(self, checks=198, schema=4, with_color=True):
         proof = self.directory / "visibility.json"
         proof.write_text(
             json.dumps(
@@ -145,6 +145,8 @@ class Evidence(unittest.TestCase):
             self.verify(with_color=False)
         with self.assertRaises(ValueError):
             self.verify(schema=2, with_color=False)
+        with self.assertRaises(ValueError):
+            self.verify(schema=3)
 
     def test_primary_draw_waits_for_client_and_requires_the_entire_interval(self):
         self.assertEqual(self.rows[0]["step"], 40)
@@ -235,7 +237,7 @@ class Draw(unittest.TestCase):
                     rgba[40:56:4] = bytes([80] * 4)
                 measure.measure(player, step, {"tick": 100}, bytes(rgba))
             proof = measure.report(640)
-            self.assertEqual(proof["schema"], 3)
+            self.assertEqual(proof["schema"], 4)
             self.assertEqual(
                 proof["color_patches"],
                 [{"entity": 42, "pixels": 4, "bbox": [10, 0, 14, 1]}],

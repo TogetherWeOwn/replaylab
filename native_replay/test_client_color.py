@@ -24,9 +24,10 @@ class ColorPatches(unittest.TestCase):
     def scan(self):
         return color_patches(self.width, self.frames, self.depth, self.entities)
 
-    def test_largest_connected_region_per_owner_in_entity_order(self):
+    def test_separate_qualifying_regions_share_bounds_for_the_same_owner(self):
         self.paint(1, [(x, 0) for x in range(4)])
         self.paint(1, [(5, 1), (6, 1), (6, 2), (6, 3), (7, 3)], channel=2)
+        self.paint(1, [(10, 5), (11, 5), (12, 5)])
         self.paint(2, [(x, 3) for x in range(8, 12)], channel=1)
         self.paint(3, [(x, 7) for x in range(636, 640)])
         self.depth[3::4] = bytes([255]) * (self.width * 8)
@@ -34,7 +35,7 @@ class ColorPatches(unittest.TestCase):
             self.scan(),
             [
                 {"entity": 2834, "pixels": 4, "bbox": [8, 3, 12, 4]},
-                {"entity": 3148, "pixels": 5, "bbox": [5, 1, 8, 4]},
+                {"entity": 3148, "pixels": 9, "bbox": [0, 0, 8, 4]},
                 {"entity": 3199, "pixels": 4, "bbox": [636, 7, 640, 8]},
             ],
         )

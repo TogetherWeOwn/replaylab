@@ -27,9 +27,9 @@ pub(crate) struct Actor {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ColorPatch {
-    entity: u16,
+    pub entity: u16,
     pixels: u32,
-    bbox: [u32; 4],
+    pub bbox: [u32; 4],
 }
 
 pub(super) fn present_patches<'de, D: serde::Deserializer<'de>>(
@@ -52,7 +52,7 @@ impl Proof {
     fn check_color_patches(&self, width: u32, height: u32) -> Result<()> {
         let patches = match (self.schema, &self.color_patches) {
             (1 | 2, None) => return Ok(()),
-            (3, Some(patches)) => patches,
+            (3 | 4, Some(patches)) => patches,
             _ => anyhow::bail!("Color evidence does not match the visibility version"),
         };
         let mut previous = 0;
@@ -621,12 +621,16 @@ mod tests {
             assert!(check(&input).is_err());
             input.as_object_mut().unwrap().remove("color_patches");
         }
-        input["schema"] = json!(3);
-        assert!(check(&input).is_err());
-        input["color_patches"] = Value::Null;
-        assert!(check(&input).is_err());
-        input["color_patches"] = json!([]);
-        check(&input)
+        for version in [3, 4] {
+            input["schema"] = json!(version);
+            assert!(check(&input).is_err());
+            input["color_patches"] = Value::Null;
+            assert!(check(&input).is_err());
+            input["color_patches"] = json!([]);
+            check(&input)?;
+            input.as_object_mut().unwrap().remove("color_patches");
+        }
+        Ok(())
     }
 
     #[test]
@@ -639,7 +643,7 @@ mod tests {
         };
         let check = |patches: Value, width| -> Result<()> {
             let proof: Proof = serde_json::from_value(json!({
-                "schema":3,"passes":[],"color_patches":patches,
+                "schema":4,"passes":[],"color_patches":patches,
                 "actors":[actor(1,true),actor(2,false),actor(3,true)]
             }))?;
             proof.check_color_patches(width, width * 9 / 16)
