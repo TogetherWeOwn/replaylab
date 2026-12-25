@@ -265,21 +265,21 @@ class Draw(unittest.TestCase):
             p = type("Player", (), {"runtime": None})()
             measure = Measurements(None, Path(tmp))
             measure.begin(p, FIRST)
-            measure.measure(p, FIRST, {"tick": 100})
+            measure.measure(p, FIRST, {"tick": 100}, bytes(4))
             self.assertEqual(measure.hidden, [])
             step = FIRST + STRIDE
             measure.begin(p, step)
             self.assertTrue(measure.hidden)
             with self.assertRaises(ValueError):
-                measure.measure(p, step, {"tick": 100})
+                measure.measure(p, step, {"tick": 100}, bytes(4))
             measure.restore(p)
             self.assertEqual(
                 [x.args[-1] for x in show.call_args_list if x.args[1]], [False, True]
             )
             with self.assertRaises(ValueError):
-                measure.measure(p, step, {"tick": 101})
+                measure.measure(p, step, {"tick": 101}, bytes(4))
             with self.assertRaises(ValueError):
-                measure.report()
+                measure.report(640)
 
 
 if __name__ == "__main__":

@@ -211,6 +211,7 @@ def run(options):
     if options.also_view:
         return {
             "frames": [str(options.output / name / "frame.png") for name in reports],
+            "color_patches": {name: r["color_patches"] for name, r in reports.items()},
             "tick": shot.tick,
             "use": "review_only",
         }
@@ -219,6 +220,7 @@ def run(options):
         "frame": str(options.output / "frame.png"),
         "tick": result["frame"]["tick"],
         "use": result["use"],
+        "color_patches": result.get("color_patches"),
         "check": result["index"]["practice"],
     }
 

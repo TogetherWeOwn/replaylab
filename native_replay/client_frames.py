@@ -508,7 +508,8 @@ def capture(
                         actor(p, sub)[1] for sub in (shot.hero, shot.unit)
                     ]
                     if probes:
-                        probes.measure(p, step, state)
+                        rgba = read_buffer(rt) if probes.primary else data
+                        probes.measure(p, step, state, rgba)
                     final = state
                 check_dev("readback")
             check_dev("leaving")

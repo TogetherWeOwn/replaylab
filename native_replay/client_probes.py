@@ -4,6 +4,7 @@ from dataclasses import asdict
 
 from engine_host import require, sha
 
+from client_color import color_patches
 from client_demo import WARMUP
 from client_depth import read_depth
 from client_instances import cast, measurement_layout, show
@@ -11,7 +12,7 @@ from client_plan import read_document
 
 STRIDE = 8
 FIRST = WARMUP + 4 * STRIDE
-SCHEMA = 2
+SCHEMA = 3
 
 
 def omissions(count):
@@ -40,6 +41,7 @@ class Measurements:
         self.directory.mkdir()
         self.plan = []
         self.passes = []
+        self.colors = []
         self.hidden = []
         self.primary = None
 
@@ -72,7 +74,7 @@ class Measurements:
             show(p, self.hidden, self.layout, True)
             self.hidden = []
 
-    def measure(self, p, step, frame):
+    def measure(self, p, step, frame, rgba):
         require(
             self.sampled(step)
             and step == FIRST + len(self.passes) * STRIDE
@@ -92,6 +94,9 @@ class Measurements:
             )
             data = delta(raw, self.depth)
         index = len(self.passes)
+        if index == 1:
+            self.depth_delta = data
+        self.colors.append(rgba)
         path = self.directory / f"{index}.z"
         with path.open("xb") as f:
             f.write(zlib.compress(data, 1))
@@ -104,7 +109,7 @@ class Measurements:
             }
         )
 
-    def report(self):
+    def report(self, width):
         require(
             self.primary and not self.hidden and len(self.plan) == len(self.passes),
             "Visibility measurements unavailable",
@@ -113,6 +118,9 @@ class Measurements:
             "schema": SCHEMA,
             "actors": list(map(asdict, self.inventory)),
             "passes": self.passes,
+            "color_patches": color_patches(
+                width, self.colors, self.depth_delta, [a.entity for a in self.enabled]
+            ),
         }
 
 
@@ -127,6 +135,7 @@ def verify_probe(directory, receipt):
         and all(type(a["drawable"]) is bool for a in actors),
         "Unexpected client inventory",
     )
+    require(isinstance(record.get("color_patches"), list), "Missing color check")
     active = sum(a["drawable"] for a in actors)
     plan = list(omissions(active))
     files = directory / "depth"
@@ -171,3 +180,4 @@ def verify_probe(directory, receipt):
                 all(raw[c::4] == reference[c::4] for c in range(3)),
                 "Scene depth did not repeat",
             )
+    return record["color_patches"]
