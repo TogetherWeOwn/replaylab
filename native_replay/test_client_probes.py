@@ -175,6 +175,30 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.verify()
 
+    def test_repeated_controls_must_match_depth_even_with_new_digests(self):
+        for index in (6, 7):
+            path = self.directory / "depth" / f"{index}.z"
+            data = zlib.decompress(path.read_bytes())
+            base = zlib.decompress((path.parent / "0.z").read_bytes())
+            for byte in (3, 0):
+                changed = bytearray(data)
+                changed[byte] ^= 1
+                blob = zlib.compress(changed)
+                path.write_bytes(blob)
+                self.rows[index].update(
+                    z_sha256=digest(blob), d24s8_sha256=digest(delta(base, changed))
+                )
+                if byte == 3:
+                    self.verify()
+                else:
+                    with self.assertRaisesRegex(ValueError, "depth did not repeat"):
+                        self.verify()
+            blob = zlib.compress(data)
+            path.write_bytes(blob)
+            self.rows[index].update(
+                z_sha256=digest(blob), d24s8_sha256=digest(delta(base, data))
+            )
+
     def test_missing_and_extra_pass_stop(self):
         f = self.directory / "depth" / "1.z"
         f.rename(f.with_suffix(".missing"))
