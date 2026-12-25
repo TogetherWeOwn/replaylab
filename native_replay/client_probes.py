@@ -134,8 +134,8 @@ def verify_probe(directory, receipt):
         len(plan) == len(record["passes"])
         and {f.name for f in files.iterdir()} == {f"{n}.z" for n in range(len(plan))}
         and receipt["endpoint_checks"]
-        >= 4 + 2 * (FIRST + 1 + STRIDE * (len(plan) - 1)),
-        "Incomplete measurement files",
+        == 4 + 2 * (FIRST + 1 + STRIDE * (len(plan) - 1)),
+        "Mismatched measurement files or offline checks",
     )
     size = receipt["width"] * receipt["height"] * 4
     for n, (removed, data) in enumerate(zip(plan, record["passes"], strict=True)):

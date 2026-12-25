@@ -30,8 +30,8 @@ pub(super) fn check_timeline(schema: u32, passes: &[Pass], checks: usize) -> Res
                 .iter()
                 .enumerate()
                 .all(|(i, p)| p.step == first + 8 * i)
-            && checks >= 4 + 2 * (first + 1 + (passes.len() - 1) * 8),
-        "Incomplete measurement timeline or offline checks"
+            && checks == 4 + 2 * (first + 1 + (passes.len() - 1) * 8),
+        "Mismatched measurement timeline or offline checks"
     );
     Ok(())
 }
