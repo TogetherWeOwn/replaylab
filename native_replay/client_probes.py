@@ -163,3 +163,11 @@ def verify_probe(directory, receipt):
             data["d24s8_sha256"] == hashlib.sha256(raw).hexdigest(),
             "Depth digest mismatch",
         )
+        if n == 1:
+            background = raw
+        if n >= len(plan) - 2:
+            reference = first if not removed else background
+            require(
+                all(raw[c::4] == reference[c::4] for c in range(3)),
+                "Scene depth did not repeat",
+            )
