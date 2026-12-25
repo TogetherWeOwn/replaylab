@@ -21,7 +21,7 @@ pub(super) struct Pass {
 pub(super) fn check_timeline(schema: u32, passes: &[Pass], checks: usize) -> Result<()> {
     let first = match schema {
         1 => 16,
-        2 => 40,
+        2 | 3 => 40,
         _ => anyhow::bail!("Unknown visibility schema"),
     };
     ensure!(

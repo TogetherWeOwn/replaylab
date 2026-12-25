@@ -1,6 +1,6 @@
 use crate::{
     client_depth::{self, Mask},
-    client_receipt::{Proof, Receipt},
+    client_receipt::{ColorPatch, Proof, Receipt, present_patches},
     dataset::{self, Item, Sample, SourceRef},
     engine_pairs,
     install::{self, sha},
@@ -31,6 +31,31 @@ struct Study {
     objects: Vec<Item>,
     exclusions: Vec<Value>,
     ivy: Vec<[u32; 2]>,
+    #[serde(
+        default,
+        deserialize_with = "present_patches",
+        skip_serializing_if = "Option::is_none"
+    )]
+    color_patches: Option<Vec<ColorPatch>>,
+}
+
+impl Study {
+    fn held_color_only(&self) -> bool {
+        self.color_patches.as_ref().is_some_and(|p| !p.is_empty())
+    }
+
+    fn check_selection(&self, ordinary_ivy: &[[u32; 2]]) -> Result<()> {
+        ensure!(
+            !self.held_color_only(),
+            "Frame at tick {} held for color-only patches. Inspect color_patches in the review",
+            self.tick
+        );
+        ensure!(
+            ordinary_ivy == self.ivy,
+            "Confirm ordinary Ivy by entity and serial"
+        );
+        Ok(())
+    }
 }
 
 struct Scene {
@@ -273,6 +298,7 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
             objects,
             exclusions,
             ivy,
+            color_patches: proof.color_patches,
         },
         image,
         ids,
@@ -328,8 +354,19 @@ pub fn prepare(
     };
     let file = path.join("client.json");
     write(&file, &report)?;
-    let summary = json!({"status":"awaiting_visual_review","selection":out.join("client.json"),"sha256":sha(&file)?,
-        "actors":report.study.actors,"visible_targets":report.study.objects.len(),"excluded":report.study.exclusions.len(),"missing_resource_messages":report.study.missing_resources.len()});
+    let study = &report.study;
+    let mut summary = json!({
+        "status": if study.held_color_only() { "held_color_only" } else { "awaiting_visual_review" },
+        "selection": out.join("client.json"),
+        "sha256": sha(&file)?,
+        "actors": study.actors,
+        "visible_targets": study.objects.len(),
+        "excluded": study.exclusions.len(),
+        "missing_resource_messages": study.missing_resources.len()
+    });
+    if let Some(patches) = &study.color_patches {
+        summary["color_patches"] = json!(patches);
+    }
     assets.study.check()?;
     fs::rename(path, out)?;
     println!("{summary}");
@@ -404,10 +441,7 @@ fn approved(assets: &Assets<'_>, path: &Path, only: Option<&str>) -> Result<Appr
             serde_json::to_value(&study)? == serde_json::to_value(&scene.study)?,
             "Review does not match the recorded frame"
         );
-        ensure!(
-            row.ordinary_ivy == study.ivy,
-            "Confirm ordinary Ivy by entity and serial"
-        );
+        scene.study.check_selection(&row.ordinary_ivy)?;
         let image = parent.join("frame.png");
         let mask = parent.join("ids.png");
         ensure!(
@@ -533,11 +567,15 @@ fn legacy_reviews_preserve_their_fields_and_new_reviews_keep_patch_locations() -
         "camera":[0.,0.,0.,0.,0.,0.,106.],"image":"image","missing_resources":[],
         "probes":20,"actors":127,"objects":[],"exclusions":[],"ivy":[]
     });
-    let roundtrip = |value: &Value| serde_json::to_value(serde_json::from_value::<Study>(value.clone())?);
-    assert_eq!(roundtrip(&study)?, study);
+    let roundtrip = |value: &Value| -> Result<Study> {
+        let report: Study = serde_json::from_value(value.clone())?;
+        assert_eq!(serde_json::to_value(&report)?, *value);
+        Ok(report)
+    };
+    roundtrip(&study)?.check_selection(&[])?;
     study["color_patches"] = json!([]);
-    assert_eq!(roundtrip(&study)?, study);
+    roundtrip(&study)?.check_selection(&[])?;
     study["color_patches"] = json!([{"entity":3148,"pixels":52,"bbox":[1149,279,1160,287]}]);
-    assert_eq!(roundtrip(&study)?, study);
+    assert!(roundtrip(&study)?.check_selection(&[]).is_err());
     Ok(())
 }
