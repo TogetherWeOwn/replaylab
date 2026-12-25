@@ -8,7 +8,7 @@ use install::sha;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::io::Write;
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRef {
     pub file: PathBuf,
@@ -154,12 +154,14 @@ pub(crate) fn validate_origin(s: &Sample) -> Result<()> {
             }
         }
         "reviewed" => review::check_decision(&origin.file, s)?,
+        "engine_mask" => crate::engine_pairs::verify(&origin.file, s)?,
+        "client_mask" => crate::client_pairs::verify(&origin.file, s)?,
         _ => bail!("Unsupported evidence"),
     }
     Ok(())
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
     pub id: u16,
@@ -171,7 +173,7 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<u32>,
 }
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Sample {
     pub group: String,
@@ -268,7 +270,10 @@ pub(crate) fn bounds(
 pub(crate) fn validate(s: &Sample, wh: (u32, u32), size: u32) -> Result<()> {
     ensure!(s.reviewed_sizes.contains(&size), "Unreviewed size");
     ensure!(
-        matches!(s.evidence.as_str(), "reviewed" | "synthetic_mask"),
+        matches!(
+            s.evidence.as_str(),
+            "reviewed" | "synthetic_mask" | "engine_mask" | "client_mask"
+        ),
         "Frame must be reviewed or mask verified"
     );
     let mut ids = Set::new();
@@ -290,7 +295,10 @@ pub(crate) fn validate(s: &Sample, wh: (u32, u32), size: u32) -> Result<()> {
             "Reviewed frames cannot bypass a supplied mask"
         );
     }
-    if s.evidence == "synthetic_mask" {
+    if matches!(
+        s.evidence.as_str(),
+        "synthetic_mask" | "engine_mask" | "client_mask"
+    ) {
         let p = s.mask.as_ref().context("No mask")?;
         ensure!(Some(sha(p)?) == s.mask_hash, "Mask changed");
         let im = image::open(p)?;
@@ -364,6 +372,17 @@ pub fn export(
     pool: bool,
     options: &quality::Options,
 ) -> Result<()> {
+    export_checked(input, out, size, pool, options, None)
+}
+
+pub(crate) fn export_checked(
+    input: &Path,
+    out: &Path,
+    size: u32,
+    pool: bool,
+    options: &quality::Options,
+    checked: Option<&client_pairs::Checked<'_>>,
+) -> Result<()> {
     ensure!(matches!(size, 320 | 640));
     ensure!(!out.exists(), "Choose a fresh output");
     let mut b: Batch = read(input)?;
@@ -379,15 +398,27 @@ pub fn export(
         }
         b.samples.extend(extra.samples);
     }
-    let registry = if options.npcs {
+    let current;
+    let registry = if let Some(known) = checked {
+        ensure!(
+            options.npcs
+                && !pool
+                && options.add.is_empty()
+                && b.samples == known.samples()
+                && b.classes == known.roster().order,
+            "Unexpected change to verified client batch"
+        );
+        roster = Some(known.roster().clone());
+        Some(known.units())
+    } else if options.npcs {
         ensure!(!pool, "Cannot pool heroes in an NPC export");
         let dir = home()?;
-        let registry = npc::Catalog::training(&dir)?;
+        current = npc::Catalog::training(&dir)?;
         let r = roster
             .as_mut()
             .context("Current roster required for NPCs")?;
-        r.units(&dir, &registry)?;
-        Some(registry)
+        r.units(&dir, &current)?;
+        Some(&current)
     } else {
         None
     };
@@ -423,14 +454,26 @@ pub fn export(
     let mut splits = Set::new();
     for (i, s) in b.samples.iter_mut().enumerate() {
         ensure!(sha(&s.image)? == s.hash, "Image changed at frame {i}");
-        validate_origin(s).with_context(|| format!("Origin of frame {i}"))?;
+        if checked.is_none() {
+            validate_origin(s).with_context(|| format!("Origin of frame {i}"))?;
+        }
         let im = image::open(&s.image)?;
         let (w, h) = im.dimensions();
         validate(s, (w, h), size).with_context(|| format!("Frame {i}"))?;
         let mut hud_view = viewport::HudView::Unconfirmed;
         if s.evidence == "reviewed" {
-            hud_view = review::scope(s, registry.as_ref())?;
-        } else if let Some(reg) = &registry {
+            hud_view = review::scope(s, registry)?;
+        } else if matches!(s.evidence.as_str(), "engine_mask" | "client_mask") {
+            ensure!(
+                options.npcs
+                    && !pool
+                    && s.view == "fly"
+                    && !s.objects.is_empty()
+                    && s.mask_excludes.is_empty(),
+                "Native views require complete target masks"
+            );
+            hud_view = viewport::HudView::FullClear;
+        } else if let Some(reg) = registry {
             if let Some(reason) = reg.populate(s, (w, h), size)? {
                 held.push(serde_json::json!({"index":i,"input":s.hash,"group":s.group,"split":s.split,"reason":reason}));
                 continue;
@@ -521,11 +564,13 @@ pub fn export(
     if !held.is_empty() {
         write(&root.join("held.json"), &held)?;
     }
-    if let Some(reg) = &registry {
-        ensure!(
-            reg.source == install::identity()?.1,
-            "Game changed during export"
-        );
+    if let Some(reg) = registry {
+        if checked.is_none() {
+            ensure!(
+                reg.source == install::identity()?.1,
+                "Game changed during export"
+            );
+        }
         let mut links = reg.class_links();
         links.retain(|_, name| npc::target(name));
         write(

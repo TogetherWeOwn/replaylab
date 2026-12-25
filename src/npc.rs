@@ -126,9 +126,9 @@ fn check_damage_policy(definitions: &Map<u32, Def>) -> Result<()> {
     }
     Ok(())
 }
-#[test]
-fn patch_disabling_bullets_conflicts_only_with_selected_classes() -> Result<()> {
-    let source = [
+#[cfg(test)]
+fn sample_definitions() -> String {
+    [
         "trooper_normal",
         "trooper_melee",
         "trooper_medic",
@@ -138,7 +138,54 @@ fn patch_disabling_bullets_conflicts_only_with_selected_classes() -> Result<()> 
     .map(|n| {
         format!("\t{n} =\n\t{{\n\t\tm_sModelName = resource_name:\"models/test.vmdl\"\n\t}}\n")
     })
-    .join("");
+    .join("")
+}
+
+#[test]
+fn prepared_units_must_match_the_map_source_digest_and_damage_policy() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let source = install::Source {
+        build: 1,
+        client: 6938,
+        revision: 1,
+        hashes: Map::new(),
+    };
+    let root = home.join("units");
+    let dir = Catalog::cached(&root, &source)?;
+    fs::create_dir_all(dir.join("scripts"))?;
+    fs::File::create(root.join("catalog.lock"))?;
+    let game = dir.join("game.json");
+    write(&game, &source)?;
+    let definitions = dir.join("scripts/npc_units.vdata");
+    let seal = |data: &str| -> Result<String> {
+        fs::write(&definitions, data)?;
+        let hash = install::sha(&definitions)?;
+        write(&dir.join("definition-sha256.json"), &hash)?;
+        Ok(hash)
+    };
+    let raw = sample_definitions();
+    let digest = seal(&raw)?;
+    let load = |hash: &str| Catalog::prepared(home, &source, hash);
+    assert_eq!(load(&digest)?.source, source);
+    assert!(load(&"0".repeat(64)).is_err());
+    let mut other = source.clone();
+    other.revision += 1;
+    write(&game, &other)?;
+    assert!(load(&digest).is_err());
+    write(&game, &source)?;
+    let changed = seal(&raw.replace(
+        "\ttrooper_normal =\n\t{",
+        "\ttrooper_normal =\n\t{\n\t\tm_bShouldTakeDamage = false",
+    ))?;
+    assert!(load(&changed).is_err());
+    assert_eq!(install::sha(&definitions)?, changed);
+    Ok(())
+}
+
+#[test]
+fn patch_disabling_bullets_conflicts_only_with_selected_classes() -> Result<()> {
+    let source = sample_definitions();
     for flag in ["m_bShouldTakeDamage", "m_bDamagedByBullets"] {
         let patch = |n: &str| {
             source.replace(
@@ -224,9 +271,12 @@ impl Catalog {
     /// A patch can disable bullet damage without changing a unit's model.
     /// Keep the raw catalog usable for inspection and preserve existing label IDs.
     pub(crate) fn training(home: &Path) -> Result<Self> {
-        let catalog = Self::current(home)?;
-        check_damage_policy(&catalog.definitions)?;
-        Ok(catalog)
+        Self::current(home)?.for_training()
+    }
+
+    pub(crate) fn for_training(self) -> Result<Self> {
+        check_damage_policy(&self.definitions)?;
+        Ok(self)
     }
     pub fn current(home: &Path) -> Result<Self> {
         let (game, source) = install::identity()?;
@@ -250,6 +300,22 @@ impl Catalog {
         })
     }
 
+    fn cached(root: &Path, source: &install::Source) -> Result<PathBuf> {
+        Ok(root.join(format!("{:x}", Sha256::digest(serde_json::to_vec(source)?))))
+    }
+
+    pub(crate) fn prepared(home: &Path, source: &install::Source, digest: &str) -> Result<Self> {
+        let root = home.join("units");
+        let _reader = content::CacheLock::read(&root.join("catalog.lock"))?;
+        let catalog = Self::load(&Self::cached(&root, source)?, source)
+            .context("Missing or damaged prepared NPC definitions")?;
+        ensure!(
+            catalog.digest == digest,
+            "NPC definitions differ from prepared map recipe"
+        );
+        catalog.for_training()
+    }
+
     pub(crate) fn prepare(home: &Path, game: &Path, source: &install::Source) -> Result<Self> {
         let root = home.join("units");
         fs::create_dir_all(&root)?;
@@ -259,8 +325,7 @@ impl Catalog {
             .truncate(false)
             .open(root.join("catalog.lock"))?;
         fs2::FileExt::try_lock_exclusive(&lock).context("NPC cache is in use")?;
-        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(source)?));
-        let cached = root.join(key);
+        let cached = Self::cached(&root, source)?;
         let file = Path::new("scripts/npc_units.vdata");
         if let Ok(catalog) = Self::load(&cached, source) {
             return Ok(catalog);
@@ -342,23 +407,18 @@ impl Catalog {
             })
             .collect()
     }
-    pub fn observed(
-        &self,
-        id: Option<u32>,
-        model: Option<u64>,
+    fn classify(
+        definition: Option<&str>,
         team: Option<u8>,
         kind: &str,
-        in_stream: bool,
-    ) -> Unit {
-        let definition = id
-            .and_then(|k| self.definitions.get(&k))
-            .map(|d| d.name.clone());
+        has_model: bool,
+    ) -> (Option<String>, Option<&'static str>) {
         let mut class = None;
-        let reason = match (definition.as_deref(), team) {
+        let reason = match (definition, team) {
             (None, _) => Some("unknown_definition"),
             (Some("trooper_zipline_container"), _) => Some("carrier"),
             (Some(_), None) => Some("team_unavailable"),
-            (Some(_), _) if model.is_none_or(|m| m == 0 || m == u64::MAX) => Some("no_model"),
+            (Some(_), _) if !has_model => Some("no_model"),
             (Some(n), Some(t)) => {
                 let expected = match kind {
                     "CNPC_Trooper" => {
@@ -406,6 +466,67 @@ impl Catalog {
                 }
             }
         };
+
+        (class, reason)
+    }
+
+    pub(crate) fn client_class(
+        &self,
+        token: u32,
+        team: u8,
+        kind: &str,
+        model: &str,
+    ) -> Result<Option<String>> {
+        let d = self
+            .definitions
+            .get(&token)
+            .context("Unknown visible NPC token")?;
+        let (role, reason) = Self::classify(Some(&d.name), Some(team), kind, !model.is_empty());
+        if reason == Some("carrier") && kind == "CNPC_Trooper" {
+            return Ok(None);
+        }
+        let role =
+            role.with_context(|| format!("Unresolved {} on team {team}: {reason:?}", d.name))?;
+        if !target(&role) {
+            return Ok(None);
+        }
+        let color = match team {
+            2 => "Amber",
+            3 => "Sapphire",
+            4 => "",
+            _ => anyhow::bail!("Unknown NPC team"),
+        };
+        let expected = d
+            .models
+            .get(color)
+            .or_else(|| d.models.get(""))
+            .context("Missing unit model")?;
+        ensure!(
+            !d.blocks_bullets
+                && model.strip_suffix(".vmdl") == Some(expected.as_str())
+                && source_matches(&role, Some(team.into())),
+            "Unconfirmed target model or team for {}",
+            d.name
+        );
+        Ok(Some(visual(&role).to_string()))
+    }
+    pub fn observed(
+        &self,
+        id: Option<u32>,
+        model: Option<u64>,
+        team: Option<u8>,
+        kind: &str,
+        in_stream: bool,
+    ) -> Unit {
+        let definition = id
+            .and_then(|k| self.definitions.get(&k))
+            .map(|d| d.name.clone());
+        let (class, reason) = Self::classify(
+            definition.as_deref(),
+            team,
+            kind,
+            model.is_some_and(|m| m != 0 && m != u64::MAX),
+        );
         Unit {
             in_stream,
             token: id,

@@ -27,6 +27,20 @@ stay unchanged.
 
 Explicit ticks supplement the periodic samples. Set stride to zero for a single tick. Row numbers are local to a queue. Always check the tick, target and pose before selecting a row. Use a fresh index directory and queue filename. The optional ignored local_mesh test writes geometry into REPLAYLAB_FIXTURE. Use an isolated copy with maps/dl_midtown.gltf and its external buffers. Never point the test at the active cache.
 
+## Render directly from a recording
+
+The [native still renderer](docs/native-replay.md) uses the local Source 2 world, mesh, material and graphics components. It operates on completed recordings with Deadlock closed. It does not use a game window, console commands or simulated input. Keep the optional window workflow below for older capture studies.
+
+Use Python 3.11 or newer for Windows x64, a supported Direct3D 11 adapter and a compatible engine profile. Start with one verified recording. Only the download option contacts the public replay service.
+
+    .\target\release\replaylab.exe doctor --engine
+    .\target\release\replaylab.exe engine-batch D:\ReplayLabReview\first --download 1
+    .\target\release\replaylab.exe engine-batch D:\ReplayLabReview\first --resume
+
+Create the parent folder first. To work offline, replace `--download 1` with `--matches` and a comma-separated list of local match IDs. The [planner](docs/offline-plan.md) chooses free cameras around neutral and trooper encounters and recorded bullet hits on summons. Each still includes two independently measured instance maps. A batch produces no training labels. Inspect the sources and both training sizes. Follow [review and export](docs/native-replay.md#review-and-export) for the paired 320 and 640 datasets, per-class counts and optional colored previews.
+
+These scenes use the engine's real rendering components with a custom layer sequence and an incomplete reconstruction of gameplay. Keep them separate from [verified screenshots](docs/paired-dataset.md). Class frequency and exact agreement between masks do not demonstrate accuracy on live gameplay.
+
 ## Class policy
 
 Hero-only exports use a pinned identity order. To continue an earlier experiment, seed it once with `pin-classes old-export/classes.json` before the first export. New identities append to the ledger. `filter old-export/classes.json --exclude 2,20` takes game hero IDs and returns the numeric indices to keep. A pooled diagnostic export loses that ability.

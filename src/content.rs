@@ -13,8 +13,9 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 const ANIMATION: &str = "animation.json";
+const TRACKS: &str = "tracks.bin";
 const LEDGER: &str = "entries.jsonl";
 const GRAPHS: &str = "graphs.json";
 const REPORT: &str = "content.json";
@@ -122,6 +123,8 @@ pub(crate) struct Summary {
     pub ledger_sha256: String,
     pub graph_sha256: String,
     pub animation_sha256: String,
+    pub tracks_sha256: String,
+    pub packed_clips: usize,
     pub clips: usize,
     pub additive: usize,
     pub skeletons: usize,
@@ -143,7 +146,7 @@ struct Record<'a> {
     resource: Option<resource::Header<'a>>,
 }
 
-fn copy_from(f: &mut File, offset: u64, len: u64, data: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn copy_from(f: &mut File, offset: u64, len: u64, data: &mut Vec<u8>) -> Result<()> {
     f.seek(SeekFrom::Start(offset))?;
     ensure!(
         f.take(len).read_to_end(data)? as u64 == len,
@@ -151,9 +154,8 @@ fn copy_from(f: &mut File, offset: u64, len: u64, data: &mut Vec<u8>) -> Result<
     );
     Ok(())
 }
-fn scan(root: &Path, source: &Source, installation: Installation, dir: &Path) -> Result<Summary> {
-    let mut writer = BufWriter::new(File::create(dir.join(LEDGER))?);
-    let mut summary = Summary {
+fn empty_summary(source: &Source, installation: Installation) -> Summary {
+    Summary {
         schema: SCHEMA,
         source: source.clone(),
         installation,
@@ -168,6 +170,8 @@ fn scan(root: &Path, source: &Source, installation: Installation, dir: &Path) ->
         ledger_sha256: String::new(),
         graph_sha256: String::new(),
         animation_sha256: String::new(),
+        tracks_sha256: String::new(),
+        packed_clips: 0,
         clips: 0,
         additive: 0,
         skeletons: 0,
@@ -177,7 +181,12 @@ fn scan(root: &Path, source: &Source, installation: Installation, dir: &Path) ->
         node_count: 0,
         control_count: 0,
         resource_slots: 0,
-    };
+    }
+}
+
+fn scan(root: &Path, source: &Source, installation: Installation, dir: &Path) -> Result<Summary> {
+    let mut writer = BufWriter::new(File::create(dir.join(LEDGER))?);
+    let mut summary = empty_summary(source, installation);
     let mut available = Set::new();
     let mut external = Set::new();
     let mut bytes = Vec::new();
@@ -294,7 +303,18 @@ fn scan(root: &Path, source: &Source, installation: Installation, dir: &Path) ->
     let path = dir.join(GRAPHS);
     fs::write(&path, serde_json::to_vec(&graphs)?)?;
     summary.graph_sha256 = install::sha(&path)?;
-    let animation = Animation::load(&root.join("citadel"), &clips, &skeletons)?;
+    let tracks = dir.join(TRACKS);
+    let animation = Animation::load(&root.join("citadel"), &clips, &skeletons, &tracks)?;
+    summary.packed_clips = animation
+        .clips
+        .values()
+        .filter(|c| matches!(c.tracks, Some(crate::animation::TrackRecord::Packed { .. })))
+        .count();
+    ensure!(
+        summary.packed_clips > 0,
+        "No readable source animation tracks"
+    );
+    summary.tracks_sha256 = install::sha(&tracks)?;
     summary.clips = animation.clips.len();
     summary.additive = animation.clips.values().filter(|c| c.additive).count();
     summary.skeletons = skeletons.len();
@@ -312,6 +332,17 @@ pub(crate) struct Index {
     pub summary: Summary,
 }
 impl Index {
+    pub(crate) fn same_search_paths(&self, other: &Self) -> bool {
+        fn configs(index: &Index) -> impl Iterator<Item = (&String, &String)> {
+            index
+                .summary
+                .installation
+                .libraries
+                .iter()
+                .filter(|(name, _)| name.ends_with(".gi"))
+        }
+        configs(self).eq(configs(other))
+    }
     pub(crate) fn animation_library(&self) -> Option<&str> {
         self.summary
             .installation
@@ -322,6 +353,9 @@ impl Index {
     pub(crate) fn animation(&self) -> Result<Animation> {
         read(&self.dir.join(ANIMATION))
     }
+    pub(crate) fn tracks(&self) -> PathBuf {
+        self.dir.join(TRACKS)
+    }
     pub(crate) fn graphs(&self) -> Result<Map<String, graphs::Graph>> {
         read(&self.dir.join(GRAPHS))
     }
@@ -330,9 +364,17 @@ impl Index {
 fn validated(dir: &Path, source: &Source, installation: &Installation) -> Result<Summary> {
     let summary: Summary = read(&dir.join(REPORT))?;
     ensure!(
+        summary.installation.same_inputs(installation),
+        "stale or damaged inventory"
+    );
+    validate_files(dir, source, &summary)?;
+    Ok(summary)
+}
+
+fn validate_files(dir: &Path, source: &Source, summary: &Summary) -> Result<()> {
+    ensure!(
         summary.schema == SCHEMA
             && &summary.source == source
-            && summary.installation.same_inputs(installation)
             && summary.compiled > 0
             && summary.entries >= summary.compiled
             && summary.references > 0
@@ -340,24 +382,44 @@ fn validated(dir: &Path, source: &Source, installation: &Installation) -> Result
             && install::sha(&dir.join(LEDGER))? == summary.ledger_sha256
             && summary.graph_count > 0
             && install::sha(&dir.join(GRAPHS))? == summary.graph_sha256
-            && install::sha(&dir.join(ANIMATION))? == summary.animation_sha256,
+            && install::sha(&dir.join(ANIMATION))? == summary.animation_sha256
+            && (1..=summary.clips).contains(&summary.packed_clips)
+            && install::sha(&dir.join(TRACKS))? == summary.tracks_sha256,
         "stale or damaged inventory"
     );
-    Ok(summary)
+    Ok(())
 }
 
-pub(crate) fn prepare(home: &Path, game: &Path, source: &Source, verify: bool) -> Result<Index> {
-    let root = game.parent().context("missing game root")?;
-    let cache = home.join("content");
-    fs::create_dir_all(&cache)?;
-    let lock = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(cache.join("inventory.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock).context("Content scan in progress")?;
-    let state = installed(root)?;
-    let key = format!(
+pub(crate) enum CacheLock {
+    Shared,
+    Exclusive,
+}
+
+impl CacheLock {
+    pub(crate) fn read(path: &Path) -> Result<File> {
+        let file = File::open(path).with_context(|| format!("Open {}", path.display()))?;
+        fs2::FileExt::try_lock_shared(&file)
+            .with_context(|| format!("Cache is in use at {}", path.display()))?;
+        Ok(file)
+    }
+
+    pub(crate) fn open(self, path: &Path) -> std::io::Result<File> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match self {
+            Self::Shared => fs2::FileExt::try_lock_shared(&file)?,
+            Self::Exclusive => fs2::FileExt::try_lock_exclusive(&file)?,
+        }
+        Ok(file)
+    }
+}
+
+fn inventory_key(source: &Source, state: &Installation) -> Result<String> {
+    Ok(format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(
             SCHEMA,
@@ -365,7 +427,102 @@ pub(crate) fn prepare(home: &Path, game: &Path, source: &Source, verify: bool) -
             &state.archives,
             &state.libraries
         ))?)
-    );
+    ))
+}
+
+pub(crate) struct Prepared {
+    pub index: Index,
+    seal: String,
+    _reader: File,
+}
+
+impl Prepared {
+    pub(crate) fn check(&self) -> Result<()> {
+        let index = &self.index;
+        ensure!(
+            install::sha(&index.dir.join(REPORT))? == self.seal,
+            "Prepared inventory changed"
+        );
+        validate_files(&index.dir, &index.summary.source, &index.summary)
+    }
+}
+
+pub(crate) fn prepared(home: &Path, source: &Source) -> Result<Prepared> {
+    #[derive(Deserialize)]
+    struct Header {
+        schema: u32,
+    }
+    let cache = home.join("content");
+    let reader = CacheLock::read(&cache.join("inventory.lock"))?;
+    let mut selected = None;
+    for entry in fs::read_dir(&cache)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(key) = name.to_str() else { continue };
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let dir = entry.path();
+        ensure!(
+            entry.file_type()?.is_dir(),
+            "Invalid inventory folder {key}"
+        );
+        let report = dir.join(REPORT);
+        let header: Header = read(&report).with_context(|| format!("Read {}", report.display()))?;
+        if header.schema != SCHEMA {
+            continue;
+        }
+        let summary: Summary =
+            read(&report).with_context(|| format!("Read {}", report.display()))?;
+        if &summary.source != source {
+            continue;
+        }
+        ensure!(
+            selected.is_none(),
+            "Ambiguous prepared inventories for build {}",
+            source.build
+        );
+        ensure!(
+            inventory_key(source, &summary.installation)? == key,
+            "Prepared inventory key mismatch for {key}"
+        );
+        validate_files(&dir, source, &summary)
+            .with_context(|| format!("Check prepared inventory {key}"))?;
+        selected = Some(Index { dir, summary });
+    }
+    let index = selected.with_context(|| {
+        format!(
+            "Missing schema {SCHEMA} inventory for prepared build {}",
+            source.build
+        )
+    })?;
+    Ok(Prepared {
+        seal: read(&index.dir.join("seal.json"))?,
+        index,
+        _reader: reader,
+    })
+}
+
+pub(crate) fn prepare(home: &Path, game: &Path, source: &Source, verify: bool) -> Result<Index> {
+    let root = game.parent().context("missing game root")?;
+    let cache = home.join("content");
+    fs::create_dir_all(&cache)?;
+    let lock = cache.join("inventory.lock");
+    if !verify {
+        let _reader = CacheLock::Shared
+            .open(&lock)
+            .context("Content scan in progress")?;
+        let state = installed(root)?;
+        let dir = cache.join(inventory_key(source, &state)?);
+        if let Ok(summary) = validated(&dir, source, &state) {
+            return Ok(Index { dir, summary });
+        }
+    }
+    let _writer = CacheLock::Exclusive
+        .open(&lock)
+        .context("Content scan in progress")?;
+    let state = installed(root)?;
+    let key = inventory_key(source, &state)?;
     let dir = cache.join(&key);
     if !verify && let Ok(summary) = validated(&dir, source, &state) {
         return Ok(Index { dir, summary });
@@ -388,6 +545,7 @@ pub(crate) fn prepare(home: &Path, game: &Path, source: &Source, verify: bool) -
             && existing.ledger_sha256 == summary.ledger_sha256
             && existing.graph_sha256 == summary.graph_sha256
             && existing.animation_sha256 == summary.animation_sha256
+            && existing.tracks_sha256 == summary.tracks_sha256
             && existing.installation == summary.installation
         {
             return Ok(Index {
@@ -415,7 +573,127 @@ pub(crate) fn run(home: &Path, verify: bool) -> Result<()> {
         "files":s.entries,"compiled":s.compiled,"references":s.references,"unresolved":s.unresolved.len(),
         "graph_count":s.graph_count,"nodes":s.node_count,"resource_slots":s.resource_slots,
         "clips":s.clips,"additive":s.additive,"bones":s.bones,"skeletons":s.skeletons,"masks":s.masks,"animation":index.dir.join(ANIMATION),
+        "packed_clips":s.packed_clips, "tracks":index.tracks(),
         "inventory":index.dir.join(REPORT),"entries":index.dir.join(LEDGER),"graphs":index.dir.join(GRAPHS)})
     );
+    Ok(())
+}
+
+#[cfg(test)]
+fn seal_inventory(cache: &Path, source: &Source, state: Installation) -> Result<PathBuf> {
+    let dir = cache.join(inventory_key(source, &state)?);
+    fs::create_dir_all(&dir)?;
+    let mut summary = empty_summary(source, state);
+    summary.entries = 1;
+    summary.compiled = 1;
+    summary.references = 1;
+    summary.graph_count = 1;
+    summary.clips = 1;
+    summary.packed_clips = 1;
+    for (name, hash) in [
+        (LEDGER, &mut summary.ledger_sha256),
+        (GRAPHS, &mut summary.graph_sha256),
+        (ANIMATION, &mut summary.animation_sha256),
+        (TRACKS, &mut summary.tracks_sha256),
+    ] {
+        fs::write(dir.join(name), name)?;
+        *hash = install::sha(&dir.join(name))?;
+    }
+    write(&dir.join(REPORT), &summary)?;
+    write(&dir.join("seal.json"), &install::sha(&dir.join(REPORT))?)?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+pub(crate) fn sample_inventory(home: &Path, source: &Source) -> Result<Prepared> {
+    let cache = home.join("content");
+    seal_inventory(&cache, source, Installation::default())?;
+    File::create(cache.join("inventory.lock"))?;
+    prepared(home, source)
+}
+
+#[test]
+fn prepared_inventory_requires_one_matching_source_key_and_seal() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let cache = home.join("content");
+    fs::create_dir(&cache)?;
+    let source = Source {
+        build: 1,
+        client: 6938,
+        hashes: Map::new(),
+        revision: 1,
+    };
+    assert!(prepared(home, &source).is_err());
+    let lock = cache.join("inventory.lock");
+    assert!(!lock.exists());
+    File::create(&lock)?;
+    let old = cache.join("a".repeat(64));
+    fs::create_dir(&old)?;
+    write(&old.join(REPORT), &serde_json::json!({"schema":SCHEMA-1}))?;
+    let mut other = source.clone();
+    other.hashes.insert("extractor".into(), "different".into());
+    seal_inventory(&cache, &other, Installation::default())?;
+    assert!(prepared(home, &source).is_err());
+    let dir = cache.join(inventory_key(&source, &Installation::default())?);
+    let saved = sample_inventory(home, &source)?;
+    assert_eq!(saved.index.dir, dir);
+    assert!(CacheLock::Exclusive.open(&lock).is_err());
+    saved.check()?;
+    fs::write(dir.join(TRACKS), b"corrupt")?;
+    assert!(saved.check().is_err());
+    drop(saved);
+    assert!(prepared(home, &source).is_err());
+    assert_eq!(fs::read(dir.join(TRACKS))?, b"corrupt");
+    fs::write(dir.join(TRACKS), TRACKS)?;
+    let wrong = cache.join("b".repeat(64));
+    fs::rename(&dir, &wrong)?;
+    assert!(prepared(home, &source).is_err());
+    fs::rename(wrong, &dir)?;
+    let mut second = Installation::default();
+    second
+        .libraries
+        .insert("engine.dll".into(), "different".into());
+    seal_inventory(&cache, &source, second)?;
+    assert!(prepared(home, &source).is_err());
+    Ok(())
+}
+
+#[test]
+fn sealed_inventory_allows_readers_but_excludes_scans_and_repairs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let game = home.join("game/citadel");
+    fs::create_dir_all(game.join("maps"))?;
+    fs::write(game.join("pak01_dir.vpk"), b"base")?;
+    fs::write(game.join("maps/dl_midtown.vpk"), b"map")?;
+    let source = Source {
+        build: 1,
+        client: 1,
+        hashes: Map::new(),
+        revision: 1,
+    };
+    let state = installed(game.parent().unwrap())?;
+    let cache = home.join("content");
+    let dir = seal_inventory(&cache, &source, state)?;
+    let path = cache.join("inventory.lock");
+    let reader = CacheLock::Shared.open(&path)?;
+    assert_eq!(prepare(home, &game, &source, false)?.dir, dir);
+    let assert_busy = |verify| {
+        let err = prepare(home, &game, &source, verify)
+            .err()
+            .expect("lock conflict");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            fs2::lock_contended_error().raw_os_error()
+        );
+    };
+    assert_busy(true);
+    fs::write(dir.join(TRACKS), b"corrupt")?;
+    assert_busy(false);
+    drop(reader);
+    fs::write(dir.join(TRACKS), TRACKS)?;
+    let _writer = CacheLock::Exclusive.open(&path)?;
+    assert_busy(false);
     Ok(())
 }

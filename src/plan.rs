@@ -988,13 +988,15 @@ fn hands_can_enter_when_the_neighbouring_tower_is_offscreen() {
 }
 
 impl View {
+    pub(crate) const FOCAL_WIDTH_RATIO: f32 = 0.375;
+
     pub(crate) fn project(&self, p: Vec3, width: u32, height: u32) -> Option<[f32; 3]> {
         let q = p - self.eye;
         let z = q.dot(self.dir);
         if z < 8. {
             return None;
         }
-        let lens = width as f32 * 0.375;
+        let lens = width as f32 * Self::FOCAL_WIDTH_RATIO;
         Some([
             width as f32 * 0.5 + lens * q.dot(self.right) / z,
             height as f32 * 0.5 + lens * q.dot(self.down) / z,
@@ -1002,6 +1004,7 @@ impl View {
         ])
     }
 }
+
 pub(crate) fn recorded_view(pose: [f64; 6]) -> View {
     fly_view(
         [pose[0] as f32, pose[1] as f32, pose[2] as f32],

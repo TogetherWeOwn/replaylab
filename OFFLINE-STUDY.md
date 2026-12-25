@@ -16,6 +16,16 @@ The active build stays in place during extraction. The new recipe records the NP
 
 Use `prepare --extract-only` to stage a long extraction. The next preparation verifies it before reuse. An interrupted or damaged stage cannot replace the active build. Previous generations stay in the data directory. A corrupt NPC catalog is preserved in a quarantine directory after a replacement passes validation.
 
+On a patch, preparation can reuse Midtown and individual models from the last active build. It checks the extractor, map, shader packages, search paths and sealed inventories first. For each roster model it follows the full chain of compiled references in the game and core packages. Every provider must agree on path, size, preload length, CRC and links. Moving bytes inside an archive is harmless. A new fallback file, changed material or different skeleton invalidates the dependent model. If the same input is missing on both builds, the earlier model warnings carry over.
+
+Each verified model is copied into its own new directory and checked again. A missing or corrupt export goes through the extractor. Copies share no writable files with the old generation. If the previous inventory cannot be verified, preparation uses the current game files. Data regeneration and the [engine interface check](docs/native-replay.md#requirements) are separate. A changed engine library stops rendering until its interfaces have been verified.
+
+To check determinism, use a second empty data directory for a full preparation on the same installed build. Keep the two directories separate. Compare the results from the source checkout.
+
+    python -I compare_assets.py D:\ReplayLabData D:\ReplayLabCheck D:\check.json
+
+The report compares the current map, definitions, geometry, animation indexes and all roster models and their exported files. Cached props loaded only for a particular replay need their own render checks. Review missing source files even if the two runs match.
+
 Fetch current recordings with `fetch --npcs`. Regenerate the indexes, camera queues, and location checks for that client. Use the original build for archived evidence. Keep every dataset with its own `classes.json` and `data.yaml`.
 
 ## Choose training targets

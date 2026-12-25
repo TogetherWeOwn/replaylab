@@ -1,5 +1,7 @@
 #[path = "appearance.rs"]
 pub(crate) mod appearance;
+#[path = "breakables.rs"]
+pub(crate) mod breakables;
 #[path = "combat.rs"]
 pub(crate) mod combat;
 #[path = "event_evidence.rs"]
@@ -8,6 +10,9 @@ pub(crate) mod evidence;
 pub(crate) mod motion;
 #[path = "play.rs"]
 pub(crate) mod play;
+#[path = "recording.rs"]
+mod recording;
+pub(crate) use recording::Recording;
 use source2_demo::prelude::*;
 use std::{
     collections::{BTreeMap as Map, BTreeSet as Set},
@@ -16,6 +21,7 @@ use std::{
 };
 #[derive(Default)]
 struct Study {
+    formats: Option<motion::Unsupported>,
     units: Option<crate::npc::Catalog>,
     prior_troopers: Map<u32, Set<Presence>>,
     helpers: HelperMap,
@@ -333,6 +339,16 @@ impl Observer for Study {
             } else {
                 None
             };
+            if let Some(unsupported) = &mut self.formats
+                && (name == "CCitadelPlayerPawn" || name.starts_with("CNPC_"))
+                && !x.left_stream()
+                && hp.is_some_and(|v| v > 0)
+            {
+                let format = motion::Format::read(x);
+                if !format.supported() {
+                    unsupported.insert((tick, [x.index(), x.serial()]), format);
+                }
+            }
             actors.push(Actor {
                 hero_model: None,
                 zipline_lane: if name == "CCitadelPlayerPawn" {
@@ -610,6 +626,13 @@ pub fn run_with_units(
 ) -> anyhow::Result<()> {
     build_index(input, out, ticks, stride, client, units, false).map(|_| ())
 }
+pub(crate) fn initial_client(input: &Path) -> anyhow::Result<u32> {
+    let mut parser = Parser::from_reader(BufReader::new(File::open(input)?))?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.run_to_tick(1)))
+        .map_err(|_| anyhow::anyhow!("Unrecognized replay preamble"))??;
+    Ok(parser.context().game_build())
+}
+
 pub(crate) fn build_index(
     input: &Path,
     out: &Path,
@@ -619,6 +642,46 @@ pub(crate) fn build_index(
     units: Option<crate::npc::Catalog>,
     event_evidence: bool,
 ) -> anyhow::Result<Option<evidence::Report>> {
+    index(
+        input,
+        out,
+        ticks,
+        stride,
+        (client, units),
+        event_evidence,
+        None,
+    )
+    .map(|result| result.0)
+}
+
+pub(crate) fn index_study(
+    study: &crate::install::Study<'_>,
+    input: &Path,
+    out: &Path,
+    ticks: Vec<u32>,
+    units: crate::npc::Catalog,
+) -> anyhow::Result<motion::Unsupported> {
+    index(
+        input,
+        out,
+        ticks,
+        0,
+        (study.source.client, Some(units)),
+        false,
+        Some(study),
+    )
+    .map(|result| result.1)
+}
+
+fn index(
+    input: &Path,
+    out: &Path,
+    ticks: Vec<u32>,
+    stride: u32,
+    (client, units): (u32, Option<crate::npc::Catalog>),
+    event_evidence: bool,
+    study: Option<&crate::install::Study<'_>>,
+) -> anyhow::Result<(Option<evidence::Report>, motion::Unsupported)> {
     ensure!(!out.exists(), "Choose a new index directory");
     let demo = crate::install::sha(input)?;
     let mut p = Parser::from_reader(BufReader::new(File::open(input)?))?;
@@ -626,6 +689,7 @@ pub(crate) fn build_index(
     let history = p.register_observer::<appearance::History>();
     let evidence = event_evidence.then(|| p.register_observer::<evidence::Messages>());
     let r = p.register_observer::<Study>();
+    r.borrow_mut().formats = study.map(|_| Map::new());
     r.borrow_mut().ticks = ticks.into_iter().collect();
     r.borrow_mut().stride = stride;
     r.borrow_mut().units = units;
@@ -712,8 +776,15 @@ pub(crate) fn build_index(
     std::fs::create_dir_all(parent)?;
     let stage = tempfile::tempdir_in(parent)?;
     if let Some(registry) = &s.units {
+        let matches = match study {
+            Some(study) => {
+                study.check()?;
+                registry.source == study.source
+            }
+            None => registry.source == crate::install::identity()?.1,
+        };
         ensure!(
-            registry.source.client == build && registry.source == crate::install::identity()?.1,
+            registry.source.client == build && matches,
             "NPC definitions changed during indexing"
         );
         crate::write(&stage.path().join("npcs.json"), &registry.report(&index))?;
@@ -733,7 +804,7 @@ pub(crate) fn build_index(
         launches.len(),
         s.skulls.len()
     );
-    Ok(evidence)
+    Ok((evidence, s.formats.take().unwrap_or_default()))
 }
 #[test]
 fn pause_intervals() {

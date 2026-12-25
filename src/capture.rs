@@ -51,9 +51,13 @@ pub struct Capture {
     pub replay: PathBuf,
 }
 pub fn capture(a: Capture) -> Result<()> {
+    for_source(a, &install::identity()?.1)
+}
+
+pub(crate) fn for_source(a: Capture, source: &install::Source) -> Result<()> {
     let q: Queue = read(&a.queue)?;
     ensure!(q.match_id == a.match_id, "Wrong match");
-    ensure!(q.source == install::identity()?.1, "Game has changed");
+    ensure!(&q.source == source, "Capture and game build differ");
     ensure!(
         matches!(a.view.as_str(), "hud" | "clean"),
         "Use hud or clean"

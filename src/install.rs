@@ -143,29 +143,175 @@ pub fn valid(dir: &Path, s: &Source) -> Result<Manifest> {
     );
     Ok(m)
 }
-fn selected(home: &Path, s: &Source) -> Result<PathBuf> {
+fn pointed_dir(home: &Path) -> Result<PathBuf> {
     let name = fs::read_to_string(home.join("current"))?;
     ensure!(
         name.starts_with("build-") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "Bad cache pointer"
     );
-    let p = home.join(name);
+    Ok(home.join(name))
+}
+fn selected(home: &Path, s: &Source) -> Result<PathBuf> {
+    let p = pointed_dir(home)?;
     valid(&p, s)?;
     Ok(p)
 }
 fn published(home: &Path, s: &Source) -> Result<(PathBuf, serde_json::Value)> {
     let dir = selected(home, s)?;
+    let recipe = checked_recipe(&dir, s)?;
+    Ok((dir, recipe))
+}
+
+fn checked_recipe(dir: &Path, s: &Source) -> Result<serde_json::Value> {
     let recipe: serde_json::Value = read(&dir.join("recipe.json"))?;
+    let map = s
+        .hashes
+        .get("maps/dl_midtown.vpk")
+        .context("Missing map digest")?;
     ensure!(
         &read::<Source>(&dir.join("complete.json"))? == s
             && recipe["unit_definition_sha256"]
                 .as_str()
                 .is_some_and(|v| v.len() == 64)
-            && recipe["spawns"]["map_sha256"] == s.hashes["maps/dl_midtown.vpk"]
+            && recipe["spawns"]["map_sha256"] == map.as_str()
             && recipe["source_geometry"] == read::<serde_json::Value>(&dir.join("digests.json"))?,
         "Stale extraction or incomplete recipe"
     );
-    Ok((dir, recipe))
+    Ok(recipe)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Generation {
+    build: u64,
+    generation: u128,
+}
+
+impl std::str::FromStr for Generation {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        const EXPECTED: &str = "Expected build-<build>-<generation> in the ReplayLab home";
+        let (build, generation) = name
+            .strip_prefix("build-")
+            .and_then(|s| s.split_once('-'))
+            .ok_or(EXPECTED)?;
+        let build = build.parse::<u64>().map_err(|_| EXPECTED)?;
+        let generation = generation.parse::<u128>().map_err(|_| EXPECTED)?;
+        if build == 0 || generation == 0 || name != format!("build-{build}-{generation}") {
+            return Err(EXPECTED);
+        }
+        Ok(Self { build, generation })
+    }
+}
+
+pub(crate) struct Study<'a> {
+    pub home: &'a Path,
+    pub source: Source,
+    pub origin: Origin,
+}
+
+pub(crate) enum Origin {
+    Installed(PathBuf),
+    Prepared(Box<Prepared>),
+}
+
+pub(crate) struct Prepared {
+    dir: PathBuf,
+    manifest_hash: String,
+    units: String,
+    pub inventory: content::Prepared,
+    pub actors: rig::Prepared,
+    _reader: fs::File,
+}
+
+impl<'a> Study<'a> {
+    pub(crate) fn open(home: &'a Path, prepared: Option<Generation>) -> Result<Self> {
+        let Some(Generation { build, generation }) = prepared else {
+            let (game, source) = identity()?;
+            return Ok(Self {
+                home,
+                source,
+                origin: Origin::Installed(game),
+            });
+        };
+        let dir = home.join(format!("build-{build}-{generation}"));
+        let reader = content::CacheLock::read(&home.join("build.lock"))?;
+        ensure!(
+            fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()),
+            "Missing prepared generation {}",
+            dir.display()
+        );
+        let source: Source = read(&dir.join("complete.json"))
+            .with_context(|| format!("Incomplete prepared generation {}", dir.display()))?;
+        ensure!(
+            source.build == build,
+            "Prepared generation has the wrong build"
+        );
+        valid(&dir, &source).context("Invalid prepared map")?;
+        let recipe = checked_recipe(&dir, &source)?;
+        scene_files(&dir).context("Incomplete prepared scene")?;
+        let units = recipe["unit_definition_sha256"]
+            .as_str()
+            .context("Missing NPC digest")?
+            .to_owned();
+        npc::Catalog::prepared(home, &source, &units)?;
+        let inventory = content::prepared(home, &source)?;
+        let actors = rig::Prepared::open(home, &inventory.index)?;
+        let saved = Prepared {
+            manifest_hash: sha(&dir.join("manifest.json"))?,
+            dir,
+            units,
+            inventory,
+            actors,
+            _reader: reader,
+        };
+        Ok(Self {
+            home,
+            source,
+            origin: Origin::Prepared(Box::new(saved)),
+        })
+    }
+
+    pub(crate) fn catalog(&self) -> Result<npc::Catalog> {
+        match &self.origin {
+            Origin::Installed(_) => {
+                let catalog = npc::Catalog::training(self.home)?;
+                ensure!(
+                    catalog.source == self.source,
+                    "Game changed before combat scan"
+                );
+                Ok(catalog)
+            }
+            Origin::Prepared(saved) => {
+                npc::Catalog::prepared(self.home, &self.source, &saved.units)
+            }
+        }
+    }
+
+    pub(crate) fn map(&self) -> Result<PathBuf> {
+        match &self.origin {
+            Origin::Installed(_) => active(self.home, &self.source),
+            Origin::Prepared(saved) => Ok(saved.dir.clone()),
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        match &self.origin {
+            Origin::Installed(_) => {
+                ensure!(identity()?.1 == self.source, "Game changed during study")
+            }
+            Origin::Prepared(saved) => {
+                ensure!(
+                    sha(&saved.dir.join("manifest.json"))? == saved.manifest_hash,
+                    "Prepared map manifest changed"
+                );
+                valid(&saved.dir, &self.source)?;
+                checked_recipe(&saved.dir, &self.source)?;
+                self.catalog()?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A normal read checks the BVH hashes and linked files. Explicit preparation
@@ -235,6 +381,105 @@ fn report_warnings<'a>(warnings: impl Iterator<Item = &'a str>) {
         eprintln!("Extractor warning: {warning}");
     }
 }
+fn extract_definitions(v: &Path, game: &Path, d: &Path) -> Result<()> {
+    for n in ["heroes", "misc", "abilities"] {
+        let f = format!("{n}.vdata");
+        extract(
+            v,
+            game,
+            "pak01_dir.vpk",
+            &format!("scripts/{f}_c"),
+            d,
+            false,
+        )?;
+        let p = d.join("scripts").join(&f);
+        ensure!(p.metadata()?.len() > 1024, "Empty {f}");
+        fs::rename(p, d.join(f))?;
+    }
+    Ok(())
+}
+
+fn compatible_export(before: &Source, after: &Source) -> bool {
+    before.build != after.build
+        && before.revision == after.revision
+        && [
+            "maps/dl_midtown.vpk",
+            "extractor",
+            "shaders_pc_dir.vpk",
+            "shaders_vulkan_dir.vpk",
+        ]
+        .iter()
+        .all(|&key| {
+            before
+                .hashes
+                .get(key)
+                .is_some_and(|hash| Some(hash) == after.hashes.get(key))
+        })
+}
+
+pub(crate) fn previous_inventory(home: &Path, source: &Source) -> Result<content::Prepared> {
+    let dir = pointed_dir(home)?;
+    let prior: Source = read(&dir.join("complete.json"))?;
+    ensure!(
+        compatible_export(&prior, source),
+        "No compatible previous export"
+    );
+    valid(&dir, &prior)?;
+    content::prepared(home, &prior)
+}
+
+fn recover_export(home: &Path, source: &Source, game: &Path) -> Result<tempfile::TempDir> {
+    let prior = pointed_dir(home)?;
+    let manifest: Manifest = read(&prior.join("manifest.json"))?;
+    ensure!(
+        manifest.geometry_version == geo::GEOMETRY_VERSION
+            && manifest.artifacts.get("recipe.json") == Some(&sha(&prior.join("recipe.json"))?),
+        "No compatible map recipe"
+    );
+    let old = &manifest.source;
+    let recipe = checked_recipe(&prior, old)?;
+    let mut expected: BTreeMap<String, String> =
+        serde_json::from_value(recipe["source_geometry"].clone())?;
+    if old != source {
+        ensure!(
+            compatible_export(old, source) && crate::world::same_map(home, game, old, source)?,
+            "Map inputs changed across builds"
+        );
+    }
+    let stage = tempfile::Builder::new()
+        .prefix("rebuild-")
+        .tempdir_in(home)?;
+    let target = stage.path();
+    fs::create_dir(target.join("maps"))?;
+    for name in scene_files(&prior)?
+        .iter()
+        .map(String::as_str)
+        .chain(["extract.log"])
+    {
+        fs::copy(prior.join(name), target.join(name))?;
+    }
+    if old == source {
+        for name in ["heroes.vdata", "abilities.vdata", "misc.vdata"] {
+            fs::copy(prior.join(name), target.join(name))?;
+        }
+    } else {
+        extract_definitions(&vrf()?, game, target)?;
+        for name in ["heroes.vdata", "abilities.vdata", "misc.vdata"] {
+            expected.insert(name.into(), sha(&target.join(name))?);
+        }
+    }
+    ensure!(stage_hashes(target)? == expected, "Rebuild inputs changed");
+    write(&target.join("digests.json"), &expected)?;
+    write(&target.join("complete.json"), source)?;
+    if old != source {
+        eprintln!(
+            "Verified unchanged Midtown dependencies from build {}. Refreshed definitions for build {}",
+            old.build, source.build
+        );
+    }
+    Ok(stage)
+}
+
 pub fn build(home: &Path, force: bool, extract_only: bool) -> Result<()> {
     use fs2::FileExt;
     fs::create_dir_all(home)?;
@@ -260,34 +505,29 @@ pub fn build(home: &Path, force: bool, extract_only: bool) -> Result<()> {
         && stage.join("extract.log").is_file()
         && verify_stage(&stage).is_ok();
     if !prior || force {
-        let tmp = tempfile::Builder::new().prefix("stage-").tempdir_in(home)?;
-        let d = tmp.path();
-        for n in ["heroes", "misc", "abilities"] {
-            let f = format!("{n}.vdata");
+        let tmp = if !force && let Ok(copy) = recover_export(home, &s, &game) {
+            eprintln!("Rebuilding from verified map inputs");
+            copy
+        } else {
+            let tmp = tempfile::Builder::new().prefix("stage-").tempdir_in(home)?;
+            let d = tmp.path();
+            extract_definitions(&v, &game, d)?;
             extract(
                 &v,
                 &game,
-                "pak01_dir.vpk",
-                &format!("scripts/{f}_c"),
+                "maps/dl_midtown.vpk",
+                "maps/dl_midtown.vmap_c",
                 d,
-                false,
+                true,
             )?;
-            let p = d.join("scripts").join(&f);
-            ensure!(p.metadata()?.len() > 1024, "Empty {f}");
-            fs::rename(p, d.join(f))?;
-        }
-        extract(
-            &v,
-            &game,
-            "maps/dl_midtown.vpk",
-            "maps/dl_midtown.vmap_c",
-            d,
-            true,
-        )?;
-        ensure!(identity()?.1 == s, "Game changed during extraction");
-        let digests = stage_hashes(d)?;
-        write(&d.join("digests.json"), &digests)?;
-        write(&d.join("complete.json"), &s)?;
+            ensure!(identity()?.1 == s, "Game changed during extraction");
+            let digests = stage_hashes(d)?;
+            write(&d.join("digests.json"), &digests)?;
+            write(&d.join("complete.json"), &s)?;
+            tmp
+        };
+        let d = tmp.path();
+        ensure!(identity()?.1 == s, "Game changed while staging map inputs");
         if stage.exists() {
             fs::rename(
                 &stage,
@@ -485,10 +725,7 @@ mod tests {
             ]),
         }
     }
-    #[test]
-    fn verify_images_physics_and_buffers_on_resume() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path();
+    fn write_fixture(root: &Path) -> Result<()> {
         let m = root.join("maps");
         fs::create_dir(&m)?;
         for name in ["heroes.vdata", "misc.vdata", "abilities.vdata"] {
@@ -505,6 +742,90 @@ mod tests {
                 }),
             )?;
         }
+        Ok(())
+    }
+    #[test]
+    fn only_a_different_build_with_matching_map_extractor_and_shaders_can_reuse_a_scene() {
+        let mut a = source();
+        assert!(!compatible_export(&a, &a));
+        let keys = [
+            "maps/dl_midtown.vpk",
+            "extractor",
+            "shaders_pc_dir.vpk",
+            "shaders_vulkan_dir.vpk",
+        ];
+        for key in keys {
+            a.hashes.insert(key.to_string(), "old".into());
+        }
+        let mut b = a.clone();
+        b.build += 1;
+        b.client += 2;
+        b.hashes.insert("pak01_dir.vpk".into(), "new".into());
+        assert!(compatible_export(&a, &b));
+        for key in keys {
+            let mut changed = b.clone();
+            changed.hashes.insert(key.to_string(), "different".into());
+            assert!(!compatible_export(&a, &changed));
+            changed.hashes.remove(key);
+            assert!(!compatible_export(&a, &changed));
+        }
+        b.revision += 1;
+        assert!(!compatible_export(&a, &b));
+    }
+
+    #[test]
+    fn recovery_uses_only_intact_map_sources_even_when_derived_data_is_missing() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("build-1-2");
+        fs::create_dir(&root)?;
+        fs::write(home.path().join("current"), "build-1-2")?;
+        write_fixture(&root)?;
+        let mut s = source();
+        s.hashes
+            .insert("maps/dl_midtown.vpk".into(), "testmap".into());
+        write(&root.join("complete.json"), &s)?;
+        fs::write(root.join("extract.log"), "ok")?;
+        let hashes = stage_hashes(&root)?;
+        write(&root.join("digests.json"), &hashes)?;
+        write(
+            &root.join("recipe.json"),
+            &serde_json::json!({
+                "source_geometry":hashes,"unit_definition_sha256":"a".repeat(64),
+                "spawns":{"map_sha256":"testmap"}
+            }),
+        )?;
+        write(
+            &root.join("manifest.json"),
+            &Manifest {
+                geometry_version: geo::GEOMETRY_VERSION,
+                source: s.clone(),
+                artifacts: BTreeMap::from([(
+                    "recipe.json".into(),
+                    sha(&root.join("recipe.json"))?,
+                )]),
+                layers: [1; 8],
+            },
+        )?;
+        assert!(selected(home.path(), &s).is_err());
+        let copy = recover_export(home.path(), &s, home.path())?;
+        assert_eq!(verify_stage(copy.path())?, hashes);
+        let mut changed = s.clone();
+        changed.client += 1;
+        assert!(recover_export(home.path(), &changed, home.path()).is_err());
+        fs::write(root.join("maps/dl_midtown.bin"), b"BBBB")?;
+        assert!(recover_export(home.path(), &s, home.path()).is_err());
+        write(&root.join("digests.json"), &stage_hashes(&root)?)?;
+        assert!(recover_export(home.path(), &s, home.path()).is_err());
+        assert_eq!(verify_stage(copy.path())?, hashes);
+        assert_eq!(pointed_dir(home.path())?, root);
+        Ok(())
+    }
+    #[test]
+    fn verify_images_physics_and_buffers_on_resume() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        write_fixture(root)?;
+        let m = root.join("maps");
         let image = m.join("dl_midtown.png");
         let bytes = fs::read(&image)?;
         fs::write(&image, &bytes[..bytes.len() / 2])?;

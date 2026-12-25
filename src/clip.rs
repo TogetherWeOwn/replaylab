@@ -5,7 +5,27 @@ use gltf::accessor::{DataType, Dimensions};
 use gltf::animation::{Interpolation, Property, util::ReadOutputs};
 use gltf::scene::Transform;
 use serde::Serialize;
-use std::{borrow::Cow, collections::BTreeSet, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+#[path = "look.rs"]
+mod look;
+#[path = "original_pose.rs"]
+pub(crate) mod original_pose;
+#[path = "reach.rs"]
+mod reach;
+
+#[derive(Debug)]
+pub(crate) struct PoseHold(pub &'static str);
+impl std::fmt::Display for PoseHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for PoseHold {}
 
 #[derive(Serialize)]
 pub(crate) struct Measurement {
@@ -13,9 +33,13 @@ pub(crate) struct Measurement {
     seconds: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_seconds: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<Binding>,
     touched_nodes: usize,
     touched_joints: usize,
     max_joint_translation: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    limb_distances: Vec<reach::Residual>,
     meshes: Vec<MeshMeasurement>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     joints: Vec<Joint>,
@@ -38,9 +62,22 @@ struct MeshMeasurement {
     max_vertex_displacement: f64,
 }
 impl Measurement {
+    pub(crate) fn mesh_bounds(&self) -> impl Iterator<Item = (DVec3, DVec3)> + '_ {
+        self.meshes
+            .iter()
+            .map(|m| (DVec3::from(m.aabb_min), DVec3::from(m.aabb_max)))
+    }
+
     pub(crate) fn select(&mut self, indices: &[usize]) {
         self.meshes.retain(|mesh| indices.contains(&mesh.mesh));
     }
+}
+
+#[derive(Serialize)]
+struct Binding {
+    source_bones: usize,
+    matched: usize,
+    different_reference_frames: usize,
 }
 
 #[derive(Default)]
@@ -52,63 +89,6 @@ struct Tracks {
 }
 
 impl Tracks {
-    fn blend(node: &gltf::Node<'_>, a: &Self, b: &Self, amount: f64) -> Result<Self> {
-        let Transform::Decomposed {
-            translation,
-            rotation: rot,
-            scale,
-        } = node.transform()
-        else {
-            bail!("Cannot blend a matrix channel")
-        };
-        let mix = |x: Option<[f32; 3]>, y: Option<[f32; 3]>, rest| -> Result<_> {
-            if x.is_none() && y.is_none() {
-                return Ok(None);
-            }
-            Ok(Some(
-                vector(x.unwrap_or(rest))?
-                    .lerp(vector(y.unwrap_or(rest))?, amount)
-                    .as_vec3()
-                    .to_array(),
-            ))
-        };
-        let q = if a.rotation.is_none() && b.rotation.is_none() {
-            None
-        } else {
-            let from = rotation(a.rotation.unwrap_or(rot))?;
-            let to = rotation(b.rotation.unwrap_or(rot))?;
-            Some(from.slerp(to, amount).normalize().as_quat().to_array())
-        };
-        let weights = if let Some(source) = a.weights.as_ref().or(b.weights.as_ref()) {
-            let mesh = node.mesh().context("No mesh for morph blend")?;
-            let default = node.weights().or_else(|| mesh.weights());
-            let x = a.weights.as_deref().or(default);
-            let y = b.weights.as_deref().or(default);
-            ensure!(
-                [x, y]
-                    .into_iter()
-                    .flatten()
-                    .all(|v| v.len() == source.len()),
-                "Incompatible morph targets"
-            );
-            let mut out = Vec::with_capacity(source.len());
-            for i in 0..source.len() {
-                let l = x.map_or(0., |v| f64::from(v[i]));
-                let r = y.map_or(0., |v| f64::from(v[i]));
-                out.push((l * (1. - amount) + r * amount) as f32);
-            }
-            Some(out)
-        } else {
-            None
-        };
-        Ok(Self {
-            translation: mix(a.translation, b.translation, translation)?,
-            rotation: q,
-            scale: mix(a.scale, b.scale, scale)?,
-            weights,
-        })
-    }
-
     fn matrix(&self, node: &gltf::Node<'_>) -> Result<DMat4> {
         let Transform::Decomposed {
             translation,
@@ -245,8 +225,9 @@ fn read_tracks(
             .collect();
         let duplicate = match reader.read_outputs().context("Missing animation keys")? {
             ReadOutputs::Translations(keys) | ReadOutputs::Scales(keys) => {
-                let key = sample(&times, keys.map(vector), mode, seconds, DVec3::lerp)?;
-                let slot = if channel.target().property() == Property::Translation {
+                let keys = keys.map(vector);
+                let key = sample(&times, keys, mode, seconds, DVec3::lerp)?;
+                let slot = if property == Property::Translation {
                     &mut node.translation
                 } else {
                     &mut node.scale
@@ -413,12 +394,15 @@ pub(crate) fn measure(path: &Path, clip: &str, seconds: f32) -> Result<Measureme
 }
 
 fn measure_glb(glb: gltf::Gltf, clip: &str, seconds: f32) -> Result<Measurement> {
-    Sampler::new(glb)?.evaluate(&[Step::Clip { clip, seconds }], None, false, None)
+    Sampler::new(glb)?.named(clip, seconds)
 }
 
-pub(crate) enum Step<'a> {
-    Clip { clip: &'a str, seconds: f32 },
-    Blend { from: usize, to: usize, weight: f32 },
+struct Frame {
+    overrides: Vec<Option<DMat4>>,
+    tracks: Vec<Option<Tracks>>,
+    time: Option<(f32, f32)>,
+    binding: Option<Binding>,
+    limb_distances: Vec<reach::Residual>,
 }
 
 pub(crate) struct Sampler {
@@ -465,73 +449,120 @@ impl Sampler {
         })
     }
 
-    pub(crate) fn evaluate(
+    fn named(&self, clip: &str, seconds: f32) -> Result<Measurement> {
+        ensure!(seconds.is_finite() && seconds >= 0., "Invalid sample time");
+        let mut matches = self.glb.animations().filter(|a| a.name() == Some(clip));
+        let animation = matches.next().context("No exact clip name match")?;
+        ensure!(matches.next().is_none(), "Ambiguous clip name");
+        let (tracks, duration) = read_tracks(animation, &self.rest, &self.buffers[0], seconds)?;
+        let overrides = self
+            .glb
+            .nodes()
+            .zip(&tracks)
+            .map(|(node, tracks)| tracks.as_ref().map(|t| t.matrix(&node)).transpose())
+            .collect::<Result<_>>()?;
+        self.measure_frame(
+            Frame {
+                overrides,
+                tracks,
+                time: Some((seconds, duration)),
+                binding: None,
+                limb_distances: vec![],
+            },
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn original(
         &self,
-        steps: &[Step<'_>],
+        rig: &crate::animation::Skeleton,
+        solved: original_pose::Solved,
+        time: Option<(f32, f32)>,
+        selected: &[usize],
+        observe: Option<&mut ObserveMesh<'_>>,
+    ) -> Result<Measurement> {
+        ensure!(
+            solved.world.len() == rig.names.len(),
+            "Source skeleton size changed"
+        );
+        let mut names = BTreeMap::new();
+        for (i, key) in rig.names.iter().enumerate() {
+            if key.is_empty() || names.insert(key.to_ascii_lowercase(), i).is_some() {
+                return Err(PoseHold("ambiguous_source_bone").into());
+            }
+        }
+        let mut mapped = BTreeSet::new();
+        let mut overrides = vec![None; self.rest.len()];
+        let mut different = 0;
+        let mut seen = BTreeSet::new();
+        for node in self.glb.nodes().filter(|n| self.rest[n.index()].is_some()) {
+            let Some(skin) = node.skin() else { continue };
+            for joint in skin.joints() {
+                let id = joint.index();
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(name) = joint.name() else { continue };
+                let Some(&j) = names.get(&name.to_ascii_lowercase()) else {
+                    continue;
+                };
+                if !mapped.insert(j) {
+                    return Err(PoseHold("ambiguous_model_bone").into());
+                }
+                let reference = rig.reference(name).context("Missing reference transform")?;
+                let rest = self.rest[id].context("Unplaced joint")?;
+                different += usize::from(!look::same_reference(reference, rest));
+                overrides[id] = Some(solved.world[j]);
+            }
+        }
+        if mapped.is_empty() {
+            return Err(PoseHold("no_matching_joints").into());
+        }
+        let binding = Some(Binding {
+            source_bones: rig.names.len(),
+            matched: mapped.len(),
+            different_reference_frames: different,
+        });
+        self.measure_frame(
+            Frame {
+                overrides,
+                tracks: vec![],
+                time,
+                binding,
+                limb_distances: solved.limb_distances,
+            },
+            Some(selected),
+            observe,
+        )
+    }
+
+    fn measure_frame(
+        &self,
+        frame: Frame,
         selected: Option<&[usize]>,
-        include_joints: bool,
         mut observe: Option<&mut ObserveMesh<'_>>,
     ) -> Result<Measurement> {
+        let Frame {
+            overrides,
+            tracks,
+            time,
+            binding,
+            limb_distances,
+        } = frame;
         let glb = &self.glb;
-        let count = glb.nodes().len();
-        let rest = &self.rest;
-        let buffers = &self.buffers;
         let scene = glb
             .scenes()
             .nth(self.scene_index)
-            .context("Scene is missing")?;
-        let mut outputs: Vec<Vec<Option<Tracks>>> = Vec::with_capacity(steps.len());
-        let mut time = None;
-        for step in steps {
-            let tracks = match *step {
-                Step::Clip { clip, seconds } => {
-                    ensure!(seconds.is_finite() && seconds >= 0., "Invalid sample time");
-                    let mut matches = glb.animations().filter(|a| a.name() == Some(clip));
-                    let animation = matches.next().context("No exact clip name match")?;
-                    ensure!(matches.next().is_none(), "Ambiguous clip name");
-                    let (tracks, duration) = read_tracks(animation, rest, &buffers[0], seconds)?;
-                    if steps.len() == 1 {
-                        time = Some((seconds, duration));
-                    }
-                    tracks
-                }
-                Step::Blend { from, to, weight } => {
-                    ensure!((0.0..=1.0).contains(&weight), "Invalid blend weight");
-                    let first = outputs.get(from).context("Missing first pose")?;
-                    let second = outputs.get(to).context("Missing second pose")?;
-                    let defaults = Tracks::default();
-                    glb.nodes()
-                        .zip(first)
-                        .zip(second)
-                        .map(|((node, a), b)| {
-                            if a.is_none() && b.is_none() {
-                                return Ok(None);
-                            }
-                            Tracks::blend(
-                                &node,
-                                a.as_ref().unwrap_or(&defaults),
-                                b.as_ref().unwrap_or(&defaults),
-                                f64::from(weight),
-                            )
-                            .map(Some)
-                        })
-                        .collect::<Result<_>>()?
-                }
-            };
-            outputs.push(tracks);
-        }
-        let tracks = outputs.pop().context("No animation steps")?;
-        let locals = glb
-            .nodes()
-            .zip(&tracks)
-            .map(|(node, tracks)| {
-                tracks
-                    .as_ref()
-                    .map(|tracks| tracks.matrix(&node))
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let posed = skinning::globals_with(&scene, count, &locals)?;
+            .context("Missing scene")?;
+        let rest = &self.rest;
+        let buffers = &self.buffers;
+        let values = if binding.is_some() {
+            skinning::Overrides::World(&overrides)
+        } else {
+            skinning::Overrides::Local(&overrides)
+        };
+        let posed = skinning::globals_with(&scene, rest.len(), values)?;
         let mut joints = BTreeSet::new();
         let mut meshes = Vec::new();
         for node in glb.nodes().filter(|node| rest[node.index()].is_some()) {
@@ -542,8 +573,9 @@ impl Sampler {
                 if selected.is_some_and(|indices| !indices.contains(&mesh.index())) {
                     continue;
                 }
-                let weights = tracks[node.index()]
-                    .as_ref()
+                let weights = tracks
+                    .get(node.index())
+                    .and_then(Option::as_ref)
                     .and_then(|t| t.weights.as_deref());
                 meshes.push(compare_mesh(
                     &node,
@@ -565,7 +597,7 @@ impl Sampler {
             ensure!(distance.is_finite(), "Invalid joint displacement");
             max_joint_translation = max_joint_translation.max(distance);
         }
-        let matrices = if include_joints {
+        let matrices = if binding.is_some() {
             glb.nodes()
                 .filter(|n| joints.contains(&n.index()))
                 .map(|n| {
@@ -582,12 +614,14 @@ impl Sampler {
             Vec::new()
         };
         Ok(Measurement {
+            binding,
             seconds: time.map(|t| t.0),
             duration_seconds: time.map(|t| t.1),
             joints: matrices,
-            touched_nodes: locals.iter().flatten().count(),
-            touched_joints: joints.iter().filter(|&&i| locals[i].is_some()).count(),
+            touched_nodes: overrides.iter().flatten().count(),
+            touched_joints: joints.iter().filter(|&&i| overrides[i].is_some()).count(),
             max_joint_translation,
+            limb_distances,
             meshes,
         })
     }
@@ -665,48 +699,91 @@ mod tests {
         (doc, data)
     }
 
-    fn run(doc: &Value, data: &[u8], seconds: f32) -> Result<Measurement> {
+    fn fixture_glb(doc: &Value, data: &[u8]) -> Result<gltf::Gltf> {
         let mut glb = gltf::Gltf::from_slice(&serde_json::to_vec(doc)?)?;
         glb.blob = Some(data.to_vec());
-        measure_glb(glb, "test", seconds)
+        Ok(glb)
+    }
+
+    fn run(doc: &Value, data: &[u8], seconds: f32) -> Result<Measurement> {
+        measure_glb(fixture_glb(doc, data)?, "test", seconds)
+    }
+
+    fn follow_fixture() -> (Value, Vec<u8>) {
+        let (mut doc, data) = fixture();
+        let c = std::f32::consts::FRAC_1_SQRT_2;
+        doc["scenes"][0]["nodes"] = json!([5]);
+        doc["nodes"][0] = json!({
+            "name":"parent","children":[1],"scale":[2,1,3],
+            "rotation":[0,0.38268343,0,0.92387953]
+        });
+        doc["nodes"][1]["name"] = json!("driven");
+        doc["nodes"][1]["children"] = json!([3]);
+        doc["nodes"][3]["name"] = json!("child");
+        doc["nodes"].as_array_mut().unwrap().extend([
+            json!({"name":"reference","translation":[4,5,6]}),
+            json!({"children":[0,2,4],"translation":[10,20,30],"rotation":[c,0,0,c]}),
+            json!({"name":"outside"}),
+        ]);
+        doc["skins"][0]["joints"] = json!([1, 3, 4]);
+        for i in [1, 2] {
+            doc["animations"][0]["channels"][i]["target"]["node"] = json!(4);
+        }
+        (doc, data)
+    }
+
+    fn add_morph_track(doc: &mut Value) {
+        doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":0}]);
+        doc["animations"][0]["samplers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"input":3,"output":6}));
+        doc["animations"][0]["channels"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"sampler":3,"target":{"node":2,"path":"weights"}}));
     }
 
     #[test]
-    fn blends_local_tracks_before_skinning_and_retains_joint_transforms() -> Result<()> {
-        let (doc, data) = fixture();
-        let mut glb = gltf::Gltf::from_slice(&serde_json::to_vec(&doc)?)?;
-        glb.blob = Some(data);
-        let sampler = Sampler::new(glb)?;
-        let plan = |weight| {
-            [
-                Step::Clip {
-                    clip: "test",
-                    seconds: 0.,
-                },
-                Step::Clip {
-                    clip: "test",
-                    seconds: 2.,
-                },
-                Step::Blend {
-                    from: 0,
-                    to: 1,
-                    weight,
-                },
-            ]
+    fn use_global_joint_frames_across_different_parent_layouts() -> Result<()> {
+        let (mut doc, data) = follow_fixture();
+        let rig: crate::animation::Skeleton = serde_json::from_value(json!({
+            "id":"a","names":["Reference","DRIVEN","not_in_model"],"parents":[-1,0,1],"coarse":3,
+            "masks":[],"has_secondary":false,"prop":false,"game_bones":[],"local":[],
+            "world":[[0,0,0,1,0,0,0,1],[0,0,0,1,0,0,0,1],[0,0,0,1,0,0,0,1]]
+        }))?;
+        let pose = || original_pose::Solved {
+            world: vec![
+                DMat4::IDENTITY,
+                DMat4::from_translation(DVec3::new(1., 2., 3.)),
+                DMat4::IDENTITY,
+            ],
+            limb_distances: vec![],
         };
-        let mid = sampler.evaluate(&plan(0.5), Some(&[0]), true, None)?;
-        assert_eq!(mid.meshes.len(), 1);
-        assert_eq!(mid.joints.len(), 1);
-        assert_eq!(mid.joints[0].world_columns[3], [5., 0., 0., 1.]);
-        assert_eq!(mid.seconds, None);
-        let half_scale = (1. + 2.) / 2.;
-        let offset = half_scale * std::f64::consts::FRAC_1_SQRT_2;
-        for (a, b) in mid.meshes[0].aabb_min.iter().zip([5. + offset, offset, 0.]) {
-            assert!((a - b).abs() < 1e-6);
-        }
-        assert!(sampler.evaluate(&plan(1.1), None, false, None).is_err());
-        assert!(sampler.evaluate(&plan(0.), Some(&[]), false, None).is_err());
-        assert!(sampler.evaluate(&[], None, false, None).is_err());
+        let run = |doc: &Value| {
+            Sampler::new(fixture_glb(doc, &data)?)?.original(&rig, pose(), None, &[0, 1], None)
+        };
+        let got = run(&doc)?;
+        let binding = got.binding.unwrap();
+        assert_eq!((binding.matched, binding.source_bones), (2, 3));
+        assert_eq!(binding.different_reference_frames, 2);
+        let pos = |n: &str| {
+            got.joints
+                .iter()
+                .find(|j| j.name.as_deref() == Some(n))
+                .unwrap()
+                .world_columns[3]
+        };
+        assert_eq!(pos("driven"), [1., 2., 3., 1.]);
+        assert_eq!(pos("child"), [1., 2., 6., 1.]);
+        assert_eq!(pos("reference"), [0., 0., 0., 1.]);
+        assert_eq!(got.meshes[0].aabb_min, [2., 2., 3.]);
+        doc["nodes"][3]["name"] = json!("driven");
+        assert!(run(&doc).is_err());
+        doc["nodes"][1]["name"] = json!("x");
+        doc["nodes"][3]["name"] = json!("y");
+        doc["nodes"][4]["name"] = json!("z");
+        assert!(run(&doc).is_err());
         Ok(())
     }
 
@@ -741,17 +818,9 @@ mod tests {
     #[test]
     fn samples_morph_weights_before_joint_skinning() -> Result<()> {
         let (mut doc, data) = fixture();
-        doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":0}]);
+        add_morph_track(&mut doc);
         doc["meshes"][0]["weights"] = json!([0.75]);
         doc["nodes"][2]["weights"] = json!([0.25]);
-        doc["animations"][0]["samplers"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"input":3,"output":6}));
-        doc["animations"][0]["channels"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"sampler":3,"target":{"node":2,"path":"weights"}}));
         let begin = run(&doc, &data, 0.)?;
         assert_eq!(begin.meshes[0].aabb_min, [4.5, 0., 0.]);
         assert_eq!(begin.meshes[0].max_vertex_displacement, 0.25);

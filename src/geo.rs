@@ -23,6 +23,7 @@ pub(crate) mod clip;
 #[path = "skinning.rs"]
 mod skinning;
 pub(crate) const GEOMETRY_VERSION: u32 = 2;
+pub(crate) const METERS_PER_UNIT: f64 = 0.0254;
 const LEAF: u32 = 1 << 31;
 // Retain the underlying material layer in the low bits. This flag
 // distinguishes the tracked actor itself from a different dynamic prop.
@@ -498,6 +499,94 @@ impl Map {
         hits
     }
 }
+// The eye can be outside a wall while the near plane cuts through it.
+// Enclose all four lens corners so the clearance check is independent of rotation.
+const LENS_RADIUS_SQ: f32 = 4.0 * 4.0 * (1.0 + 16.0 / 9.0 + 9.0 / 16.0);
+
+fn touches_lens(t: &Tri, at: Vec3) -> bool {
+    let [a, b, c] = t.p.map(|p| Vec3::from(p) - at);
+    let n = (b - a).cross(c - a);
+    let area_sq = n.length_squared();
+    let height = n.dot(a);
+    if height * height > LENS_RADIUS_SQ * area_sq {
+        return false;
+    }
+    let mut inside = area_sq > 0.;
+    for (p, q) in [(a, b), (b, c), (c, a)] {
+        let line = q - p;
+        let length_sq = line.length_squared();
+        let closest = if length_sq > 0. {
+            p + line * (-p.dot(line) / length_sq).clamp(0., 1.)
+        } else {
+            p
+        };
+        if closest.length_squared() <= LENS_RADIUS_SQ {
+            return true;
+        }
+        inside &= p.cross(q).dot(n) >= 0.;
+    }
+    inside
+}
+
+impl Map {
+    pub fn clips_lens(&self, eye: [f32; 3]) -> bool {
+        let at = Vec3::from(eye);
+        let mut stack = vec![0usize];
+        while let Some(i) = stack.pop() {
+            let node = self.nodes[i];
+            let closest = at.clamp(node.lo.into(), node.hi.into());
+            if at.distance_squared(closest) > LENS_RADIUS_SQ {
+                continue;
+            }
+            if node.b & LEAF == 0 {
+                stack.extend([node.a as usize, node.b as usize]);
+                continue;
+            }
+            let start = node.a as usize;
+            if self.tri[start..start + (node.b & !LEAF) as usize]
+                .iter()
+                .any(|t| t.layer & !SHRINE_MESH == 0 && touches_lens(t, at))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[test]
+fn lens_clearance_checks_faces_edges_and_corners_before_clipping() {
+    let floor = Tri {
+        p: [[-100., -100., 0.], [100., -100., 0.], [0., 100., 0.]],
+        layer: 0,
+    };
+    let mut tri = vec![floor; 32];
+    let mut nodes = vec![];
+    split(&mut tri, 0, &mut nodes);
+    let mut map = Map::new(tri, nodes);
+    for point in [
+        [0., 0., 0.8],
+        [0., 0., -7.],
+        [5., 0., 0.],
+        [0., -106., 3.],
+        [104., -104., 2.],
+    ] {
+        assert!(map.clips_lens(point), "{point:?}");
+    }
+    for point in [
+        [0., 0., 8.],
+        [90., 90., 0.],
+        [0., -108., 0.],
+        [106., -106., 0.],
+    ] {
+        assert!(!map.clips_lens(point), "{point:?}");
+    }
+    for t in &mut map.tri {
+        t.layer = 1;
+    }
+    assert!(!map.clips_lens([0., 0., 1.]));
+}
+
 // The camera may be deep inside a solid, with no face close to the lens.
 // Count first solid faces in all directions. Ignore transparent materials
 // and sky openings. A vote is a review safeguard, never proof of visibility.

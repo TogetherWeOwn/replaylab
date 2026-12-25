@@ -1,0 +1,373 @@
+"""Exercise file and publication checks without Steam, a GPU or a Valve DLL."""
+
+import hashlib
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import zlib
+from dataclasses import asdict, replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from client_plan import (
+    header,
+    inspect_recording,
+    module_catalog,
+    sha,
+    shot_for,
+    steam_build,
+)
+from play import run, verify_result, write_capture
+
+PREFIX = b"\x0a\x08PBDEMS2\0\x2a\x05start"
+LEVEL = b"citadel_v6957/citadel"
+HEADER = PREFIX + bytes([50, len(LEVEL)]) + LEVEL
+SETUP = b"\xff\xff\xff\xff\x0f"
+
+
+def save(path, payload):
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows worker")
+class WorkerEndpoints(unittest.TestCase):
+    def test_isolated_worker_rejects_an_own_loopback_endpoint(self):
+        check = """
+import socket, sys
+sys.path.insert(0,sys.argv[1])
+from client_start import Endpoints
+from pathlib import Path
+worker = Endpoints(Path(sys.argv[2]))
+worker.check()
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as own:
+    own.bind(('127.0.0.1', 0))
+    worker.check()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "offline-stop"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    check,
+                    str(Path(__file__).parent.resolve()),
+                    str(marker),
+                ],
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 51)
+            self.assertTrue(marker.exists())
+
+
+class SteamCheck(unittest.TestCase):
+    def test_require_the_installed_completed_release_in_the_selected_library(self):
+        manifest = '"AppState"\n{\n"appid" "1422450"\n"installdir" "Deadlock"\n"StateFlags" "4"\n"buildid" "1"\n"TargetBuildID" "1"\n}'
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            game = root / "common" / "Deadlock" / "game"
+            file = root / "appmanifest_1422450.acf"
+            file.write_text(manifest, encoding="utf-8-sig")
+            self.assertEqual(steam_build(game), 1)
+            for before, after in [
+                ('"4"', '"6"'),
+                ('ID" "1"', 'ID" "2"'),
+                ("Deadlock", "another"),
+                ("appid", "product"),
+                ("1422450", "12"),
+                ("buildid", "ignored"),
+                ("}", '"StateFlags" "4"\n}'),
+            ]:
+                file.write_text(manifest.replace(before, after))
+                with self.assertRaises(ValueError):
+                    steam_build(game)
+
+
+def sample():
+    data = bytearray(b"PBDEMS2\0" + bytes(8))
+    logical = hashlib.sha256()
+    data += b"\x01" + SETUP + bytes([len(HEADER)]) + HEADER
+    data += b"\x08" + SETUP + b"\x03\x1a\x01X"
+    logical.update(struct.pack("<III", 8, 0xFFFFFFFF, 1) + b"X")
+    data += b"\x03" + SETUP + b"\0"
+    for tick in range(1, 13):
+        data += bytes([7, tick, 3, 26, 1, tick])
+        logical.update(struct.pack("<III", 7, tick, 1) + bytes([tick]))
+        if tick == 1:
+            offset = len(data)
+            data += b"\x0d\x01\x01Z"
+    data += b"\0\x0c\0"
+    struct.pack_into("<II", data, 8, len(data) + 4, len(data))
+    data += b"\x0f\x0c\x01G\x02\x0c\x01F"
+    return data, {
+        "logical_sha256": logical.hexdigest(),
+        "snapshots": [[1, offset]],
+        "packets": 13,
+        "records": 19,
+        "payload_bytes": 13,
+    }
+
+
+class PlaybackTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        base = Path(root.name)
+        game, plan = base / "game", base / "plan"
+        plan.mkdir()
+        (game / "citadel/maps").mkdir(parents=True)
+        hashes = {}
+        for file in (
+            "steam.inf",
+            "pak01_dir.vpk",
+            "shaders_pc_dir.vpk",
+            "shaders_vulkan_dir.vpk",
+            "maps/dl_midtown.vpk",
+        ):
+            path = game / "citadel" / file
+            path.write_bytes(file.encode())
+            hashes[file] = sha(path)
+        demo = base / "fixture.dem"
+        data, self.audit = sample()
+        demo.write_bytes(data)
+        self.options = SimpleNamespace(
+            view=0,
+            width=640,
+            measure=False,
+            plan=plan,
+            demo=demo,
+            game=game,
+            rewrite=None,
+            output=base / "result",
+        )
+        self.camera = {"tick": 12, "engine": 112, "pose": [51, 2, 70, -3, 270, 0]}
+        self.view = {**self.camera, "hero": [87, 555], "unit": [165, 23]}
+        self.source = {
+            "demo": sha(demo),
+            "match_id": 12,
+            "frame": "native",
+            "schema": 12,
+            "labels_produced": 0,
+            "source": {"revision": 1, "client": 6957, "build": 1, "hashes": hashes},
+            "cameras": [self.camera],
+            "snapshots": [
+                {"tick": 12, "net": 112, "entity": e, "serial": s, "origin": [5, 8, 90]}
+                for e, s in (self.view["hero"], self.view["unit"])
+            ],
+        }
+        save(plan / "views.json", [self.view])
+        save(plan / "motion.json", self.source)
+
+    def shot(self):
+        o = self.options
+        return shot_for(o.plan, o.view, o.game, o.demo, o.rewrite)
+
+    def test_reads_real_offsets_and_packet_counts(self):
+        r = inspect_recording(self.options.demo, self.shot())
+        self.assertEqual((r.level, r.signon, r.last_tick), ("start", 1, 12))
+        self.assertEqual(r.snapshots, (tuple(self.audit["snapshots"][0]),))
+
+    def test_malformed_header_never_reaches_a_library(self):
+        self.assertEqual(header(HEADER, 6957), "start")
+        for bad in (
+            HEADER[:-1],
+            HEADER + b"\x08\0",
+            HEADER + PREFIX,
+            HEADER + b"\x10\x80",
+            HEADER + b"\x10" + b"\x80" * 11 + b"\0",
+            HEADER.replace(b"6957", b"6956"),
+            HEADER.replace(b"start", b"other"),
+        ):
+            with self.subTest(header=bad), self.assertRaises(ValueError):
+                header(bad, 6957)
+
+    def test_rejects_truncation_and_trailing_content_even_when_hash_matches(self):
+        shot = self.shot()
+        p = self.options.demo
+        data = p.read_bytes()
+        for bad in (
+            data[:-1],
+            data + b"\0\x0c\0",
+            data[:8] + bytes(4) + data[12:],
+            data.replace(b"\x07\x05\x03", b"\x07\x06\x03"),
+            data.replace(b"\x0d\x01\x01Z", b"\x0d\x02\x01Z"),
+        ):
+            p.write_bytes(bad)
+            with self.subTest(digest=sha(p)), self.assertRaises(ValueError):
+                inspect_recording(p, replace(shot, recording=sha(p), original=sha(p)))
+
+    def test_unrelated_or_inconsistent_rewrite_is_rejected(self):
+        o = self.options
+        original = "ab" * 32
+        self.source["demo"] = original
+        save(o.plan / "motion.json", self.source)
+        with self.assertRaisesRegex(ValueError, "another replay"):
+            self.shot()
+        o.rewrite = o.plan / "receipt.json"
+        report = dict(self.audit, source_sha256=original, output_sha256=sha(o.demo))
+        save(o.rewrite, report)
+        shot = self.shot()
+        self.assertEqual(inspect_recording(o.demo, shot, o.rewrite).last_tick, 12)
+        for key in report:
+            save(o.rewrite, {**report, key: None})
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                inspect_recording(o.demo, self.shot(), o.rewrite)
+
+    def test_rejects_inconsistent_input_and_identity_reuse(self):
+        o = self.options
+        for change in (
+            {"tick": 11},
+            {"engine": 111},
+            {"pose": [5] * 6},
+            {"hero": [87, 556]},
+            {"hero": [True, 555]},
+            {"unit": self.view["hero"]},
+        ):
+            save(o.plan / "views.json", [{**self.view, **change}])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.shot()
+        save(o.plan / "views.json", [self.view])
+        self.source["snapshots"].append(self.source["snapshots"][0])
+        save(o.plan / "motion.json", self.source)
+        with self.assertRaisesRegex(ValueError, "entity"):
+            self.shot()
+
+    def test_rejects_changed_game_and_changed_recording(self):
+        o = self.options
+        shot = self.shot()
+        o.demo.write_bytes(o.demo.read_bytes() + b"Y")
+        with self.assertRaisesRegex(ValueError, "Replay changed"):
+            inspect_recording(o.demo, shot)
+        (o.game / "citadel/steam.inf").write_bytes(b"new")
+        with self.assertRaisesRegex(ValueError, "Installation changed"):
+            self.shot()
+
+    def test_duplicate_key_cannot_replace_the_planned_tick(self):
+        (self.options.plan / "views.json").write_text('[{"tick":11,"tick":12}]')
+        with self.assertRaisesRegex(ValueError, "Repeated JSON key"):
+            self.shot()
+
+    def test_does_not_replace_an_existing_directory_or_publish_a_failed_run(self):
+        o = self.options
+        with patch(
+            "play.subprocess.run", return_value=SimpleNamespace(returncode=1)
+        ) as worker:
+            with self.assertRaisesRegex(ValueError, "Worker stopped"):
+                run(o)
+            self.assertFalse(o.output.exists())
+            o.output.mkdir()
+            (o.output / "note").write_bytes(b"keep")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                run(o)
+            self.assertEqual((o.output / "note").read_bytes(), b"keep")
+            worker.assert_called_once()
+
+    def test_lossless_rows_preserve_channel_order_and_reject_clear_frames(self):
+        image = self.options.plan / "a.png"
+        for rgba in (bytes(8), bytes(7)):
+            with self.assertRaisesRegex(ValueError, "Blank or incomplete"):
+                write_capture(image, 2, 1, rgba)
+        self.assertFalse(image.exists())
+        pixels = bytes(range(16))
+        write_capture(image, 2, 2, pixels)
+        data = image.read_bytes()
+        self.assertEqual(struct.unpack_from(">II", data, 16), (2, 2))
+        self.assertEqual(
+            zlib.decompress(data[41:-16]), b"\0" + pixels[:8] + b"\0" + pixels[8:]
+        )
+        with self.assertRaises(FileExistsError):
+            write_capture(image, 2, 2, pixels)
+
+    @patch("client_plan.installed_variant")
+    def test_parent_rechecks_the_plan_camera_subjects_and_clocks(self, installed):
+        o = self.options
+        shot = self.shot()
+        p = o.output
+        p.mkdir()
+        image = p / "frame.png"
+        write_capture(image, 640, 360, bytes(range(256)) * 3600)
+        camera = [51, 2, 70, -3, -90, 0, 106]
+        frame = {
+            "observer_mode": 4,
+            "tick": 12,
+            "engine_tick": 112,
+            "clocks": [112] * 4,
+            "entities": 9,
+            "camera": camera,
+            "session_camera": camera,
+            "subjects": [
+                {
+                    "entity": sub.entity,
+                    "serial": sub.serial,
+                    "type": "actor",
+                    "scene_origin": [5, 7, 90],
+                    "packet_origin": sub.origin,
+                }
+                for sub in (shot.hero, shot.unit)
+            ],
+        }
+
+        def profile(name):
+            return sha(Path(__file__).with_name(name))
+
+        core, common, variants = module_catalog()
+        installed.return_value = variants[0]["hashes"]
+        modules = core | common | variants[0]["hashes"]
+        receipt = {
+            "schema": 1,
+            "loaded_modules": modules,
+            "use": "review_only",
+            "endpoint_checks": 22,
+            "labels_produced": False,
+            "pipeline": "Citadel",
+            "frame": frame,
+            "source": asdict(shot),
+            "width": 640,
+            "height": 360,
+            "png_sha256": sha(image),
+            "client_profile": profile("client_modules.json"),
+            "render_profile": profile("profile.json"),
+        }
+        path = p / "frame.json"
+        save(path, receipt)
+        self.assertEqual(verify_result(p, o)["frame"]["tick"], 12)
+        for key, value in (
+            ("labels_produced", True),
+            ("endpoint_checks", 21),
+            ("endpoint_checks", True),
+            ("loaded_modules", modules | variants[1]["hashes"]),
+            ("loaded_modules", modules | {"client": "0" * 64}),
+            ("loaded_modules", {k: v for k, v in modules.items() if k != "engine2"}),
+            ("client_profile", None),
+            ("width", 320),
+            ("png_sha256", "f" * 64),
+            ("source", {**receipt["source"], "tick": 11}),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                save(path, {**receipt, key: value})
+                verify_result(p, o)
+        changed = [dict(s) for s in frame["subjects"]]
+        changed[1]["serial"] += 1
+        bad = [55] + camera[1:]
+        for change in (
+            {"tick": 11},
+            {"observer_mode": 1},
+            {"entities": 0},
+            {"camera": bad},
+            {"clocks": [112, 112, 112, 111]},
+            {"subjects": changed},
+            {"camera": bad, "session_camera": bad},
+        ):
+            save(path, {**receipt, "frame": {**frame, **change}})
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_result(p, o)
+
+
+if __name__ == "__main__":
+    unittest.main()

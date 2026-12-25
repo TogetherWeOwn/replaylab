@@ -1,0 +1,61 @@
+# Record and watch a local bot match
+
+Create a new replay with the installed Deadlock server, then render a spectator view through the installed client. This path needs no downloaded match, camera study, in-game command or custom model. The replay is the only scene input. The two processes also read the installed game files. A separate audit checks the client against the server.
+
+This is a Windows research command. The default render produces a review image. Add `--measure` to save the depth evidence required for [paired training images](client-dataset.md). Keep the results private. The original replay header can contain a Steam display name and local path.
+
+## Record
+
+Use the [client prerequisites](client-playback.md#before-running). Check that Steam has finished any update and the game is closed. Run from the repository root with an empty destination name on a local disk. Leave the staging directory and installation alone while the worker runs.
+
+```powershell
+$game = 'C:\Program Files (x86)\Steam\steamapps\common\Deadlock\game'
+$match = Join-Path $env:LOCALAPPDATA 'replaylab-practice'
+python -I -B .\native_replay\practice.py record --game $game --seconds 24 --output $match
+```
+
+Valve's practice server starts Midtown and assigns the twelve bots. The server runs rules, map loading, navigation, bot decisions and hero selection. ReplayLab advances the server tick events and calls the server job scheduler. It creates a private observer and asks the built-in recorder to capture full frames at 64 Hz. The duration is simulated time. Use 8 to 64 whole seconds for this build. Repeating the command in another folder can produce different heroes and decisions.
+
+ReplayLab checks the two installed practice profiles, applies their registered integer settings in memory and verifies local-only mode. Two keys in the installed text, `citadel_pre_match_wait` and `citadel_bot_attack_enemies`, have no registered setting in the verified build. The recorder reports both. It changes four capture settings in the worker to request an immediate recording with all actors, 64 snapshots a second and no delta frames. It leaves matchmaking, public TV, broadcasting and replay upload disabled.
+
+The worker still uses a signed-in local Steam client to verify game access. Steam may indicate activity. The worker samples the Windows IPv4 and IPv6 TCP and UDP tables for its own process. An observed endpoint stops the worker and prevents publication. These samples cannot establish that no network traffic ever occurred or describe traffic from Steam itself.
+
+On success the supervisor verifies and publishes three files together.
+
+* `practice.dem` is the unmodified output from Valve's recorder. ReplayLab checks its header, packet sequence, sign-on, seek points, duration and trailer.
+* `audit.json` holds the server clock and twelve player observations at every tick from the fourth second. It includes full serials, teams, hero IDs, model availability, health status and positions.
+* `match.json` records the build, source files, libraries found in the recording process, recording options, endpoint check count, hashes and timing. Hashes detect changed inputs. They cannot establish who created an untrusted recording.
+
+Keep the three files together. The loader checks the game build, the map and package hashes, the profile files and the loaded libraries. Receipts from before the library check lack that evidence. Preserve the old match for inspection and record a new one for this workflow. A different supported build still needs a fresh match.
+
+## Render
+
+```powershell
+$view = Join-Path $env:LOCALAPPDATA 'replaylab-practice-view'
+python -I -B .\native_replay\practice.py render --game $game --match $match --tick 1472 --output $view
+```
+
+Choose a tick from 264 through one before the last packet. The console also prints an example tick after recording. The default camera looks across a pair of living players. It can land behind a wall or clip a player. To set a specific view use `--players A B` with two entity numbers from the audit and `--camera X Y Z PITCH YAW` with world coordinates and degrees. The options can be used separately. Widths 640 and 1280 give 16:9 review images.
+
+The client opens a private byte-identical copy through the [same playback path](client-playback.md) as the downloaded recordings. It checks all twelve server observations eight ticks before the requested frame. The comparison uses the entity slot, ten transmitted serial bits, hero, team and position. The chosen pair must retain their full server identity across the sampled endpoints. The audit never places an actor. Rendering uses the positions and poses computed by the client as it advances. A moving actor's displayed position can differ from its current server position. The report lists each tick in the lead-in and target with an exact position match. Stationary players may match more than once. Interpolated positions may have no exact match.
+
+`frame.png` contains the client output. `frame.json` includes the server comparison tick, camera, entity digest, four clocks, two subject positions, warnings and file hashes. A matching position does not guarantee visibility. Spectator outlines can show a hidden player. For [label review](client-dataset.md), inspect the measured image at both training sizes. Reject frames with visible wall silhouettes or unexplained objects. Never use a failed or blank capture as an empty example.
+
+## Measure several cameras at one tick
+
+Add `--also-view A B X Y Z PITCH YAW` once for each extra camera. Use `--measure`. All views share the same practice recording, tick, and image size. Read the player entity numbers from your audit. Replace the sample positions and angles with values for your recording.
+
+```powershell
+$batch = Join-Path $env:LOCALAPPDATA 'practice-angles'
+python -I -B .\native_replay\practice.py render --game $game --match $match --tick 1450 --width 1280 --measure --output $batch `
+    --players 2837 2843 --camera -6911 2168 426 15 13 `
+    --also-view 2837 2843 -6340 2210 400 16 153 `
+    --also-view 2837 2843 -6911 2168 426 15 13
+if ($LASTEXITCODE) { throw 'No verified batch' }
+```
+
+The example returns to the first camera to check repeatability. ReplayLab advances the recording once and keeps the clock fixed during camera changes. Each later view starts drawing after the eight setup steps. Its primary measurement follows 32 draws at the target tick. The four checks around startup and shutdown apply to every view. Each view also has its own offline checks, including the identity check at a camera change.
+
+Open `view-000`, `view-001`, and `view-002` under the output folder. Each has a separate frame and depth evidence. ReplayLab publishes the folder only after all views pass. A repeated pose must reproduce the complete visibility file, including the actor list and depth hashes. Lighting may vary. A single view without `--also-view` keeps the original folder layout.
+
+Run [client-review](client-dataset.md) on each distinct view. Leave the repeat out of training. A successful capture can still fail review for a conflicting pixel or a spectator outline.

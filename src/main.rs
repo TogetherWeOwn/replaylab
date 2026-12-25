@@ -9,15 +9,21 @@ mod animation;
 mod assets;
 mod capture;
 mod chain;
+mod client_depth;
+mod client_pairs;
+mod client_receipt;
 mod collect;
 mod content;
 mod dataset;
+mod engine;
+mod engine_pairs;
 mod fetch;
 mod geo;
 mod graphs;
 mod ingest;
 mod install;
 mod inventory;
+mod keyframes;
 mod locations;
 mod npc;
 mod package;
@@ -41,6 +47,7 @@ mod shape;
 mod slots;
 mod spawns;
 mod viewport;
+mod world;
 fn write(p: &Path, v: &impl Serialize) -> Result<()> {
     fs::write(p, serde_json::to_vec_pretty(v)?)?;
     Ok(())
@@ -58,6 +65,49 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Plan verified recordings, render HUD-free encounters and prepare an empty review.
+    EngineBatch(engine::batch::Batch),
+    /// Render selected HUD-free stills and depth masks with the installed engine components.
+    EngineRender(engine::Options),
+    /// Verify a measured client replay image and prepare both sizes for visual review.
+    ClientReview {
+        /// Directory produced with --measure from play.py or practice.py render.
+        capture: PathBuf,
+        /// New folder for the review images and the measured instance mask.
+        out: PathBuf,
+        /// Original match folder if the demo came from practice.py record.
+        #[arg(long)]
+        practice: Option<PathBuf>,
+        /// Verify saved data against an exact build-<build>-<generation> instead of the live game.
+        #[arg(long)]
+        prepared: Option<install::Generation>,
+    },
+    /// Publish the approved client images and labels at 320 and 640.
+    ClientPairs {
+        /// Reviewed list of client.json files with hashes and splits.
+        review: PathBuf,
+        /// New destination for both datasets.
+        out: PathBuf,
+        /// Separate previews with boxes.
+        #[arg(long)]
+        preview: bool,
+        /// Verify saved data against an exact build-<build>-<generation> instead of the live game.
+        #[arg(long)]
+        prepared: Option<install::Generation>,
+    },
+    /// Export verified, visually reviewed native stills at both training sizes.
+    EnginePairs {
+        /// Selection tied to the exact render manifests and both review sizes.
+        review: PathBuf,
+        /// New parent directory for both datasets.
+        out: PathBuf,
+        /// Accept only frames reproduced exactly with individual actor omissions.
+        #[arg(long)]
+        require_confirmation: bool,
+        /// Draw class-colored box overlays in a separate folder at each size.
+        #[arg(long, visible_alias = "previews")]
+        preview: bool,
+    },
     /// List an installed model's clips or measure one clip at an explicit time in seconds.
     Model {
         /// A 16 digit hexadecimal resource ID from a motion report or actor manifest.
@@ -76,11 +126,23 @@ enum Action {
     MotionBatch {
         plan: PathBuf,
         out: PathBuf,
+        /// Read only this sealed generation in the ReplayLab home, without querying Steam.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
         /// Measure supported clip poses and their selected meshes in glTF coordinates.
         #[arg(long)]
         measure: bool,
+        /// Trace standard replay breakables at each camera tick. Requires map sightlines in the plan.
+        #[arg(long, requires = "measure")]
+        check_breakables: bool,
+        /// Test the last enabled pose of neutral creatures that stayed still on every subsequent tick.
+        #[arg(long, requires = "measure")]
+        verify_idle: bool,
+        /// Check whether all posed mesh bounds lie behind the camera or beyond one inset edge.
+        #[arg(long, requires = "measure")]
+        check_frustum: bool,
     },
-    /// Save a recorded actor's animation inputs and the installed resources they refer to.
+    /// Save a recorded actor's animation inputs and the matching game resources.
     Motion {
         match_id: u32,
         entity: u32,
@@ -88,6 +150,9 @@ enum Action {
         out: PathBuf,
         #[arg(long, required=true, value_delimiter=',',num_args=1..)]
         ticks: Vec<u32>,
+        /// Read only this sealed generation in the ReplayLab home, without querying Steam.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
         /// Measure supported clip poses and their selected meshes in glTF coordinates.
         #[arg(long)]
         measure: bool,
@@ -102,6 +167,72 @@ enum Action {
     Combat {
         match_id: u32,
         out: PathBuf,
+        /// Use the same sealed generation as a saved offline plan.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
+    },
+    /// Find actors missed by the first camera check in a saved study with bystanders.
+    FightReview {
+        study: PathBuf,
+        out: PathBuf,
+    },
+    /// Explain missing and uncertain visibility in a motion report with breakable checks.
+    ViewAudit {
+        motion: PathBuf,
+        out: PathBuf,
+        /// Find alternate angles at the same tick using the matching fight study.
+        #[arg(long)]
+        study: Option<PathBuf>,
+    },
+    /// Select a balanced, numeric free-camera queue from a saved fight study.
+    FightQueue(plan::fights::review::queue::Options),
+    /// Resolve compiled Midtown files and verify their bytes on the installed build.
+    World {
+        /// New JSON file for the resource inventory.
+        out: PathBuf,
+        /// Trace references from a saved generation without opening the game files.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
+    },
+    /// Prepare assets and plan HUD-free replay views, including alternate angles. No game input.
+    OfflinePlan {
+        /// Verified match in the local library.
+        match_id: u32,
+        /// New folder for the study, camera queue and visibility audit.
+        out: PathBuf,
+        /// Use a sealed generation without Steam or repairs.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
+        /// Choose target families. Neutral and trooper exchanges require a returning hit.
+        #[arg(long, value_enum, default_value = "neutrals")]
+        encounters: replay::combat::Encounters,
+        /// Maximum encounters per screen zone, including the four edges.
+        #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u8).range(1..=32))]
+        per_zone: u8,
+    },
+    /// Find and measure both participants in neutral counterattacks from one verified demo.
+    FightStudy {
+        match_id: u32,
+        /// A new output directory for the evidence and numerical results.
+        out: PathBuf,
+        /// Read only this sealed generation in the ReplayLab home, without querying Steam.
+        #[arg(long, value_name = "GENERATION")]
+        prepared: Option<install::Generation>,
+        /// Sample this many ticks before each counterattack, no earlier than the hero's shot.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=128))]
+        lead_ticks: u32,
+        /// Use the counterattack or one tick earlier when both recorded poses agree on that tick.
+        #[arg(long, conflicts_with = "lead_ticks")]
+        align_poses: bool,
+        /// Measure eligible bystanders, including edge candidates, in every camera at their tick.
+        #[arg(long, requires = "align_poses", conflicts_with = "lead_ticks")]
+        with_bystanders: bool,
+        /// Check for a byte-identical trooper or neutral animation on the preceding tick.
+        #[arg(long, requires = "with_bystanders")]
+        verify_repeats: bool,
+        /// Trace standard breakables and use remaining front samples when selecting cameras.
+        #[arg(long, requires = "with_bystanders")]
+        check_breakables: bool,
     },
     /// Find offline free-camera views of neutral counterattacks.
     Fights {
@@ -113,7 +244,11 @@ enum Action {
         out: PathBuf,
     },
     /// Display the installed game, data directory and extractor.
-    Doctor,
+    Doctor {
+        /// Check installed engine and Python compatibility without loading the game.
+        #[arg(long)]
+        engine: bool,
+    },
     /// Hold complete low-support training scenes and preserve fixed evaluation.
     Screen(screen::Screen),
     /// Print the currently released hero IDs and display names.
@@ -128,6 +263,16 @@ enum Action {
     },
     /// Download and index recent completed public replays into the local library.
     Fetch(fetch::Fetch),
+    /// Copy and verify a local, uncompressed .dem in the replay library offline.
+    ImportReplay {
+        file: PathBuf,
+        /// Match a saved build-<build>-<generation> instead of the installed game.
+        #[arg(long)]
+        prepared: Option<install::Generation>,
+        /// Storage ceiling for the managed library. Existing files stay untouched.
+        #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u32).range(1..))]
+        budget_gib: u32,
+    },
     /// Rank unused recordings by training gaps and create a bounded review queue.
     Collect(collect::Collect),
     Filter {
@@ -241,6 +386,286 @@ enum Action {
     },
 }
 use replaylab::home;
+#[test]
+fn historical_client_views_require_a_named_generation() {
+    for name in ["client-review", "client-pairs"] {
+        let parse = |value: &str| {
+            Args::try_parse_from(["replaylab", name, "in", "out", "--prepared", value])
+        };
+        assert!(parse("build-27660441-1798170426416775100").is_ok());
+        for v in [
+            "current",
+            "",
+            "build-1-0",
+            "build-../old",
+            "build-27660441",
+            "build-00-2",
+        ] {
+            assert!(parse(v).is_err());
+        }
+    }
+}
+
+#[test]
+fn import_replay_takes_one_local_file_and_a_positive_budget() {
+    let parse = |args: &[&str]| {
+        Args::try_parse_from(
+            ["replaylab", "import-replay"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    assert!(matches!(
+        parse(&["renamed match.dem"]).unwrap().command,
+        Action::ImportReplay {file, budget_gib: 12, prepared: None} if file == Path::new("renamed match.dem")
+    ));
+    assert!(matches!(
+        parse(&["match.dem", "--budget-gib", "3"]).unwrap().command,
+        Action::ImportReplay { budget_gib: 3, .. }
+    ));
+    assert!(parse(&[]).is_err());
+    assert!(parse(&["one.dem", "two.dem"]).is_err());
+    assert!(parse(&["match.dem", "--budget-gib", "0"]).is_err());
+    assert!(parse(&["match.dem", "--ids", "123"]).is_err());
+    assert!(matches!(
+        parse(&["match.dem", "--prepared", "build-133-2451"])
+            .unwrap()
+            .command,
+        Action::ImportReplay {
+            prepared: Some(_),
+            ..
+        }
+    ));
+    for bad in ["../build-13-24", "build-13-0", "build-13", "current"] {
+        assert!(parse(&["match.dem", "--prepared", bad]).is_err());
+    }
+}
+
+#[test]
+fn breakable_measurement_requires_a_scene() {
+    let parse = |command: &str, opts: &[&str]| {
+        Args::try_parse_from(
+            ["replaylab", command, "input", "out"]
+                .into_iter()
+                .chain(opts.iter().copied()),
+        )
+    };
+    for (command, flag) in [
+        ("motion-batch", "--measure"),
+        ("verify-frames", "--fight-study"),
+    ] {
+        assert!(parse(command, &["--check-breakables"]).is_err());
+        let mut args = vec!["--check-breakables", flag];
+        if command == "verify-frames" {
+            args.push("study");
+        }
+        assert!(parse(command, &args).is_ok());
+    }
+}
+
+#[test]
+fn timing_control_needs_a_study_and_a_positive_lag() {
+    let parse = |extra: &[&str]| {
+        Args::try_parse_from(
+            ["replaylab", "verify-frames", "sheet.json", "out"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+    };
+    assert!(parse(&["--compare-neutral-lag", "6"]).is_err());
+    for lag in ["0", "-1", "1.5", "4294967296"] {
+        assert!(parse(&["--fight-study", "run", "--compare-neutral-lag", lag]).is_err());
+    }
+    assert!(
+        matches!(parse(&["--fight-study","run","--compare-neutral-lag","6"]).unwrap().command,
+    Action::VerifyFrames(proof::VerifyFrames{compare_neutral_lag:Some(lag),..}) if lag.get()==6)
+    );
+}
+
+#[test]
+fn prepared_studies_require_one_named_generation() {
+    let parse = |command: &str, extra: &[&str]| {
+        let inputs: &[&str] = if command == "motion" {
+            &["123", "76", "625", "output", "--ticks", "8316,8317"]
+        } else {
+            &["123", "output"]
+        };
+        Args::try_parse_from(
+            ["replaylab", command]
+                .into_iter()
+                .chain(inputs.iter().copied())
+                .chain(extra.iter().copied()),
+        )
+    };
+    let tag = "build-123-1700000000000000000";
+    assert!(parse("verify-frames", &["--prepared", tag]).is_ok());
+    assert!(parse("verify-frames", &["--prepared", "current"]).is_err());
+    assert!(matches!(
+        parse(
+            "verify-frames",
+            &["--fight-study", "run", "--prepared", tag]
+        )
+        .unwrap()
+        .command,
+        Action::VerifyFrames(proof::VerifyFrames {
+            fight_study: Some(_),
+            prepared: Some(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse(
+            "fight-study",
+            &["--prepared", tag, "--align-poses", "--with-bystanders"]
+        )
+        .unwrap()
+        .command,
+        Action::FightStudy {
+            prepared: Some(_),
+            align_poses: true,
+            with_bystanders: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse("motion-batch", &["--prepared", tag, "--measure"])
+            .unwrap()
+            .command,
+        Action::MotionBatch {
+            prepared: Some(_),
+            measure: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse("motion-batch", &[]).unwrap().command,
+        Action::MotionBatch {
+            prepared: None,
+            verify_idle: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse(
+            "motion-batch",
+            &["--measure", "--verify-idle", "--check-breakables"]
+        )
+        .unwrap()
+        .command,
+        Action::MotionBatch {
+            verify_idle: true,
+            check_breakables: true,
+            ..
+        }
+    ));
+    assert!(parse("motion-batch", &["--verify-idle"]).is_err());
+    assert!(parse("fight-study", &["--verify-idle"]).is_err());
+    assert!(parse("motion-batch", &["--check-frustum"]).is_err());
+    assert!(parse("motion-batch", &["--measure", "--check-frustum"]).is_ok());
+    assert!(matches!(
+        parse("motion", &["--prepared", tag, "--measure"]).unwrap().command,
+        Action::Motion { prepared: Some(_), measure: true, ticks, .. } if ticks == [8316, 8317]
+    ));
+    for command in ["fight-study", "motion-batch", "motion"] {
+        for bad in [
+            "current",
+            "build-1",
+            "build-1-2-3",
+            "build-+1-2",
+            "../build-1-2",
+            r"build-1-2\other",
+        ] {
+            assert!(parse(command, &["--prepared", bad]).is_err());
+        }
+        assert!(parse(command, &["--prepared", tag, "--prepared", tag]).is_err());
+    }
+}
+
+#[test]
+fn fight_study_clocks_are_mutually_exclusive_even_at_zero_lead() {
+    let parse = |extra: &[&str]| {
+        Args::try_parse_from(
+            ["replaylab", "fight-study", "123", "output"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+    };
+    assert!(matches!(
+        parse(&[]).unwrap().command,
+        Action::FightStudy {
+            prepared: None,
+            lead_ticks: 0,
+            align_poses: false,
+            with_bystanders: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse(&["--lead-ticks", "128"]).unwrap().command,
+        Action::FightStudy {
+            lead_ticks: 128,
+            align_poses: false,
+            with_bystanders: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse(&["--align-poses"]).unwrap().command,
+        Action::FightStudy {
+            align_poses: true,
+            with_bystanders: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse(&["--with-bystanders", "--align-poses"])
+            .unwrap()
+            .command,
+        Action::FightStudy {
+            align_poses: true,
+            with_bystanders: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        parse(&["--with-bystanders"]).err().unwrap().kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+    assert!(parse(&["--check-breakables"]).is_err());
+    assert!(parse(&["--check-breakables", "--align-poses"]).is_err());
+    assert!(parse(&["--check-breakables", "--align-poses", "--with-bystanders"]).is_ok());
+    assert!(parse(&["--verify-repeats"]).is_err());
+    assert!(parse(&["--verify-repeats", "--align-poses"]).is_err());
+    assert!(parse(&["--verify-repeats", "--with-bystanders"]).is_err());
+    assert!(matches!(
+        parse(&["--verify-repeats", "--align-poses", "--with-bystanders"])
+            .unwrap()
+            .command,
+        Action::FightStudy {
+            verify_repeats: true,
+            ..
+        }
+    ));
+    for lead in ["0", "1", "128"] {
+        assert_eq!(
+            parse(&["--align-poses", "--with-bystanders", "--lead-ticks", lead])
+                .err()
+                .unwrap()
+                .kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+        assert!(parse(&["--lead-ticks", lead, "--with-bystanders"]).is_err());
+    }
+    assert_eq!(
+        parse(&["--align-poses", "--lead-ticks", "0"])
+            .err()
+            .unwrap()
+            .kind(),
+        clap::error::ErrorKind::ArgumentConflict
+    );
+    assert!(parse(&["--lead-ticks", "129"]).is_err());
+}
+
 fn main() -> Result<()> {
     let cmd = Args::parse().command;
     let dir = home()?;
@@ -252,8 +677,20 @@ fn main() -> Result<()> {
             mask,
         } => rig::inspect(&dir, &id, clip.as_deref().zip(seconds), mask.as_deref())?,
         Action::Actors => rig::run(&dir)?,
-        Action::MotionBatch { plan, out, measure } => {
-            pose::report(&dir, read(&plan)?, &out, measure)?
+        Action::MotionBatch {
+            plan,
+            out,
+            measure,
+            prepared,
+            check_breakables,
+            verify_idle,
+            check_frustum,
+        } => {
+            let mut request: pose::Request = read(&plan)?;
+            request.check_breakables |= check_breakables;
+            request.verify_idle = verify_idle;
+            request.check_frustum = check_frustum;
+            pose::report(&dir, request, &out, measure, prepared)?;
         }
         Action::Motion {
             match_id,
@@ -262,11 +699,19 @@ fn main() -> Result<()> {
             out,
             ticks,
             measure,
+            prepared,
         } => pose::report(
             &dir,
             pose::Request {
+                frame: viewport::StudyFrame::Inset,
                 match_id,
+                neutral_pose_lag: None,
+                verify_repeats: false,
+                verify_idle: false,
+                check_frustum: false,
                 cameras: vec![],
+                map_sightlines: false,
+                check_breakables: false,
                 actors: vec![replay::motion::Selection {
                     entity,
                     serial,
@@ -275,6 +720,7 @@ fn main() -> Result<()> {
             },
             &out,
             measure,
+            prepared,
         )?,
         Action::Content { verify } => content::run(&dir, verify)?,
         Action::Screen(a) => screen::run(a)?,
@@ -282,6 +728,11 @@ fn main() -> Result<()> {
         Action::Next(a) => sequence::next(a)?,
         Action::Collect(a) => collect::run(&dir, a)?,
         Action::Fetch(a) => fetch::run(&dir, a)?,
+        Action::ImportReplay {
+            file,
+            budget_gib,
+            prepared,
+        } => fetch::import_replay(&dir, &file, budget_gib, prepared)?,
         Action::Index {
             input,
             out,
@@ -373,13 +824,100 @@ fn main() -> Result<()> {
         Action::Similar(a) => quality::similar::run(a)?,
         Action::Capture(c) => capture::capture(c)?,
         Action::Readout(a) => readout::run(a)?,
-        Action::VerifyFrames(a) => proof::run(a)?,
+        Action::VerifyFrames(a) => proof::run(&dir, a)?,
         Action::Ingest(i) => ingest::run(i)?,
         Action::Filter { classes, exclude } => println!(
             "{}",
             serde_json::to_string(&dataset::filter(&classes, &exclude)?)?
         ),
-        Action::Combat { match_id, out } => replay::combat::run(&dir, match_id, &out)?,
+        Action::Combat {
+            match_id,
+            out,
+            prepared,
+        } => replay::combat::run(&dir, match_id, &out, prepared)?,
+        Action::FightReview { study, out } => plan::fights::review::run(&study, &out)?,
+        Action::ViewAudit { motion, out, study } => {
+            plan::fights::review::audit::run(&motion, &out, study.as_deref())?
+        }
+        Action::EngineBatch(batch) => batch.run(&dir)?,
+        Action::EngineRender(options) => options.run(&dir)?,
+        Action::ClientReview {
+            capture,
+            out,
+            practice,
+            prepared,
+        } => client_pairs::prepare(&dir, &capture, &out, practice.as_deref(), prepared)?,
+        Action::ClientPairs {
+            review,
+            out,
+            preview,
+            prepared,
+        } => client_pairs::export(&dir, &review, &out, preview, prepared)?,
+        Action::EnginePairs {
+            review,
+            out,
+            preview,
+            require_confirmation,
+        } => engine_pairs::run(&dir, &review, &out, preview, require_confirmation)?,
+        Action::World { out, prepared } => {
+            let study = install::Study::open(&dir, prepared)?;
+            world::write(&study, &out)?;
+            println!(
+                "{}",
+                serde_json::json!({"world":out,"client":study.source.client})
+            );
+        }
+        Action::FightQueue(options) => options.run()?,
+        Action::OfflinePlan {
+            match_id,
+            out,
+            prepared,
+            per_zone,
+            encounters,
+        } => {
+            use plan::fights::{Clock, Participants, StudyMode};
+            plan::fights::study(
+                &dir,
+                match_id,
+                &out,
+                Clock::Aligned(Participants::PairAndEligibleBystanders),
+                prepared,
+                StudyMode::Offline {
+                    per_zone,
+                    encounters,
+                },
+            )?;
+        }
+        Action::FightStudy {
+            match_id,
+            out,
+            prepared,
+            lead_ticks,
+            align_poses,
+            with_bystanders,
+            verify_repeats,
+            check_breakables,
+        } => {
+            use plan::fights::{Clock, Participants};
+            let clock = if with_bystanders {
+                Clock::Aligned(Participants::PairAndEligibleBystanders)
+            } else if align_poses {
+                Clock::Aligned(Participants::Pair)
+            } else {
+                Clock::Fixed(lead_ticks)
+            };
+            plan::fights::study(
+                &dir,
+                match_id,
+                &out,
+                clock,
+                prepared,
+                plan::fights::StudyMode::Standard {
+                    verify_repeats,
+                    check_breakables,
+                },
+            )?;
+        }
         Action::Fights {
             index,
             pairs,
@@ -400,8 +938,11 @@ fn main() -> Result<()> {
                 )
             },
         )?,
-        Action::Doctor => {
+        Action::Doctor { engine } => {
             let (g, s) = install::identity()?;
+            if engine {
+                return engine::doctor(&g, &s);
+            }
             println!(
                 "Game {}\nCache {}\nExtractor {}\n{}",
                 g.display(),
@@ -428,4 +969,39 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn offline_plan_requires_an_explicit_match_and_bounded_zone_budget() {
+    let parse = |args: &[&str]| {
+        Args::try_parse_from(
+            ["replaylab", "offline-plan", "44", "out"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    assert!(matches!(
+        parse(&[]).unwrap().command,
+        Action::OfflinePlan {
+            per_zone: 1,
+            prepared: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse(&["--prepared", "build-77-1", "--per-zone", "32"])
+            .unwrap()
+            .command,
+        Action::OfflinePlan {
+            per_zone: 32,
+            prepared: Some(_),
+            ..
+        }
+    ));
+    assert!(parse(&["--encounters", "all"]).is_ok());
+    assert!(parse(&["--encounters", "bosses"]).is_err());
+    assert!(parse(&["--per-zone", "0"]).is_err());
+    assert!(parse(&["--per-zone", "33"]).is_err());
+    assert!(parse(&["--prepared", "current"]).is_err());
+    assert!(parse(&["--pause-after", "2"]).is_err());
 }

@@ -220,9 +220,22 @@ fn expand_order(names: &Map<String, String>, mut order: Vec<String>) -> Result<V
     order.extend(missing);
     Ok(order)
 }
+fn target_order() -> Result<Vec<String>> {
+    Ok(serde_json::from_slice(include_bytes!(
+        "target_order_v1.json"
+    ))?)
+}
 impl Roster {
     pub fn pin(&mut self, home: &Path, seed: Option<&Path>) -> Result<()> {
-        self.pin_scope(home, seed, "hero", vec![])
+        let initial = if seed.is_none() {
+            target_order()?
+                .into_iter()
+                .filter(|k| k.starts_with("hero_") && self.names.contains_key(k))
+                .collect()
+        } else {
+            vec![]
+        };
+        self.pin_scope(home, seed, "hero", initial)
     }
     pub fn units(&mut self, home: &Path, catalog: &npc::Catalog) -> Result<()> {
         ensure!(
@@ -243,7 +256,18 @@ impl Roster {
         self.names.retain(|k, _| npc::target(k));
         self.order.retain(|k| npc::target(k));
         self.added.retain(|k| npc::target(k));
-        self.pin_scope(home, None, "small-target-v1", self.order.clone())
+        let initial = target_order()?
+            .into_iter()
+            .filter(|k| self.names.contains_key(k))
+            .collect();
+        self.pin_scope(home, None, "small-target-v1", initial)
+    }
+    pub(crate) fn check_target_ids(&self) -> Result<()> {
+        ensure!(
+            self.order.starts_with(&target_order()?),
+            "Training class IDs differ from ReplayLab v1. Keep this class file with its original dataset and use a separate data folder."
+        );
+        Ok(())
     }
     fn pin_scope(
         &mut self,
@@ -336,5 +360,66 @@ fn separate_training_order_survives_additions() -> Result<()> {
     next.pin_targets(dir.path())?;
     assert_eq!(next.order, ["hero_2", "neutral_plant", "hero_3"]);
     assert!(!dir.path().join("visual-unit-v2-class-order.json").exists());
+    Ok(())
+}
+
+#[test]
+fn fresh_release_keeps_earlier_yolo_numbers_even_when_hero_ids_arrive_out_of_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let baseline = target_order()?;
+    assert_eq!(baseline.len(), 63);
+    assert_eq!(&baseline[41..44], &["hero_87", "hero_88", "hero_86"]);
+    let mut r = Roster {
+        names: baseline
+            .iter()
+            .rev()
+            .map(|k| (k.clone(), k.clone()))
+            .collect(),
+        client: 1,
+        build: 1,
+        added: vec![],
+        order: vec![],
+    };
+    r.names.insert("hero_5".into(), "Future".into());
+    r.pin_targets(dir.path())?;
+    r.check_target_ids()?;
+    assert_eq!(r.order.len(), baseline.len() + 1);
+    assert_eq!(r.order.last().unwrap(), "hero_5");
+    let file = dir.path().join("small-target-v1-class-order.json");
+    let mut legacy = r.order.clone();
+    legacy.swap(41, 43);
+    write(&file, &legacy)?;
+    let bytes = fs::read(&file)?;
+    r.pin_targets(dir.path())?;
+    assert!(r.check_target_ids().is_err());
+    assert_eq!(bytes, fs::read(file)?);
+    let next = tempfile::tempdir()?;
+    r.names.remove("hero_88");
+    r.pin_targets(next.path())?;
+    assert!(r.check_target_ids().is_err());
+    Ok(())
+}
+
+#[test]
+fn clean_hero_order_and_explicit_experiment_have_separate_defaults() -> Result<()> {
+    let ordinary = tempfile::tempdir()?;
+    let custom = tempfile::tempdir()?;
+    let mut r = Roster {
+        names: ["hero_86", "hero_87", "hero_88"]
+            .map(|k| (k.into(), k.into()))
+            .into(),
+        client: 1,
+        build: 1,
+        added: vec![],
+        order: vec![],
+    };
+    r.pin(ordinary.path(), None)?;
+    assert_eq!(r.order, ["hero_87", "hero_88", "hero_86"]);
+    let seed = custom.path().join("order.json");
+    write(&seed, &["hero_86", "hero_88", "hero_87"])?;
+    r.pin(custom.path(), Some(&seed))?;
+    assert_eq!(r.order, ["hero_86", "hero_88", "hero_87"]);
+    r.pin(custom.path(), None)?;
+    assert_eq!(r.order, ["hero_86", "hero_88", "hero_87"]);
     Ok(())
 }

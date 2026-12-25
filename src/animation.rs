@@ -1,8 +1,9 @@
-use crate::install;
+use crate::{install, keyframes::Keyframes};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
-use std::io::{BufRead, BufReader};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -16,6 +17,40 @@ pub(crate) struct Clip {
     pub secondary: bool,
     pub float_channels: bool,
     pub model_space: bool,
+    #[serde(default)]
+    pub tracks: Option<TrackRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum TrackRecord {
+    Packed {
+        offset: u64,
+        bytes: u64,
+        bones: usize,
+    },
+    Unavailable(String),
+}
+
+impl TrackRecord {
+    pub fn read(&self, file: &mut File, frames: u32) -> Result<Keyframes> {
+        let Self::Packed {
+            offset,
+            bytes,
+            bones,
+        } = *self
+        else {
+            anyhow::bail!("No packed keyframes")
+        };
+        let mut data = Vec::new();
+        file.seek(SeekFrom::Start(offset))?;
+        ensure!(
+            file.take(bytes).read_to_end(&mut data)? as u64 == bytes,
+            "Truncated track record"
+        );
+        let keys = Keyframes::decode(&data, frames)?;
+        ensure!(keys.len() == bones, "Recorded track count changed");
+        Ok(keys)
+    }
 }
 
 fn assign<T>(value: &mut Option<T>, v: T) -> Result<()> {
@@ -26,6 +61,7 @@ fn assign<T>(value: &mut Option<T>, v: T) -> Result<()> {
 #[derive(Default)]
 struct Fields {
     name: String,
+    raw: String,
     skeleton: Option<String>,
     frames: Option<u32>,
     seconds: Option<f32>,
@@ -64,19 +100,44 @@ impl Fields {
             _ => Ok(()),
         }
     }
-    fn finish(self, clips: &mut Map<String, Clip>) -> Result<()> {
+    fn finish(
+        self,
+        clips: &mut Map<String, Clip>,
+        packed: &mut impl Write,
+        offset: &mut u64,
+    ) -> Result<()> {
         if self.name.is_empty() {
             return Ok(());
         }
+        let frames = self.frames.context("Missing frame count")?;
+        ensure!(frames > 0, "Invalid number of frames");
+        let tracks = match Keyframes::parse(&self.raw, frames) {
+            Ok(data) => {
+                let packed_record = data.encode()?;
+                let bytes = packed_record.len() as u64;
+                let record = TrackRecord::Packed {
+                    offset: *offset,
+                    bytes,
+                    bones: data.len(),
+                };
+                packed.write_all(&packed_record)?;
+                *offset = offset
+                    .checked_add(bytes)
+                    .context("Track catalog too large")?;
+                record
+            }
+            Err(error) => TrackRecord::Unavailable(error.to_string().chars().take(180).collect()),
+        };
         let clip = Clip {
             skeleton: self.skeleton.context("Missing clip skeleton")?,
-            frames: self.frames.context("Missing frame count")?,
+            frames,
             seconds: self.seconds.context("Missing clip duration")?,
             additive: self.additive.context("Unknown additive flag")?,
             events: self.events.context("Unknown clip events")?,
             secondary: self.secondary.context("Unknown secondary tracks")?,
             float_channels: self.float_channels.context("Unknown float channels")?,
             model_space: self.model_space.context("Unknown sampling chain")?,
+            tracks: Some(tracks),
         };
         ensure!(
             clip.frames != 0 && clip.seconds.is_finite() && clip.seconds >= 0.0,
@@ -90,8 +151,13 @@ impl Fields {
         Ok(())
     }
 }
-fn read_clips(mut stream: impl BufRead, expected: &Set<String>) -> Result<Map<String, Clip>> {
+fn read_clips(
+    mut stream: impl BufRead,
+    expected: &Set<String>,
+    mut packed: impl Write,
+) -> Result<Map<String, Clip>> {
     let mut line = String::new();
+    let mut offset = 0;
     let mut fields = Fields::default();
     let mut clips = Map::new();
     loop {
@@ -101,7 +167,7 @@ fn read_clips(mut stream: impl BufRead, expected: &Set<String>) -> Result<Map<St
         }
         let text = line.trim_start_matches('\u{feff}').trim_end();
         if text.starts_with('[') {
-            fields.finish(&mut clips)?;
+            fields.finish(&mut clips, &mut packed, &mut offset)?;
             let p = format!("[{}/{}] ", clips.len() + 1, expected.len());
             let name = text
                 .strip_prefix(&p)
@@ -112,11 +178,15 @@ fn read_clips(mut stream: impl BufRead, expected: &Set<String>) -> Result<Map<St
                 name: name.into(),
                 ..Default::default()
             };
-        } else if text.starts_with("\tm_") {
-            fields.push(text)?;
+        } else {
+            if text.starts_with("\tm_") {
+                fields.push(text)?;
+            }
+            fields.raw.push_str(&line);
         }
     }
-    fields.finish(&mut clips)?;
+    fields.finish(&mut clips, &mut packed, &mut offset)?;
+    packed.flush()?;
     ensure!(
         !clips.is_empty() && clips.len() == expected.len(),
         "Incomplete animation clip inventory"
@@ -130,7 +200,7 @@ pub(crate) struct Skeleton {
     pub names: Vec<String>,
     pub masks: Vec<Mask>,
     pub has_secondary: bool,
-    parents: Vec<i32>,
+    pub parents: Vec<i32>,
     local: Vec<[f32; 8]>,
     world: Vec<[f32; 8]>,
     coarse: usize,
@@ -138,12 +208,27 @@ pub(crate) struct Skeleton {
     game_bones: Vec<usize>,
 }
 
+impl Skeleton {
+    pub fn reference(&self, name: &str) -> Option<[f32; 8]> {
+        let mut hits = self
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.eq_ignore_ascii_case(name));
+        let (i, _) = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        self.world.get(i).copied()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Mask {
     pub name: String,
     skeleton: String,
-    bones: Vec<String>,
-    weights: Vec<f32>,
+    pub(crate) bones: Vec<String>,
+    pub(crate) weights: Vec<f32>,
 }
 
 fn field<'a>(body: &'a str, indent: &str, key: &str) -> Result<&'a str> {
@@ -296,7 +381,12 @@ impl Animation {
     pub(crate) fn bones(&self) -> usize {
         self.skeletons.values().map(|s| s.names.len()).sum()
     }
-    pub(crate) fn load(game: &Path, clips: &Set<String>, rigs: &Set<String>) -> Result<Self> {
+    pub(crate) fn load(
+        game: &Path,
+        clips: &Set<String>,
+        rigs: &Set<String>,
+        packed: &Path,
+    ) -> Result<Self> {
         let tool = install::vrf()?;
         let dump = |ext: &str| {
             let mut cmd = Command::new(&tool);
@@ -314,9 +404,10 @@ impl Animation {
             String::from_utf8_lossy(&raw.stderr)
         );
         let skeletons = skeletons(std::str::from_utf8(&raw.stdout)?, rigs)?;
+        let writer = BufWriter::new(File::create_new(packed)?);
         let mut job = dump("vnmclip_c").stdout(Stdio::piped()).spawn()?;
         let source = job.stdout.take().context("Missing clip data")?;
-        let result = read_clips(BufReader::new(source), clips);
+        let result = read_clips(BufReader::new(source), clips, writer);
         let status = job.wait()?;
         let clips = result?;
         ensure!(status.success(), "Could not read clip metadata");
@@ -336,7 +427,11 @@ mod tests {
     #[test]
     fn checks_flags_names_clock_and_frame_count() -> Result<()> {
         let expected = Set::from(["run.vnmclip".to_owned()]);
-        let clips = read_clips(CLIP.as_bytes(), &expected)?;
+        let clips = read_clips(CLIP.as_bytes(), &expected, std::io::sink())?;
+        assert!(matches!(
+            clips["run.vnmclip"].tracks,
+            Some(TrackRecord::Unavailable(_))
+        ));
         assert!(clips["run.vnmclip"].additive);
         assert_eq!(clips["run.vnmclip"].frames, 2);
         for (a, b) in [
@@ -346,7 +441,7 @@ mod tests {
             ("m_bIsAdditive", "m_other"),
             ("1/1", "1/2"),
         ] {
-            assert!(read_clips(CLIP.replace(a, b).as_bytes(), &expected).is_err());
+            assert!(read_clips(CLIP.replace(a, b).as_bytes(), &expected, std::io::sink()).is_err());
         }
         Ok(())
     }

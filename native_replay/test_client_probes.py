@@ -1,0 +1,252 @@
+import hashlib
+import json
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+from unittest.mock import patch
+
+from engine_host import sha
+
+from client_instances import Instance, measurement_layout
+from client_probes import FIRST, STRIDE, Measurements, delta, omissions, verify_probe
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class Groups(unittest.TestCase):
+    def test_complements_cover_each_actor_once_per_bit(self):
+        for count in (1, 2, 3, 7, 12, 127, 128, 131, 256, 1024):
+            groups = list(omissions(count))
+            all_ids = list(range(1, count + 1))
+            self.assertEqual(groups[0], [])
+            self.assertEqual(groups[1], all_ids)
+            self.assertEqual(groups[-2:], [all_ids, []])
+            for yes, no in zip(groups[2:-2:2], groups[3:-2:2], strict=True):
+                self.assertEqual(sorted(yes + no), all_ids)
+            for i in all_ids:
+                self.assertEqual(
+                    i, sum(1 << n for n, yes in enumerate(groups[2:-2:2]) if i in yes)
+                )
+
+    def test_empty_or_oversize_cast_stops(self):
+        for n in (0, -1, 1025):
+            with self.assertRaises(ValueError):
+                list(omissions(n))
+
+    def test_delta_preserves_stencil_bytes_and_leading_zeroes(self):
+        a, b = b"\x04\x43\x12\x06\0\0\0\0", b"\x06\x43\x12\0\0\0\0\0"
+        self.assertEqual(delta(a, delta(a, b)), b)
+        with self.assertRaises(ValueError):
+            delta(a, b[:-1])
+
+    def test_exact_recording_and_playback_libraries_select_one_measurement(self):
+        variants = json.loads(
+            Path(__file__).with_name("client_modules.json").read_bytes()
+        )["variants"]
+        seen = set()
+        for v in variants:
+            if "measurement" not in v:
+                continue
+            seen.add(v["hashes"]["client"])
+            with patch("client_instances.installed_variant", return_value=v["hashes"]):
+                layout = measurement_layout(None)
+                self.assertEqual(
+                    layout._asdict(),
+                    {k: int(rva, 16) for k, rva in v["measurement"].items()},
+                )
+            mixed = v["hashes"] | {"server": "0" * 64}
+            with (
+                patch("client_instances.installed_variant", return_value=mixed),
+                self.assertRaisesRegex(ValueError, "verified client layout"),
+            ):
+                measurement_layout(None)
+        self.assertGreaterEqual(len(seen), 2)
+
+    def test_incomplete_measurement_fails_before_client_start(self):
+        variant = json.loads(
+            Path(__file__).with_name("client_modules.json").read_bytes()
+        )["variants"][0]
+        variant["measurement"] = {"enable_rendering": "0x1234"}
+        with (
+            patch("client_instances.installed_variant", return_value=variant["hashes"]),
+            patch("client_instances.module_catalog", return_value=({}, {}, [variant])),
+            self.assertRaisesRegex(ValueError, "symbol names"),
+        ):
+            measurement_layout(None)
+
+    def test_older_playback_profile_cannot_measure_by_accident(self):
+        variants = json.loads(
+            Path(__file__).with_name("client_modules.json").read_bytes()
+        )["variants"]
+        unverified = next(
+            v for v in variants if v["hashes"]["client"].startswith("a90c0374")
+        )
+        with (
+            patch(
+                "client_instances.installed_variant", return_value=unverified["hashes"]
+            ),
+            self.assertRaisesRegex(ValueError, "depth layout"),
+        ):
+            measurement_layout(None)
+
+
+class Evidence(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        folder = self.directory / "depth"
+        folder.mkdir()
+        primary = b"\x05\0\0\x06\x09\0\0\x06"
+        self.rows = []
+        for i, removed in enumerate(omissions(2)):
+            raw = bytes(
+                [0 if 1 in removed else 5, 0, 0, 6, 0 if 2 in removed else 9, 0, 0, 6]
+            )
+            blob = zlib.compress(raw if i == 0 else delta(primary, raw), 1)
+            (folder / f"{i}.z").write_bytes(blob)
+            self.rows.append(
+                {
+                    "step": FIRST + i * STRIDE,
+                    "removed": removed,
+                    "z_sha256": digest(blob),
+                    "d24s8_sha256": digest(raw),
+                }
+            )
+
+    def verify(self, checks=198, schema=2):
+        proof = self.directory / "visibility.json"
+        proof.write_text(
+            json.dumps(
+                {
+                    "schema": schema,
+                    "actors": [{"drawable": True}] * 2,
+                    "passes": self.rows,
+                }
+            )
+        )
+        verify_probe(
+            self.directory,
+            {
+                "visibility_sha256": sha(proof),
+                "endpoint_checks": checks,
+                "width": 2,
+                "height": 1,
+            },
+        )
+
+    def test_primary_draw_waits_for_client_and_requires_the_entire_interval(self):
+        self.assertEqual(self.rows[0]["step"], 40)
+        self.verify()
+        with self.assertRaises(ValueError):
+            self.verify(197)
+        with self.assertRaises(ValueError):
+            self.verify(199)
+        with self.assertRaises(ValueError):
+            self.verify(schema=1)
+        for row in self.rows:
+            row["step"] -= 24
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_all_bytes_and_both_phases_are_checked(self):
+        self.verify()
+        with self.assertRaises(ValueError):
+            self.verify(22)
+        self.rows[1]["step"] += 1
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.rows[1]["step"] -= 1
+        self.rows[2]["removed"] = [2]
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_resealed_but_oversized_trailing_or_wrong_depth_is_rejected(self):
+        for packet in (
+            zlib.compress(bytes(16)),
+            zlib.compress(bytes(8)) + b"extra",
+            zlib.compress(bytes(8)),
+        ):
+            (self.directory / "depth" / "1.z").write_bytes(packet)
+            self.rows[1]["z_sha256"] = digest(packet)
+            with self.assertRaises(ValueError):
+                self.verify()
+
+    def test_repeated_controls_must_match_depth_even_with_new_digests(self):
+        for index in (6, 7):
+            path = self.directory / "depth" / f"{index}.z"
+            data = zlib.decompress(path.read_bytes())
+            base = zlib.decompress((path.parent / "0.z").read_bytes())
+            for byte in (3, 0):
+                changed = bytearray(data)
+                changed[byte] ^= 1
+                blob = zlib.compress(changed)
+                path.write_bytes(blob)
+                self.rows[index].update(
+                    z_sha256=digest(blob), d24s8_sha256=digest(delta(base, changed))
+                )
+                if byte == 3:
+                    self.verify()
+                else:
+                    with self.assertRaisesRegex(ValueError, "depth did not repeat"):
+                        self.verify()
+            blob = zlib.compress(data)
+            path.write_bytes(blob)
+            self.rows[index].update(
+                z_sha256=digest(blob), d24s8_sha256=digest(delta(base, data))
+            )
+
+    def test_missing_and_extra_pass_stop(self):
+        f = self.directory / "depth" / "1.z"
+        f.rename(f.with_suffix(".missing"))
+        with self.assertRaises(ValueError):
+            self.verify()
+
+
+class Draw(unittest.TestCase):
+    @patch("client_probes.measurement_layout", return_value=object())
+    @patch("client_probes.read_depth", return_value=b"\x01\0\0\x06")
+    @patch("client_probes.show")
+    @patch("client_probes.cast")
+    def test_restoration_and_clock_identity_are_mandatory(
+        self, cast, show, read, layout
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            cast.return_value = [
+                Instance(
+                    42,
+                    123,
+                    "CCitadelPlayerPawn",
+                    2,
+                    6,
+                    None,
+                    "a.vmdl",
+                    (1.0, 2.0, 3.0),
+                    True,
+                )
+            ]
+            p = type("Player", (), {"runtime": None})()
+            measure = Measurements(None, Path(tmp))
+            measure.begin(p, FIRST)
+            measure.measure(p, FIRST, {"tick": 100})
+            self.assertEqual(measure.hidden, [])
+            step = FIRST + STRIDE
+            measure.begin(p, step)
+            self.assertTrue(measure.hidden)
+            with self.assertRaises(ValueError):
+                measure.measure(p, step, {"tick": 100})
+            measure.restore(p)
+            self.assertEqual(
+                [x.args[-1] for x in show.call_args_list if x.args[1]], [False, True]
+            )
+            with self.assertRaises(ValueError):
+                measure.measure(p, step, {"tick": 101})
+            with self.assertRaises(ValueError):
+                measure.report()
+
+
+if __name__ == "__main__":
+    unittest.main()
