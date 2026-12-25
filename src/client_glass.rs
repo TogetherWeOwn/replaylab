@@ -8,12 +8,15 @@ use anyhow::{Result, ensure};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 type Point = (u32, u32);
 type Region = BTreeSet<Point>;
+
+const WEAK: u32 = 377425891;
+const NORMAL: u32 = 1747206880;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +37,7 @@ fn specimen(a: &Actor) -> bool {
     a.drawable
         && a.kind == "CNPC_TrooperNeutral"
         && a.team == 4
-        && a.token == Some(377425891)
+        && matches!(a.token, Some(WEAK | NORMAL))
         && a.model.as_deref() == Some("models/npc_units/neutral_specimens/neutral_specimen_01.vmdl")
 }
 
@@ -133,25 +136,41 @@ fn track(
     Ok(tracked)
 }
 
-fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask, opaque_pixels: u64) -> Result<Region> {
+struct Measurement {
+    surfaces: Vec<Region>,
+    all_attached: bool,
+}
+
+fn measure(
+    tracked: Region,
+    patch: &ColorPatch,
+    ids: &Mask,
+    opaque_pixels: u64,
+) -> Result<Measurement> {
     let pad = ids.width() / 320;
     let minimum = (pad * pad) as usize;
     let surfaces = components(tracked, minimum);
     let mut core = Region::new();
-    let mut contact = Region::new();
-    for &(x, y) in surfaces.iter().flatten() {
-        for (u, v) in neighbours((x, y)) {
-            if let Some(pixel) = ids.get_pixel_checked(u, v).filter(|pixel| pixel[0] != 0) {
-                ensure!(pixel[0] == patch.entity, "Glass touches another actor");
-                contact.insert((u, v));
+    let mut contacts = Region::new();
+    let mut all_attached = true;
+    for surface in &surfaces {
+        let mut contact = Region::new();
+        for &(x, y) in surface {
+            for (u, v) in neighbours((x, y)) {
+                if let Some(pixel) = ids.get_pixel_checked(u, v).filter(|pixel| pixel[0] != 0) {
+                    ensure!(pixel[0] == patch.entity, "Glass touches another actor");
+                    contact.insert((u, v));
+                }
+            }
+            let clear = (y.saturating_sub(pad - 1)..(y + pad).min(ids.height())).all(|v| {
+                (x.saturating_sub(pad - 1)..(x + pad).min(ids.width())).all(|u| ids[(u, v)][0] == 0)
+            });
+            if clear {
+                core.insert((x, y));
             }
         }
-        let clear = (y.saturating_sub(pad - 1)..(y + pad).min(ids.height())).all(|v| {
-            (x.saturating_sub(pad - 1)..(x + pad).min(ids.width())).all(|u| ids[(u, v)][0] == 0)
-        });
-        if clear {
-            core.insert((x, y));
-        }
+        all_attached &= contact.len() >= pad as usize;
+        contacts.extend(contact);
     }
     let mut pixels = 0;
     let mut bounds = [ids.width(), ids.height(), 0, 0];
@@ -169,17 +188,13 @@ fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask, opaque_pixels: u64) 
         "Glass did not reproduce the measured color patch"
     );
     ensure!(
-        opaque_pixels >= u64::from(pad),
-        UnusableView(format!(
-            "Specimen {} has too few visible pixels to verify glass",
-            patch.entity
-        ))
+        opaque_pixels < u64::from(pad) || contacts.len() >= pad as usize,
+        "Detached glass"
     );
-    ensure!(contact.len() >= pad as usize, "Detached glass");
-    let [surface]: [Region; 1] = surfaces
-        .try_into()
-        .map_err(|_| UnusableView(format!("Specimen {} has disconnected glass", patch.entity)))?;
-    Ok(surface)
+    Ok(Measurement {
+        surfaces,
+        all_attached,
+    })
 }
 
 pub(crate) fn restore(
@@ -201,7 +216,7 @@ pub(crate) fn restore(
         return Ok(vec![]);
     }
     let active: Vec<_> = proof.actors.iter().filter(|a| a.drawable).collect();
-    let expected: Vec<_> = proof
+    let mut expected: Vec<_> = proof
         .color_patches
         .as_deref()
         .unwrap_or_default()
@@ -210,17 +225,23 @@ pub(crate) fn restore(
             active
                 .iter()
                 .position(|a| a.entity == patch.entity && specimen(a))
-                .map(|i| (patch, (i + 1) as u16))
+                .map(|i| (patch, i))
         })
         .collect();
+    if expected.len() != samples.len() {
+        expected.retain(|&(_, i)| active[i].token == Some(WEAK));
+    }
     ensure!(
         expected.len() == samples.len(),
         "Unmatched Specimen evidence"
     );
-    let mut regions = Vec::with_capacity(samples.len());
-    for (sample, (patch, ordinal)) in samples.iter().zip(expected) {
+    let opaque = dataset::bounds(ids);
+    let mut measurements = Vec::with_capacity(samples.len());
+    let mut pending = BTreeMap::new();
+    for (sample, (patch, i)) in samples.iter().zip(expected) {
         let entity = patch.entity;
         ensure!(sample.entity == entity, "Mismatched glass actor");
+        let ordinal = (i + 1) as u16;
         let omitted: Vec<_> = proof
             .passes
             .iter()
@@ -234,36 +255,57 @@ pub(crate) fn restore(
             photo,
             ids,
         )?;
-        regions.push((patch, tracked));
+        let opaque_pixels = opaque.get(&entity).map_or(0, |&(_, n)| n);
+        let measurement = measure(tracked, patch, ids, opaque_pixels)?;
+        for &point in measurement.surfaces.iter().flatten() {
+            ensure!(
+                pending.insert(point, entity).is_none(),
+                "Overlapping glass samples"
+            );
+        }
+        measurements.push((patch, measurement));
     }
 
-    let opaque = dataset::bounds(ids);
     let mut additions = Vec::new();
-    let mut pending = Vec::new();
-    for (patch, tracked) in regions {
+    for (patch, measurement) in measurements {
         let entity = patch.entity;
         let &(opaque_bbox, opaque_pixels) = opaque.get(&entity).ok_or_else(|| {
             UnusableView(format!("Specimen {entity} has color but no visible body"))
         })?;
-        let surface = measure(tracked, patch, ids, opaque_pixels)?;
+        ensure!(
+            opaque_pixels >= u64::from(ids.width() / 320),
+            UnusableView(format!(
+                "Specimen {entity} has too few visible pixels to verify glass"
+            ))
+        );
         let [left, top, right, bottom] = opaque_bbox;
         let [l, t, r, b] = patch.bbox;
-        ensure!(
-            l < right && r > left && b > top && t < bottom && b - top <= (bottom - top) / 2,
-            "Glass is outside the upper body of its Specimen"
-        );
+        let upper = l < right && r > left && b > top && t < bottom && b - top <= (bottom - top) / 2;
+        if measurement.surfaces.len() > 1 {
+            let rims = measurement
+                .surfaces
+                .iter()
+                .filter(|surface| {
+                    surface
+                        .iter()
+                        .any(|&(x, y)| x < left || x >= right || y < top || y >= bottom)
+                })
+                .count();
+            ensure!(
+                upper && measurement.all_attached && rims == 1,
+                UnusableView(format!("Specimen {entity} has disconnected glass"))
+            );
+        } else {
+            ensure!(upper, "Glass is outside the upper body of its Specimen");
+        }
         additions.push(Addition {
             entity,
             opaque_bbox,
-            added_pixels: surface.len(),
+            added_pixels: measurement.surfaces.iter().map(Region::len).sum(),
         });
-        pending.push((entity, surface));
     }
-    for (entity, surface) in pending {
-        for point in surface {
-            ensure!(ids[point][0] == 0, "Overlapping glass samples");
-            ids[point][0] = entity;
-        }
+    for (point, entity) in pending {
+        ids[point][0] = entity;
     }
     Ok(additions)
 }

@@ -64,7 +64,9 @@ The worker checks both client switches before and after each measurement and res
 
 On clients 6961 (Steam 27669078) and 6962 (Steam 27671643), a Neutral Specimen can have a bright glass rim above the body that writes depth. A capture with a qualifying patch on that exact model uses version 6 or the extended public schedule in versions 7 and 8. Keep each `glass-<entity>.rgba` beside `visibility.json`. It contains the original color rectangle in draw order, padded on all sides by one pixel at training size 320 and clipped to the native frame. The first rectangle comes from the unmarked image.
 
-Review and export both check the sample hashes, original pixels and actor identity. The measured color must reproduce the original patch count and bounds. A single connected surface must touch the Specimen's own depth pixels, avoid other actors and overlap the upper body. Only measured pixels join the instance mask. The training photo stays unchanged.
+ReplayLab records this extra evidence for the weak and normal Specimens. Earlier captures can contain only the weak variant's samples. If a normal sample appears, the review requires samples for every qualifying weak and normal Specimen in the original order.
+
+Review and export check the sample hashes, original pixels and actor identity. The measured color must reproduce the original patch count and bounds. Each region must touch the Specimen's own depth pixels and avoid other actors. A rim can extend the box when the color overlaps the upper body. If the color breaks into several regions, exactly one can extend the box. All other regions must sit inside the original depth box. Only measured pixels join the mask. The training photo stays unchanged.
 
 Inspect `study.glass` for the opaque box and added pixel count. Check that the new box includes the rim and excludes nearby lights, shadows and spectator effects. Use the same `confirmed_effects` rule for every flagged actor, including the Specimen. A different actor's unresolved effect still holds the whole frame. An older withheld review needs a new measurement.
 

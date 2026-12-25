@@ -5,16 +5,18 @@ from engine_host import require, sha
 
 SCHEMA = 6
 MODEL = "models/npc_units/neutral_specimens/neutral_specimen_01.vmdl"
+WEAK = 377425891
+NORMAL = 1747206880
 
 
-def windows(record, width, height):
+def windows(record, width, height, *, include_normal=True):
     eligible = {
         a["entity"]
         for a in record["actors"]
         if a["drawable"]
         and a["kind"] == "CNPC_TrooperNeutral"
         and a["team"] == 4
-        and a["token"] == 377425891
+        and (a["token"] == WEAK or (include_normal and a["token"] == NORMAL))
         and a["model"] == MODEL
     }
     pad = width // 320
@@ -57,7 +59,10 @@ def verify(folder, record, receipt):
         and glass,
         "Missing glass evidence or unsupported build",
     )
-    clips = windows(record, receipt["width"], receipt["height"])
+    width, height = receipt["width"], receipt["height"]
+    clips = list(windows(record, width, height))
+    if len(clips) != len(glass):
+        clips = windows(record, width, height, include_normal=False)
     expected = set()
     for sample, (entity, (x0, y0, x1, y1)) in zip(glass, clips, strict=True):
         path = folder / f"glass-{entity}.rgba"
