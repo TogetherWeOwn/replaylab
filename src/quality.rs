@@ -351,7 +351,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             !row.group.trim().is_empty()
                 && matches!(
                     row.evidence.as_str(),
-                    "reviewed" | "synthetic_mask" | "engine_mask"
+                    "reviewed" | "synthetic_mask" | "engine_mask" | "client_mask"
                 )
                 && matches!(row.size, 320 | 640),
             "Invalid audit metadata"
@@ -360,14 +360,25 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             !npcs || (!row.pooled && row.excluded_mask_ids.values().all(|v| v == "orb")),
             "Unsupported NPC exclusion"
         );
-        if row.evidence == "engine_mask" {
+        if matches!(row.evidence.as_str(), "engine_mask" | "client_mask") {
+            let matched = row.group.starts_with("match-");
+            let input = if row.evidence == "client_mask" {
+                let local = row.group.strip_prefix("practice-").is_some_and(|s| {
+                    s.len() == 64
+                        && s.bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                });
+                matches!(row.source_dimensions, [640, 360] | [1280, 720]) && (local || matched)
+            } else {
+                matched && row.source_dimensions == [2560, 1440]
+            };
             ensure!(
-                npcs && !row.objects.is_empty()
+                input
+                    && npcs
+                    && !row.objects.is_empty()
                     && row.view == "fly"
-                    && row.source_dimensions == [2560, 1440]
                     && row.hud_view == viewport::HudView::FullClear
-                    && row.excluded_mask_ids.is_empty()
-                    && row.group.starts_with("match-"),
+                    && row.excluded_mask_ids.is_empty(),
                 "Invalid engine mask evidence"
             );
         }
@@ -501,7 +512,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
         ensure!(
             row.hud_view == viewport::HudView::Unconfirmed
                 || (row.evidence == "reviewed" && row.view == "fly")
-                || (row.evidence == "engine_mask"
+                || (matches!(row.evidence.as_str(), "engine_mask" | "client_mask")
                     && row.view == "fly"
                     && row.hud_view == viewport::HudView::FullClear),
             "Unexpected HUD review"
@@ -570,7 +581,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
     let mut rows = Vec::new();
     let mut deficits = 0;
     let mut csv = String::from(
-        "id,class,display_name,split,instances,images,distinct_groups,small,medium,large,train_image_gap,train_group_gap,reviewed_images,reviewed_groups,reviewed_instances,synthetic_instances,source_amber,source_sapphire,source_neutral,source_unknown,reviewed_train_image_gap,reviewed_train_group_gap,clock_images,clock_groups,clock_instances,clock_train_image_gap,clock_train_group_gap,top_left,top_middle,top_right,middle_left,middle_center,middle_right,bottom_left,bottom_middle,bottom_right,touches_edge\n",
+        "id,class,display_name,split,instances,images,distinct_groups,small,medium,large,train_image_gap,train_group_gap,reviewed_images,reviewed_groups,reviewed_instances,synthetic_instances,source_amber,source_sapphire,source_neutral,source_unknown,reviewed_train_image_gap,reviewed_train_group_gap,clock_images,clock_groups,clock_instances,clock_train_image_gap,clock_train_group_gap,top_left,top_middle,top_right,middle_left,middle_center,middle_right,bottom_left,bottom_middle,bottom_right,touches_edge,client_instances\n",
     );
     for (i, (name, c)) in classes.iter().zip(&counts).enumerate() {
         ensure!(
@@ -628,7 +639,7 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
             let a = &c[split];
             writeln!(
                 csv,
-                "{i},{name},\"{}\",{split},{},{},{},{},{},{},{need},{groups},{},{},{},{},{},{},{},{},{need_real},{groups_real},{},{},{},{need_clock},{groups_clock},{},{},{},{},{},{},{},{},{},{}",
+                "{i},{name},\"{}\",{split},{},{},{},{},{},{},{need},{groups},{},{},{},{},{},{},{},{},{need_real},{groups_real},{},{},{},{need_clock},{groups_clock},{},{},{},{},{},{},{},{},{},{},{}",
                 titles[i].replace('"', "\"\""),
                 a.instances,
                 a.images,
@@ -663,7 +674,8 @@ fn scan(root: &Path, opt: &Options, create: bool) -> Result<serde_json::Value> {
                 a.center_grid[6],
                 a.center_grid[7],
                 a.center_grid[8],
-                a.touches_edge
+                a.touches_edge,
+                a.by_source.get("client_mask").copied().unwrap_or_default()
             )?;
         }
         rows.push(json!({"id":i,"class":name,"display_name":titles[i],"color_rgb":preview::color(name),"split":c,"instances":c.values().map(|x|x.instances).sum::<usize>(),"images":c.values().map(|x|x.images).sum::<usize>(),"flags":flags,"train_image_gap":need,"train_group_gap":groups,"reviewed_train_image_gap":need_real,"reviewed_train_group_gap":groups_real,"clock_train_image_gap":need_clock,"clock_train_group_gap":groups_clock}));

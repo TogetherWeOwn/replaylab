@@ -25,6 +25,7 @@ tempfile="3"
 ureq = "3.6"
 bzip2 = "0.6"
 ruzstd = "0.8"
+flate2 = "1"
 font8x8 = "0.3"
 windows-capture = "=2.0.1"
 windows-sys = { version = "0.61", features=["Win32_Foundation","Win32_System_Threading","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi"] }

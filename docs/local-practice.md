@@ -2,7 +2,7 @@
 
 Create a new replay with the installed Deadlock server, then render a spectator view through the installed client. This path needs no downloaded match, camera study, in-game command or custom model. The replay is the only scene input. The two processes also read the installed game files. A separate audit checks the client against the server.
 
-This is a Windows research command. It produces review images only. Keep the results private. The original replay header can contain a Steam display name and local path.
+This is a Windows research command. The default render produces a review image. Add `--measure` to save the depth evidence required for [paired training images](client-dataset.md). Keep the results private. The original replay header can contain a Steam display name and local path.
 
 ## Record
 
@@ -39,4 +39,4 @@ Choose a tick from 264 through one before the last packet. The console also prin
 
 The client opens a private byte-identical copy through the [same playback path](client-playback.md) as the downloaded recordings. It checks all twelve server observations eight ticks before the requested frame. The comparison uses the entity slot, ten transmitted serial bits, hero, team and position. The chosen pair must retain their full server identity across the sampled endpoints. The audit never places an actor. Rendering uses the positions and poses computed by the client as it advances. A moving actor's displayed position can differ from its current server position. The report lists each tick in the lead-in and target with an exact position match. Stationary players may match more than once. Interpolated positions may have no exact match.
 
-`frame.png` contains the client output. `frame.json` includes the server comparison tick, camera, entity digest, four clocks, two subject positions, warnings and file hashes. A matching position does not guarantee visibility. Spectator outlines can show a hidden player. Keep these images out of training until an independent check can distinguish visible surfaces from outlines. Never use a failed or blank capture as an empty example.
+`frame.png` contains the client output. `frame.json` includes the server comparison tick, camera, entity digest, four clocks, two subject positions, warnings and file hashes. A matching position does not guarantee visibility. Spectator outlines can show a hidden player. For [label review](client-dataset.md), inspect the measured image at both training sizes. Reject frames with visible wall silhouettes or unexplained objects. Never use a failed or blank capture as an empty example.

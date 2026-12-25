@@ -407,23 +407,18 @@ impl Catalog {
             })
             .collect()
     }
-    pub fn observed(
-        &self,
-        id: Option<u32>,
-        model: Option<u64>,
+    fn classify(
+        definition: Option<&str>,
         team: Option<u8>,
         kind: &str,
-        in_stream: bool,
-    ) -> Unit {
-        let definition = id
-            .and_then(|k| self.definitions.get(&k))
-            .map(|d| d.name.clone());
+        has_model: bool,
+    ) -> (Option<String>, Option<&'static str>) {
         let mut class = None;
-        let reason = match (definition.as_deref(), team) {
+        let reason = match (definition, team) {
             (None, _) => Some("unknown_definition"),
             (Some("trooper_zipline_container"), _) => Some("carrier"),
             (Some(_), None) => Some("team_unavailable"),
-            (Some(_), _) if model.is_none_or(|m| m == 0 || m == u64::MAX) => Some("no_model"),
+            (Some(_), _) if !has_model => Some("no_model"),
             (Some(n), Some(t)) => {
                 let expected = match kind {
                     "CNPC_Trooper" => {
@@ -471,6 +466,67 @@ impl Catalog {
                 }
             }
         };
+
+        (class, reason)
+    }
+
+    pub(crate) fn client_class(
+        &self,
+        token: u32,
+        team: u8,
+        kind: &str,
+        model: &str,
+    ) -> Result<Option<String>> {
+        let d = self
+            .definitions
+            .get(&token)
+            .context("Unknown visible NPC token")?;
+        let (role, reason) = Self::classify(Some(&d.name), Some(team), kind, !model.is_empty());
+        if reason == Some("carrier") && kind == "CNPC_Trooper" {
+            return Ok(None);
+        }
+        let role =
+            role.with_context(|| format!("Unresolved {} on team {team}: {reason:?}", d.name))?;
+        if !target(&role) {
+            return Ok(None);
+        }
+        let color = match team {
+            2 => "Amber",
+            3 => "Sapphire",
+            4 => "",
+            _ => anyhow::bail!("Unknown NPC team"),
+        };
+        let expected = d
+            .models
+            .get(color)
+            .or_else(|| d.models.get(""))
+            .context("Missing unit model")?;
+        ensure!(
+            !d.blocks_bullets
+                && model.strip_suffix(".vmdl") == Some(expected.as_str())
+                && source_matches(&role, Some(team.into())),
+            "Unconfirmed target model or team for {}",
+            d.name
+        );
+        Ok(Some(visual(&role).to_string()))
+    }
+    pub fn observed(
+        &self,
+        id: Option<u32>,
+        model: Option<u64>,
+        team: Option<u8>,
+        kind: &str,
+        in_stream: bool,
+    ) -> Unit {
+        let definition = id
+            .and_then(|k| self.definitions.get(&k))
+            .map(|d| d.name.clone());
+        let (class, reason) = Self::classify(
+            definition.as_deref(),
+            team,
+            kind,
+            model.is_some_and(|m| m != 0 && m != u64::MAX),
+        );
         Unit {
             in_stream,
             token: id,

@@ -276,7 +276,7 @@ def end_frame(rt, interval):
     F(None, P, P)(rt.base + 0x1E62F0)(render, C.addressof(dt))
 
 
-def capture(world: World, shot: Shot, critical, endpoints):
+def capture(world: World, shot: Shot, critical, endpoints, probes=None):
     p = world.player
     rt = p.runtime
     client_api = rt.client
@@ -351,7 +351,10 @@ def capture(world: World, shot: Shot, critical, endpoints):
     def require_view():
         view = camera_at(world, observer, shot.pose)
         for subject in (shot.hero, shot.unit):
-            actor(p, subject)
+            measuring = probes and any(
+                a.entity == subject.entity for a in probes.hidden
+            )
+            actor(p, subject, ready=not measuring)
         return view
 
     def pre_output(step):
@@ -378,7 +381,8 @@ def capture(world: World, shot: Shot, critical, endpoints):
         "Unexpected render device",
     )
     first_draw = WARMUP - 2
-    for step in range(WARMUP + 1):
+    steps = probes.steps() if probes else range(WARMUP + 1)
+    for step in steps:
         endpoints.check()
         scene_enter()
         try:
@@ -386,14 +390,16 @@ def capture(world: World, shot: Shot, critical, endpoints):
             invoke(gpu, 171, None, (I, 6))
             host.invoke(rs, 14, None)
             host.invoke("VMaterialSystem2_001", 20, None)
-            if step:
+            if 0 < step <= WARMUP:
                 p.deliver(p.read())
+            advancing = min(step, WARMUP)
             require(
-                p.relative == shot.tick - WARMUP + step
-                and p.tick == shot.engine_tick - WARMUP + step,
+                p.relative == shot.tick - WARMUP + advancing
+                and p.tick == shot.engine_tick - WARMUP + advancing,
                 "Missing client tick",
             )
-            simulate(world, interval, dispatch, event_data)
+            if step <= WARMUP:
+                simulate(world, interval, dispatch, event_data)
             draw = step >= first_draw
             if draw:
                 require_view()
@@ -408,6 +414,8 @@ def capture(world: World, shot: Shot, critical, endpoints):
                     invoke(rend, 37, B) and not shown(hwnd),
                     "Hidden frame request failed",
                 )
+            if probes:
+                probes.begin(p, step)
             if step >= 3:
                 pre_output(step)
             if step == 3:
@@ -455,15 +463,23 @@ def capture(world: World, shot: Shot, critical, endpoints):
                 invoke(gpu, 17, None)
                 invoke(gpu, 18, None, (P, chain))
                 check_dev("flushed")
+                if probes:
+                    probes.restore(p)
                 view = require_view()
-                final = completed(world, view, interval)
-                data = read_buffer(rt)
-                check_dev("readback")
-                if step == WARMUP:
-                    final.update(frame_identities(p))
-                    final["subjects"] = [
+                state = completed(world, view, interval)
+                if step <= WARMUP or (
+                    probes and not probes.primary and probes.sampled(step)
+                ):
+                    data = read_buffer(rt)
+                if (not probes and step == WARMUP) or (probes and probes.sampled(step)):
+                    state.update(frame_identities(p))
+                    state["subjects"] = [
                         actor(p, sub)[1] for sub in (shot.hero, shot.unit)
                     ]
+                    if probes:
+                        probes.measure(p, step, state)
+                    final = state
+                check_dev("readback")
             check_dev("leaving")
             before = integer(gpu + 0x20)
             presented = invoke(

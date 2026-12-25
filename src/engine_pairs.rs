@@ -429,7 +429,7 @@ fn pair(stage: &Path, samples: &[Sample]) -> Result<usize> {
                 row["output"] == sha(&path)?
                     && row["input"] == sample.hash
                     && row["size"] == size
-                    && row["evidence"] == "engine_mask"
+                    && row["evidence"] == sample.evidence
                     && row["split"] == sample.split
                     && row["group"] == sample.group
                     && row["objects"] == json!(sample.objects)
@@ -455,28 +455,68 @@ pub(crate) fn run(
     preview: bool,
     require_confirmation: bool,
 ) -> Result<()> {
-    ensure!(!out.exists(), "Choose a new paired dataset folder");
+    let digest = sha(review)?;
+    let samples = approved(review, None, require_confirmation)?;
+    let meta = json!({"schema":1,"evidence":"engine_mask","clock_receipts":0,"visibility_schema":crate::engine::VISIBILITY_SCHEMA,"required_confirmation":require_confirmation,"notes":"Native engine renders. No game-window captures or HUD. Coverage only."});
+    publish(
+        home,
+        review,
+        out,
+        preview,
+        Input::Engine(samples),
+        meta,
+        &digest,
+    )
+}
+
+pub(crate) enum Input<'a> {
+    Engine(Vec<Sample>),
+    Client(&'a crate::client_pairs::Checked<'a>),
+}
+
+pub(crate) fn publish(
+    home: &Path,
+    review: &Path,
+    out: &Path,
+    preview: bool,
+    frames: Input<'_>,
+    mut report: Value,
+    digest: &str,
+) -> Result<()> {
+    ensure!(
+        !out.exists() && !out.is_symlink(),
+        "Choose a new paired dataset folder"
+    );
+    let (samples, checked) = match frames {
+        Input::Engine(samples) => (samples, None),
+        Input::Client(batch) => (batch.samples().to_vec(), Some(batch)),
+    };
+    ensure!(
+        samples.iter().all(|v| report["evidence"] == v.evidence),
+        "Mixed native evidence types"
+    );
     let parent = out
         .parent()
         .filter(|v| !v.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let stage = tempfile::tempdir_in(parent)?;
     let dir = stage.path();
-    let digest = sha(review)?;
-    let samples = approved(review, None, require_confirmation)?;
-    let mut roster = roster::Roster::current(home)?;
-    roster.units(home, &npc::Catalog::training(home)?)?;
-    roster.pin_targets(home)?;
-    let batch = Batch {
-        classes: roster.order.clone(),
-        samples,
+    let (classes, current) = if let Some(client) = checked {
+        (client.roster().order.clone(), None)
+    } else {
+        let current = roster::Roster::current(home)?;
+        let mut roster = current.clone();
+        roster.units(home, &npc::Catalog::training(home)?)?;
+        roster.pin_targets(home)?;
+        (roster.order, Some(current))
     };
+    let batch = Batch { classes, samples };
     dataset::groups(&batch)?;
     let manifest = dir.join("approved.json");
     write(&manifest, &batch)?;
     let opt = quality::Options {
         npcs: true,
-        roster: Some(roster::Roster::current(home)?),
+        roster: current,
         preview,
         stats: true,
         ..Default::default()
@@ -487,7 +527,7 @@ pub(crate) fn run(
     for size in [320u32, 640] {
         let side = size.to_string();
         let data = dir.join(&side);
-        dataset::export(&manifest, &data, size, false, &opt)?;
+        dataset::export_checked(&manifest, &data, size, false, &opt, checked)?;
         quality::read_report(&data)?;
         let yaml = data.join("data.yaml");
         let old = fs::read_to_string(&yaml)?;
@@ -505,10 +545,15 @@ pub(crate) fn run(
         )?;
     }
     let count = pair(dir, &batch.samples)?;
+    if let Some(client) = checked {
+        client.check()?;
+    }
     ensure!(sha(review)? == digest, "Selection changed during export");
-    let report = json!({"schema":1,"evidence":"engine_mask","review_sha256":digest,"sizes":[320,640],
-        "images_per_size":batch.samples.len(),"objects_per_size":count,"classes":batch.classes.len(),
-        "clock_receipts":0,"visibility_schema":crate::engine::VISIBILITY_SCHEMA,"required_confirmation":require_confirmation,"notes":"Native engine renders. No game-window captures or HUD. Coverage only."});
+    report["review_sha256"] = json!(digest);
+    report["sizes"] = json!([320, 640]);
+    report["images_per_size"] = json!(batch.samples.len());
+    report["objects_per_size"] = json!(count);
+    report["classes"] = json!(batch.classes.len());
     write(&dir.join("paired.json"), &report)?;
     fs::rename(dir, out)?;
     println!("{report}");

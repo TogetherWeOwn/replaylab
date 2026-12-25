@@ -139,6 +139,7 @@ class PlaybackTests(unittest.TestCase):
         self.options = SimpleNamespace(
             view=0,
             width=640,
+            measure=False,
             plan=plan,
             demo=demo,
             game=game,

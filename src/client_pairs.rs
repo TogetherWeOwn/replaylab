@@ -1,0 +1,493 @@
+use crate::{
+    client_depth::{self, Mask},
+    client_receipt::{Proof, Receipt},
+    dataset::{self, Item, Sample, SourceRef},
+    engine_pairs,
+    install::{self, sha},
+    npc, read, roster, write,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Study {
+    capture: SourceRef,
+    practice: Option<PathBuf>,
+    group: String,
+    tick: u32,
+    recording: String,
+    source: [u32; 2],
+    camera: [f64; 7],
+    image: String,
+    missing_resources: Vec<String>,
+    probes: usize,
+    actors: usize,
+    objects: Vec<Item>,
+    exclusions: Vec<Value>,
+    ivy: Vec<[u32; 2]>,
+}
+
+struct Scene {
+    study: Study,
+    image: image::DynamicImage,
+    ids: Mask,
+}
+
+struct Assets<'a> {
+    study: install::Study<'a>,
+    units: npc::Catalog,
+    heroes: BTreeMap<String, BTreeSet<String>>,
+    generation: PathBuf,
+}
+
+impl<'a> Assets<'a> {
+    fn open(home: &'a Path, prepared: Option<install::Generation>) -> Result<Self> {
+        let study = install::Study::open(home, prepared)?;
+        let units = study.catalog()?;
+        let generation = study.map()?;
+        let heroes = roster::models(&generation)?;
+        Ok(Self {
+            study,
+            units,
+            heroes,
+            generation,
+        })
+    }
+
+    fn roster(&self, preview: Option<&SourceRef>) -> Result<roster::Roster> {
+        let home = self.study.home;
+        let mut names = match &self.study.origin {
+            install::Origin::Installed(game) => {
+                roster::Roster::from_cache(game, &self.study.source, &self.generation)?
+            }
+            install::Origin::Prepared(_) => {
+                let names = self
+                    .heroes
+                    .keys()
+                    .cloned()
+                    .map(|k| (k.clone(), k))
+                    .collect();
+                roster::Roster {
+                    build: self.study.source.build,
+                    client: self.study.source.client,
+                    names,
+                    added: vec![],
+                    order: vec![],
+                }
+            }
+        };
+        names.units(home, &self.units)?;
+        names.pin_targets(home)?;
+        if let Some(source) = preview {
+            ensure!(
+                matches!(self.study.origin, install::Origin::Prepared(_))
+                    && sha(&source.file)? == source.sha256,
+                "Expected saved display names from this generation"
+            );
+            let prior: roster::Roster = read(&source.file)?;
+            ensure!(
+                prior.build == names.build
+                    && prior.client == names.client
+                    && prior.order == names.order
+                    && prior.names.keys().eq(names.names.keys())
+                    && prior.names.values().all(|n| !n.is_empty()
+                        && n.len() <= 64
+                        && n.chars().all(|c| c.is_ascii_graphic() || c == ' ')),
+                "Wrong saved display names"
+            );
+            names.names = prior.names;
+        }
+        Ok(names)
+    }
+}
+
+pub(crate) struct Checked<'a> {
+    assets: Assets<'a>,
+    samples: Vec<Sample>,
+    roster: roster::Roster,
+}
+
+impl Checked<'_> {
+    pub fn samples(&self) -> &[Sample] {
+        &self.samples
+    }
+    pub fn roster(&self) -> &roster::Roster {
+        &self.roster
+    }
+    pub fn units(&self) -> &npc::Catalog {
+        &self.assets.units
+    }
+    pub fn check(&self) -> Result<()> {
+        self.assets.study.check()
+    }
+}
+
+fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> Result<Scene> {
+    let capture = SourceRef::from_file(receipt)?;
+    let dir = capture.file.parent().context("No client capture folder")?;
+    let practice = practice.map(Path::canonicalize).transpose()?;
+    let r: Receipt = read(&capture.file)?;
+    let proof_file = dir.join("visibility.json");
+    ensure!(
+        sha(&proof_file)? == r.visibility_sha256,
+        "Changed client visibility evidence"
+    );
+    let proof: Proof = read(&proof_file)?;
+    let units = &assets.units;
+    r.check(&proof, &units.source)?;
+    r.recording_check(
+        assets.study.home,
+        &units.source,
+        practice.as_deref(),
+        &proof.actors,
+    )?;
+    let source = dir.join("frame.png");
+    ensure!(
+        sha(&source)? == r.png_sha256 && image::image_dimensions(&source)? == (r.width, r.height),
+        "Changed capture"
+    );
+    let image = image::open(&source)?;
+    ensure!(
+        image.as_rgba8().is_some()
+            && format!("{:x}", Sha256::digest(image.as_bytes())) == r.rgba_sha256,
+        "Changed client pixels"
+    );
+    let active = proof
+        .actors
+        .iter()
+        .filter(|a| a.drawable)
+        .map(|a| a.entity)
+        .collect::<Vec<_>>();
+    let mut ids = client_depth::restore(
+        &dir.join("depth"),
+        &proof.passes,
+        &active,
+        r.width,
+        r.height,
+    )?;
+    let by_id = dataset::bounds(&ids);
+    let heroes = &assets.heroes;
+    let mut exclusions = vec![];
+    let mut exclude = BTreeSet::new();
+    let mut objects = vec![];
+    let mut ivy = vec![];
+    for a in &proof.actors {
+        let Some(&(bounds, pixels)) = by_id.get(&a.entity) else {
+            continue;
+        };
+        let model = a.model.as_deref().context("Visible actor lacks a model")?;
+        let team = Some(u32::from(a.team));
+        let class = if let Some(id) = a.hero {
+            let key = format!("hero_{id}");
+            ensure!(
+                heroes
+                    .get(&key)
+                    .is_some_and(|models| models.contains(model)),
+                "Unresolved hero or transformation for entity {}",
+                a.entity
+            );
+            if id == 20 {
+                ivy.push([a.entity.into(), a.serial]);
+            }
+            key
+        } else {
+            let role = units
+                .client_class(
+                    a.token.context("Missing visible NPC token")?,
+                    a.team,
+                    &a.kind,
+                    model,
+                )
+                .with_context(|| format!("Unresolved visible entity {}", a.entity))?;
+            let Some(name) = role else {
+                exclusions.push(json!({"entity":a.entity,"serial":a.serial,"kind":a.kind,"team":a.team,"token":a.token,"model":model,"bbox":bounds,"pixels":pixels}));
+                exclude.insert(a.entity);
+                continue;
+            };
+            name
+        };
+        ensure!(
+            npc::target(&class)
+                && npc::validate_team(&class, team)
+                && !r.missing_resources.contains(&format!("{model}_c")),
+            "Missing target resource or invalid team"
+        );
+        let [l, t, x, y] = bounds;
+        ensure!(
+            (x - l) * 320 >= r.width && (y - t) * 320 >= r.width,
+            "Actor {} smaller than one pixel at 320",
+            a.entity
+        );
+        objects.push(Item {
+            id: a.entity,
+            class,
+            team,
+            relation: None,
+            pixels,
+            bbox: bounds,
+        });
+    }
+    ensure!(
+        !objects.is_empty() && objects.len() + exclude.len() == by_id.len(),
+        "No complete positive view"
+    );
+    for id in ids.as_mut() {
+        if exclude.contains(id) {
+            *id = 0
+        }
+    }
+    ensure!(
+        sha(&capture.file)? == capture.sha256 && sha(&proof_file)? == r.visibility_sha256,
+        "Take changed while checking"
+    );
+    Ok(Scene {
+        study: Study {
+            capture,
+            practice,
+            group: r.group(),
+            tick: r.tick(),
+            recording: r.recording().to_string(),
+            source: [r.width, r.height],
+            camera: r.camera(),
+            image: r.png_sha256,
+            missing_resources: r.missing_resources,
+            probes: proof.passes.len(),
+            actors: active.len(),
+            objects,
+            exclusions,
+            ivy,
+        },
+        image,
+        ids,
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Candidate {
+    schema: u32,
+    study: Study,
+    mask: String,
+    views: [String; 2],
+}
+
+pub fn prepare(
+    home: &Path,
+    source: &Path,
+    out: &Path,
+    practice: Option<&Path>,
+    prepared: Option<install::Generation>,
+) -> Result<()> {
+    ensure!(
+        !out.exists() && !out.is_symlink(),
+        "Choose an unused review folder"
+    );
+    let assets = Assets::open(home, prepared)?;
+    let scene = reconstruct(&assets, &source.join("frame.json"), practice)?;
+    let parent = out
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = tempfile::tempdir_in(parent)?;
+    let path = stage.path();
+    let original = path.join("frame.png");
+    fs::copy(source.join("frame.png"), &original)?;
+    ensure!(
+        sha(&original)? == scene.study.image,
+        "Frame changed while staging review"
+    );
+    let mask = path.join("ids.png");
+    scene.ids.save(&mask)?;
+    let view = |size| -> Result<String> {
+        let target = path.join(format!("frame.{size}.png"));
+        dataset::training_view(&scene.image, size).save(&target)?;
+        sha(&target)
+    };
+    let report = Candidate {
+        schema: 1,
+        study: scene.study,
+        mask: sha(&mask)?,
+        views: [view(320)?, view(640)?],
+    };
+    let file = path.join("client.json");
+    write(&file, &report)?;
+    let summary = json!({"status":"awaiting_visual_review","selection":out.join("client.json"),"sha256":sha(&file)?,
+        "actors":report.study.actors,"visible_targets":report.study.objects.len(),"excluded":report.study.exclusions.len(),"missing_resource_messages":report.study.missing_resources.len()});
+    assets.study.check()?;
+    fs::rename(path, out)?;
+    println!("{summary}");
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    schema: u32,
+    reviewed_sizes: [u32; 2],
+    preview_names: Option<SourceRef>,
+    frames: Vec<Decision>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    review: PathBuf,
+    sha256: String,
+    split: String,
+    #[serde(default)]
+    ordinary_ivy: Vec<[u32; 2]>,
+}
+
+fn approved(
+    assets: &Assets<'_>,
+    path: &Path,
+    only: Option<&str>,
+) -> Result<(Vec<Sample>, Option<SourceRef>)> {
+    let origin = SourceRef::from_file(path)?;
+    let selection: Selection = read(path)?;
+    ensure!(
+        selection.schema == 1
+            && selection.reviewed_sizes == [320, 640]
+            && !selection.frames.is_empty(),
+        "Review both sizes before export"
+    );
+    let mut samples = Vec::new();
+    let mut unique = BTreeSet::new();
+    for row in selection.frames {
+        let file = origin
+            .file
+            .parent()
+            .context("Review parent")?
+            .join(&row.review)
+            .canonicalize()?;
+        ensure!(
+            matches!(row.split.as_str(), "train" | "val" | "test") && sha(&file)? == row.sha256,
+            "Wrong split or altered review"
+        );
+        let parent = file.parent().context("Candidate parent")?;
+        let candidate: Candidate = read(&file)?;
+        let study = candidate.study;
+        ensure!(
+            candidate.schema == 1
+                && unique.insert((
+                    study.group.clone(),
+                    study.tick,
+                    study.camera.map(f64::to_bits)
+                )),
+            "Duplicate camera and tick in selection"
+        );
+        if only.is_some_and(|hash| hash != study.image) {
+            continue;
+        }
+        let scene = reconstruct(assets, &study.capture.file, study.practice.as_deref())?;
+        ensure!(
+            serde_json::to_value(&study)? == serde_json::to_value(&scene.study)?,
+            "Review does not match the recorded frame"
+        );
+        ensure!(
+            row.ordinary_ivy == study.ivy,
+            "Confirm ordinary Ivy by entity and serial"
+        );
+        let image = parent.join("frame.png");
+        let mask = parent.join("ids.png");
+        ensure!(
+            sha(&image)? == study.image
+                && sha(&mask)? == candidate.mask
+                && image::open(&mask)?.as_luma16() == Some(&scene.ids),
+            "Review pixels or actor ownership changed"
+        );
+        for (size, expected) in [320, 640].into_iter().zip(candidate.views) {
+            let view = parent.join(format!("frame.{size}.png"));
+            ensure!(
+                sha(&view)? == expected
+                    && image::open(&view)?.as_rgb8()
+                        == Some(&dataset::training_view(&scene.image, size)),
+                "Reviewed size {size} changed"
+            );
+        }
+        let sample = Sample {
+            group: study.group,
+            split: row.split,
+            image,
+            hash: study.image,
+            origin: Some(origin.clone()),
+            view: "fly".into(),
+            evidence: "client_mask".into(),
+            mask: Some(mask),
+            mask_hash: Some(candidate.mask),
+            mask_excludes: BTreeMap::new(),
+            reviewed_sizes: vec![320, 640],
+            objects: study.objects,
+        };
+        dataset::validate(&sample, (study.source[0], study.source[1]), 320)?;
+        ensure!(
+            sha(&file)? == row.sha256,
+            "Client review changed while checking"
+        );
+        samples.push(sample);
+    }
+    ensure!(
+        sha(&origin.file)? == origin.sha256,
+        "Review selection changed"
+    );
+    let mut preview = selection.preview_names;
+    if let Some(ref mut source) = preview {
+        source.file = origin
+            .file
+            .parent()
+            .context("Review parent")?
+            .join(&source.file)
+            .canonicalize()?;
+    }
+    Ok((samples, preview))
+}
+pub(crate) fn verify(path: &Path, sample: &Sample) -> Result<()> {
+    let home = crate::home()?;
+    let assets = Assets::open(&home, None)?;
+    let (checked, _) = approved(&assets, path, Some(&sample.hash))?;
+    assets.study.check()?;
+    ensure!(
+        checked.as_slice() == std::slice::from_ref(sample),
+        "Client sample differs from original selection"
+    );
+    Ok(())
+}
+
+pub fn export(
+    home: &Path,
+    review: &Path,
+    out: &Path,
+    preview: bool,
+    prepared: Option<install::Generation>,
+) -> Result<()> {
+    ensure!(
+        !out.exists() && !out.is_symlink(),
+        "Choose a new paired dataset folder"
+    );
+    let digest = sha(review)?;
+    let assets = Assets::open(home, prepared)?;
+    let (samples, names) = approved(&assets, review, None)?;
+    let roster = assets.roster(names.as_ref())?;
+    let evidence = json!({"schema":1,"evidence":"client_mask","visibility_schema":1,
+        "clock_receipts":0,"game":assets.study.source, "notes":"Client replay measurements. Visual review at both sizes. No game-window capture."});
+    let checked = Checked {
+        assets,
+        samples,
+        roster,
+    };
+    engine_pairs::publish(
+        home,
+        review,
+        out,
+        preview,
+        engine_pairs::Input::Client(&checked),
+        evidence,
+        &digest,
+    )
+}

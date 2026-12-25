@@ -4,6 +4,8 @@ Use `native_replay/play.py` to review one spectator frame from a trusted local D
 
 For this path the only visual input from a study is the requested camera pose. The match, clocks and two entity identities in the study are checks. Valve supplies the scene, actual camera, animation and effects. The earlier [scene assembly experiment](native-replay.md) remains separate. It has different acceptance criteria. Its label export must never ingest these review images.
 
+For measured depth and reviewed YOLO images from this client path, follow [Measure a client frame](client-dataset.md). The optional `--measure` flag records a complete color draw before any diagnostic omissions. Without the flag the capture has no instance evidence.
+
 To create a new replay with Valve's local practice server and watch it without a downloaded match, follow [Record and watch a local bot match](local-practice.md).
 
 ## Before running
@@ -43,7 +45,7 @@ A new combination stops before startup. Check every changed interface and data l
 Open `frame.png` together with `frame.json`. Both appear in the new output directory only after a successful worker exit and a separate check by the supervisor.
 
 1. `source` identifies the requested demo, match, camera, recorded tick, client and actor pair. `index` records the engine's seek points, ability count and map groups. The worker compares the engine's keyframe offsets with the file.
-2. The worker activates the game loop, opens the local DEMO channel and seeks eight ticks before the request. It advances the client, lets the spectator initialize, requests free camera and draws the last three frames. It discards the first two draws. It checks the device, surface, clip range and camera before drawing. The renderer must identify itself as Citadel.
+2. The worker activates the game loop, opens the local DEMO channel and seeks eight ticks before the request. It advances the client, lets the spectator initialize, requests free camera and draws the last three frames. In ordinary review mode it discards the first two draws. Measurement mode holds the requested tick for additional draws. It checks the device, surface, clip range and camera before drawing. The renderer must identify itself as Citadel.
 3. `frame.camera` is the actual camera, including field of view. The rendering session must report the same seven numbers. The client can quantize a requested position or wrap an angle. A capture requires free-camera mode, no followed entity, an inactive director and four matching engine clocks.
 4. `frame.entities` counts current network members. It cannot establish visibility. `subjects` records the identity, recorded origin and displayed scene origin for two requested actors. Interpolation can separate those origins. Neither origin is a visible box. A valid frame can contain additional actors.
 5. The client produces the image on a hidden swap chain. ReplayLab reads that buffer through the engine and encodes a lossless PNG. `rgba_sha256` hashes the decoded RGBA bytes and `png_sha256` hashes the encoded file. Compare both when transferring a picture. Matching camera and actor state does not guarantee byte-identical shading or particles on a repeat run.

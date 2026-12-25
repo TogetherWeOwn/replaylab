@@ -9,6 +9,9 @@ mod animation;
 mod assets;
 mod capture;
 mod chain;
+mod client_depth;
+mod client_pairs;
+mod client_receipt;
 mod collect;
 mod content;
 mod dataset;
@@ -66,6 +69,32 @@ enum Action {
     EngineBatch(engine::batch::Batch),
     /// Render selected HUD-free stills and depth masks with the installed engine components.
     EngineRender(engine::Options),
+    /// Verify a measured client replay image and prepare both sizes for visual review.
+    ClientReview {
+        /// Directory produced with --measure from play.py or practice.py render.
+        capture: PathBuf,
+        /// New folder for the review images and the measured instance mask.
+        out: PathBuf,
+        /// Original match folder if the demo came from practice.py record.
+        #[arg(long)]
+        practice: Option<PathBuf>,
+        /// Verify saved data against an exact build-<build>-<generation> instead of the live game.
+        #[arg(long)]
+        prepared: Option<install::Generation>,
+    },
+    /// Publish the approved client images and labels at 320 and 640.
+    ClientPairs {
+        /// Reviewed list of client.json files with hashes and splits.
+        review: PathBuf,
+        /// New destination for both datasets.
+        out: PathBuf,
+        /// Separate previews with boxes.
+        #[arg(long)]
+        preview: bool,
+        /// Verify saved data against an exact build-<build>-<generation> instead of the live game.
+        #[arg(long)]
+        prepared: Option<install::Generation>,
+    },
     /// Export verified, visually reviewed native stills at both training sizes.
     EnginePairs {
         /// Selection tied to the exact render manifests and both review sizes.
@@ -357,6 +386,26 @@ enum Action {
     },
 }
 use replaylab::home;
+#[test]
+fn historical_client_views_require_a_named_generation() {
+    for name in ["client-review", "client-pairs"] {
+        let parse = |value: &str| {
+            Args::try_parse_from(["replaylab", name, "in", "out", "--prepared", value])
+        };
+        assert!(parse("build-27660441-1798170426416775100").is_ok());
+        for v in [
+            "current",
+            "",
+            "build-1-0",
+            "build-../old",
+            "build-27660441",
+            "build-00-2",
+        ] {
+            assert!(parse(v).is_err());
+        }
+    }
+}
+
 #[test]
 fn import_replay_takes_one_local_file_and_a_positive_budget() {
     let parse = |args: &[&str]| {
@@ -792,6 +841,18 @@ fn main() -> Result<()> {
         }
         Action::EngineBatch(batch) => batch.run(&dir)?,
         Action::EngineRender(options) => options.run(&dir)?,
+        Action::ClientReview {
+            capture,
+            out,
+            practice,
+            prepared,
+        } => client_pairs::prepare(&dir, &capture, &out, practice.as_deref(), prepared)?,
+        Action::ClientPairs {
+            review,
+            out,
+            preview,
+            prepared,
+        } => client_pairs::export(&dir, &review, &out, preview, prepared)?,
         Action::EnginePairs {
             review,
             out,

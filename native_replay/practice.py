@@ -151,6 +151,8 @@ def run(options):
         "--width",
         str(options.width),
     ]
+    if options.measure:
+        args.append("--measure")
     if options.players:
         args += ["--players", *map(str, options.players)]
     if options.camera:
@@ -221,6 +223,11 @@ def main():
         nargs=5,
         metavar=("X", "Y", "Z", "PITCH", "YAW"),
         help="World position and angles in degrees. Default frames a pair side-on",
+    )
+    draw_parser.add_argument(
+        "--measure",
+        action="store_true",
+        help="Save separate scene-depth checks for client label review",
     )
     draw_parser.add_argument("--width", type=int, choices=(640, 1280), default=640)
     options = parser.parse_args()

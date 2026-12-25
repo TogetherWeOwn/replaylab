@@ -141,6 +141,11 @@ def capture_worker(options, practice=None):
         )
         width = options.width
         height = width * 9 // 16
+        probes = None
+        if options.measure:
+            from client_probes import Measurements
+
+            probes = Measurements(game, result)
         with (
             open_client(game, width, height) as rt,
             observe_renderer(rt.modules["tier0"]) as (critical, warnings, missing),
@@ -149,7 +154,7 @@ def capture_worker(options, practice=None):
             endpoints.check()
             if practice is not None:
                 check_players(world.player, practice)
-            pixels, frame = capture(world, shot, critical, endpoints)
+            pixels, frame = capture(world, shot, critical, endpoints, probes)
             loaded = loaded_modules(game, rt.modules)
             meta = world.player.metadata
             meta.update(
@@ -172,6 +177,11 @@ def capture_worker(options, practice=None):
         )
         image = result / "frame.png"
         write_capture(image, width, height, pixels)
+        evidence = {}
+        if probes:
+            proof = result / "visibility.json"
+            write_json(proof, probes.report())
+            evidence["visibility_sha256"] = sha(proof)
         write_json(
             result / "frame.json",
             {
@@ -179,6 +189,7 @@ def capture_worker(options, practice=None):
                 "use": "review_only",
                 "endpoint_checks": endpoints.checks,
                 "loaded_modules": loaded,
+                **evidence,
                 "labels_produced": False,
                 "source": asdict(shot),
                 "frame": frame,
@@ -270,8 +281,16 @@ def verify_result(output, options, practice=None):
         and receipt["png_sha256"] == sha(output / "frame.png"),
         "Wrong frame",
     )
+    expected = {"frame.json", "frame.png"}
+    if options.measure:
+        from client_probes import verify_probe
+
+        verify_probe(output, receipt)
+        expected.update({"visibility.json", "depth"})
+    else:
+        require("visibility_sha256" not in receipt, "Unexpected depth reference")
     require(
-        {p.name for p in output.iterdir()} == {"frame.json", "frame.png"},
+        {p.name for p in output.iterdir()} == expected,
         "Unexpected output files",
     )
     return receipt
@@ -343,6 +362,8 @@ def run(options):
         "--width",
         str(options.width),
     ]
+    if options.measure:
+        args.append("--measure")
     if options.rewrite:
         args += ["--rewrite", options.rewrite]
     report = publish(
@@ -389,6 +410,11 @@ def main():
         help="Receipt from replay_roundtrip for an equivalent recording",
     )
     parser.add_argument("--width", type=int, choices=(640, 1280), default=640)
+    parser.add_argument(
+        "--measure",
+        action="store_true",
+        help="Save separate scene-depth checks for client label review",
+    )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
     require(
