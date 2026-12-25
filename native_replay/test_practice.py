@@ -193,6 +193,37 @@ class PracticeTests(unittest.TestCase):
             [],
         )
 
+    def test_camera_sequence_preserves_tick_order_and_subjects(self):
+        opts = SimpleNamespace(
+            tick=264,
+            players=[90, 91],
+            camera=[10, 11, 12, 13, 14],
+            measure=True,
+            also_view=[],
+        )
+        self.assertEqual(list(self.source.views(opts)), ["."])
+        opts.also_view = [
+            ["92", "93", "20", "21", "22", "23", "24"],
+            ["90", "91", "10", "11", "12", "13", "14"],
+        ]
+        views = self.source.views(opts)
+        self.assertEqual(list(views), ["view-000", "view-001", "view-002"])
+        a, b, again = views.values()
+        self.assertEqual(a, again)
+        self.assertEqual((b.tick, b.hero.entity, b.unit.entity), (264, 92, 93))
+        self.assertEqual(b.pose, (20, 21, 22, 23, 24, 0))
+        opts.measure = False
+        with self.assertRaises(ValueError):
+            self.source.views(opts)
+        opts.measure = True
+        for bad in (
+            ["90", "90", "1", "2", "3", "4", "5"],
+            ["90", "91", "nan", "2", "3", "4", "5"],
+        ):
+            opts.also_view[-1] = bad
+            with self.assertRaises(ValueError):
+                self.source.views(opts)
+
     def test_bad_camera_and_absent_subjects_are_not_silently_substituted(self):
         for tick, pair, camera in [
             (263, None, None),
