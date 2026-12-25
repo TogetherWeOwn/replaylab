@@ -4,6 +4,7 @@ from dataclasses import asdict
 
 from engine_host import require, sha
 
+import client_glass
 from client_color import color_patches
 from client_demo import WARMUP
 from client_depth import read_depth
@@ -116,7 +117,7 @@ class Measurements:
             }
         )
 
-    def report(self, width):
+    def report(self, width, build):
         require(
             self.primary and not self.hidden and len(self.plan) == len(self.passes),
             "Visibility measurements unavailable",
@@ -134,6 +135,8 @@ class Measurements:
             record.update(
                 schema=NO_GLOW_SCHEMA, display=dict.fromkeys(GLOW_SETTINGS, True)
             )
+        if build == client_glass.BUILD:
+            client_glass.save(self.directory.parent, record, width, self.colors)
         return record
 
 
@@ -143,7 +146,7 @@ def verify_probe(directory, receipt, *, no_glow=False):
     record = read_document(proof)
     actors = record["actors"]
     require(
-        record["schema"] == (NO_GLOW_SCHEMA if no_glow else SCHEMA)
+        record["schema"] in (NO_GLOW_SCHEMA if no_glow else SCHEMA, client_glass.SCHEMA)
         and 0 < len(actors) <= 1024
         and all(type(a["drawable"]) is bool for a in actors),
         "Unexpected client inventory",
@@ -159,6 +162,13 @@ def verify_probe(directory, receipt, *, no_glow=False):
     else:
         require("display" not in record, "Unexpected replay display settings")
     require(isinstance(record.get("color_patches"), list), "Missing color check")
+    if record["schema"] == client_glass.SCHEMA:
+        client_glass.verify(directory, record, receipt)
+    else:
+        require(
+            "glass" not in record and not any(directory.glob("glass-*.rgba")),
+            "Unexpected glass evidence",
+        )
     active = sum(a["drawable"] for a in actors)
     plan = list(omissions(active))
     files = directory / "depth"
@@ -203,4 +213,4 @@ def verify_probe(directory, receipt, *, no_glow=False):
                 all(raw[c::4] == reference[c::4] for c in range(3)),
                 "Scene depth did not repeat",
             )
-    return record["color_patches"]
+    return record

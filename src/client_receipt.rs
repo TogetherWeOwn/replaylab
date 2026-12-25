@@ -28,7 +28,7 @@ pub(crate) struct Actor {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ColorPatch {
     pub entity: u16,
-    pixels: u32,
+    pub pixels: u32,
     pub bbox: [u32; 4],
 }
 
@@ -54,15 +54,24 @@ pub(crate) struct Proof {
     #[serde(default, deserialize_with = "present")]
     pub color_patches: Option<Vec<ColorPatch>>,
     #[serde(default, deserialize_with = "present")]
+    pub glass: Option<Vec<crate::client_glass::Clip>>,
+    #[serde(default, deserialize_with = "present")]
     display: Option<Display>,
 }
 
 impl Proof {
     fn check_color_patches(&self, width: u32, height: u32) -> Result<()> {
+        ensure!(
+            match &self.glass {
+                Some(clips) => self.schema == 6 && !clips.is_empty(),
+                None => self.schema != 6,
+            },
+            "Glass evidence does not match the visibility version"
+        );
         let patches = match (self.schema, &self.color_patches, &self.display) {
             (1 | 2, None, None) => return Ok(()),
-            (3 | 4, Some(patches), None) => patches,
-            (5, Some(patches), Some(display))
+            (3 | 4 | 6, Some(patches), None) => patches,
+            (5 | 6, Some(patches), Some(display))
                 if display.citadel_player_glow_disabled
                     && display.citadel_trooper_glow_disabled =>
             {
@@ -336,7 +345,13 @@ impl Receipt {
             "Incomplete demo index"
         );
         check_timeline(proof.schema, &proof.passes, self.endpoint_checks)?;
-        if proof.schema == 5 {
+        if proof.schema == 6 {
+            ensure!(
+                s.version == 6961 && s.build == 27669078,
+                "Unverified client build for Specimen glass"
+            );
+        }
+        if proof.display.is_some() {
             ensure!(
                 s.match_id.is_none() && s.version == 6961 && s.build == 27669078,
                 "The spectator display check requires a verified 6961 practice recording"

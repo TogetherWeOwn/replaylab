@@ -10,6 +10,7 @@ mod assets;
 mod capture;
 mod chain;
 mod client_depth;
+mod client_glass;
 mod client_labels;
 mod client_pairs;
 mod client_receipt;

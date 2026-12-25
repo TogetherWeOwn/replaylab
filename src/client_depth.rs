@@ -13,7 +13,7 @@ pub(super) type Mask = ImageBuffer<image::Luma<u16>, Vec<u16>>;
 #[serde(deny_unknown_fields)]
 pub(super) struct Pass {
     step: usize,
-    removed: Vec<u16>,
+    pub removed: Vec<u16>,
     z_sha256: String,
     d24s8_sha256: String,
 }
@@ -21,7 +21,7 @@ pub(super) struct Pass {
 pub(super) fn check_timeline(schema: u32, passes: &[Pass], checks: usize) -> Result<()> {
     let first = match schema {
         1 => 16,
-        2..=5 => 40,
+        2..=6 => 40,
         _ => anyhow::bail!("Unknown visibility schema"),
     };
     ensure!(
@@ -290,13 +290,16 @@ mod tests {
         assert!(check_timeline(4, &passes, 197).is_err());
         check_timeline(5, &passes, 198)?;
         assert!(check_timeline(5, &passes, 197).is_err());
-        assert!(check_timeline(6, &passes, 198).is_err());
+        check_timeline(6, &passes, 198)?;
+        assert!(check_timeline(6, &passes, 197).is_err());
+        assert!(check_timeline(7, &passes, 198).is_err());
         assert!(check_timeline(2, &[], 198).is_err());
         passes[2].step += 1;
         assert!(check_timeline(2, &passes, 198).is_err());
         assert!(check_timeline(3, &passes, 198).is_err());
         assert!(check_timeline(4, &passes, 198).is_err());
         assert!(check_timeline(5, &passes, 198).is_err());
+        assert!(check_timeline(6, &passes, 198).is_err());
         Ok(())
     }
 
