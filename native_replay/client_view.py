@@ -106,20 +106,22 @@ def class_id(modules, obj):
 
 def spectator(p, shot):
     modules = p.runtime.modules
-    clientbase = p.runtime.client
-    spectator = F(P, I)(clientbase + 0x18373D0)(0)
+    client_api = p.runtime.client
+    spectator = F(P, I)(client_api.local_pawn)(0)
     require(
         spectator and class_id(modules, spectator) == "C_CitadelObserverPawn@@",
         "no replay observer",
     )
     obs = ptr(spectator + 0xE98)
     require(
-        obs and ptr(obs) == clientbase + 0x29576D0 and ptr(obs + 0x38) == spectator,
+        obs
+        and ptr(obs) == client_api.observer_services_type
+        and ptr(obs + 0x38) == spectator,
         "observer services",
     )
-    director = clientbase + 0x40CD9C8
+    director = client_api.director
     require(ptr(director + 8), "spectator director unavailable")
-    F(None, P, I, B)(clientbase + 0x64A3E0)(director, -1, False)
+    F(None, P, I, B)(client_api.select_director)(director, -1, False)
     require(
         not B.from_address(ptr(director + 8) + 0x58).value, "Automatic camera enabled"
     )
@@ -134,45 +136,45 @@ def spectator(p, shot):
     return spectator, obs
 
 
-def free_camera(clientbase, spectator, obs, request):
+def free_camera(client_api, spectator, obs, request):
     if invoke(obs, 30, I) != 4:
         require(invoke(obs, 38, B, (I, 4)), "observer free view unavailable")
     require(
         invoke(obs, 30, I) == 4 and invoke(spectator, 347, B),
         "mode or spectator missing",
     )
-    controller = F(P, P)(clientbase + 0x19404D0)(obs)
+    controller = F(P, P)(client_api.observer_controller)(obs)
     require(
-        controller and F(P, P)(clientbase + 0x18025A0)(controller) == spectator,
+        controller and F(P, P)(client_api.controller_pawn)(controller) == spectator,
         "inactive roaming spectator",
     )
     pos = (Float * 3)(*request[:3])
     ang = (Float * 3)(*request[3:])
-    F(None, P, P)(clientbase + 0xB61380)(spectator, C.addressof(pos))
-    F(None, P, P)(clientbase + 0xB612C0)(spectator, C.addressof(ang))
+    F(None, P, P)(client_api.set_abs_origin)(spectator, C.addressof(pos))
+    F(None, P, P)(client_api.set_abs_angles)(spectator, C.addressof(ang))
     slot = (I * 4)(-1)
     require(
-        F(P, P, P)(clientbase + 0x1803FC0)(spectator, C.addressof(slot))
+        F(P, P, P)(client_api.observer_slot)(spectator, C.addressof(slot))
         == C.addressof(slot)
         and slot[0] == 0,
         "primary slot mismatch",
     )
-    input_obj = ptr(clientbase + 0x34F0318)
+    input_obj = ptr(client_api.input_service)
     require(input_obj and ptr(input_obj), "camera input service missing")
-    F(None, P, I, P)(clientbase + 0x1A4BD40)(input_obj, slot[0], C.addressof(ang))
-    tracker = F(P, I)(clientbase + 0x66E540)(-1)
-    cam = F(P, P)(clientbase + 0x6718E0)(tracker)
+    F(None, P, I, P)(client_api.set_view_angles)(input_obj, slot[0], C.addressof(ang))
+    tracker = F(P, I)(client_api.camera_tracker)(-1)
+    cam = F(P, P)(client_api.current_camera)(tracker)
     if cam:
-        F(None, P, P, Float)(clientbase + 0x6A81C0)(cam, C.addressof(ang), 0.0)
+        F(None, P, P, Float)(client_api.set_camera_angles)(cam, C.addressof(ang), 0.0)
 
 
 def camera_at(world, observer, request):
     p = world.player
     rt = p.runtime
     spectator, obs = observer
-    clientbase = rt.client
+    client_api = rt.client
     width, height, hwnd = rt.surface.width, rt.surface.height, rt.surface.hwnd
-    owner = ptr(clientbase + 0x40D66D0)
+    owner = ptr(client_api.view_owner)
     require(owner and ptr(owner), "view owner absent")
     setup = invoke(owner, 6, P, (I, -1))
     require(setup and not shown(hwnd), "view unavailable")
@@ -200,7 +202,7 @@ def camera_at(world, observer, request):
     mode = invoke(obs, 30, I)
     target = invoke(obs, 32, P)
     is_spectator = invoke(spectator, 347, B)
-    confirmed = F(P, I)(clientbase + 0x18373D0)(0) == spectator
+    confirmed = F(P, I)(client_api.local_pawn)(0) == spectator
     require(
         mode == 4
         and not target
@@ -211,12 +213,12 @@ def camera_at(world, observer, request):
     )
     confirm_pose(xyz + rot + (fov,), request)
     require(
-        not B.from_address(ptr(clientbase + 0x40CD9D0) + 0x58).value,
+        not B.from_address(ptr(client_api.director_state) + 0x58).value,
         "Client changed spectator director",
     )
     require(
         integer(p.local + 0x3A0) == p.tick
-        and not B.from_address(ptr(clientbase + 0x35F7890) + 0x40).value,
+        and not B.from_address(ptr(client_api.loop_state) + 0x40).value,
         "Camera still simulating",
     )
     p.verify()
@@ -225,14 +227,14 @@ def camera_at(world, observer, request):
 
 def completed(world, view, interval):
     player = world.player
-    clientbase = player.runtime.client
+    client_api = player.runtime.client
     local, session = player.local, world.session
     target = struct.unpack("<7f", C.string_at(session + 0x1180, 28))
     tick = player.tick
     world_time = D.from_address(session + 0x3360).value
     clocks = [
         integer(local + 0x3A0),
-        integer(ptr(clientbase + 0x35F7890) + 0x44),
+        integer(ptr(client_api.loop_state) + 0x44),
         Float.from_address(local + 0xC0).value / interval,
         world_time / interval,
     ]

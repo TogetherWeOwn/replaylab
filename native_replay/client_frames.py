@@ -16,6 +16,7 @@ from client_view import (
     Float,
     actor,
     camera_at,
+    class_id,
     completed,
     frame_identities,
     free_camera,
@@ -205,10 +206,80 @@ def simulate(world, interval, dispatch, event_data):
     require(not B.from_address(ns + 0x6A).value, "Pending client change")
 
 
-def capture(world: World, shot: Shot, critical):
+REPLAY_FRAME_SYSTEMS = frozenset(
+    {
+        "CCitadelVScriptGameSystem@@",
+        "CBodyGameSystem@@",
+        "CPhysicsGameSystem@@",
+        "CSparseShadowTreeGameSystem@@",
+        "CGameJobSystem@@",
+        "CSpawnGroupMgrGameSystem@@",
+    }
+)
+OTHER_FRAME_SYSTEMS = frozenset(
+    {"C_Peer2PeerInit@@", "CCitadelClientGCSystem@@", "CCitadelSteamInputHandler@@"}
+)
+FRAME_SLOT = 48
+
+
+def replay_callbacks(registered):
+    names = [name for name, _ in registered]
+    require(
+        len(names) == len(set(names))
+        and set(names) == REPLAY_FRAME_SYSTEMS | OTHER_FRAME_SYSTEMS
+        and len({obj for _, obj in registered}) == len(names)
+        and all(obj for _, obj in registered),
+        "Unrecognized frame listeners",
+    )
+    return tuple(
+        (i, obj)
+        for i, (name, obj) in enumerate(registered)
+        if name in REPLAY_FRAME_SYSTEMS
+    )
+
+
+def end_frame(rt, interval):
+    """Run Valve's replay callbacks in registration order without starting peer services."""
+    client = rt.client
+    require(
+        FRAME_SLOT < integer(client.system_event_count) <= 256
+        and integer(client.boundary_index) == FRAME_SLOT,
+        "Frame boundary registration changed",
+    )
+    table = ptr(client.system_event_table)
+    require(table, "Client event table unavailable")
+    entry = table + FRAME_SLOT * 24
+    count, data = integer(entry), ptr(entry + 8)
+    require(
+        count == len(REPLAY_FRAME_SYSTEMS | OTHER_FRAME_SYSTEMS) and data,
+        "Unexpected frame listener count",
+    )
+    ids = tuple(ptr(data + 8 * i) for i in range(count))
+    registered = [(class_id(rt.modules, obj), obj) for obj in ids]
+    selected = replay_callbacks(registered)
+    dt = (Float * 1)(interval)
+    render = rt.host.interfaces["RenderService_001"]
+    require(render == rt.base + 0x8B4670, "Unexpected render service")
+    client_base = rt.modules["client"]._handle
+    image_end = client_base + integer(client_base + integer(client_base + 60) + 80)
+    for i, obj in selected:
+        require(
+            ptr(client.system_event_table) == table
+            and integer(entry) == count
+            and ptr(entry + 8) == data
+            and ptr(data + 8 * i) == obj
+            and class_id(rt.modules, obj) == registered[i][0]
+            and client_base < ptr(ptr(obj) + 8 * FRAME_SLOT) < image_end,
+            "Frame listeners changed",
+        )
+        invoke(obj, FRAME_SLOT, None, (P, C.addressof(dt)))
+    F(None, P, P)(rt.base + 0x1E62F0)(render, C.addressof(dt))
+
+
+def capture(world: World, shot: Shot, critical, endpoints):
     p = world.player
     rt = p.runtime
-    clientbase = rt.client
+    client_api = rt.client
     host = rt.host
     tier = host.modules["tier0"]
     dx = host.modules["rendersystemdx11"]._handle
@@ -250,8 +321,8 @@ def capture(world: World, shot: Shot, critical):
 
     pool = P.in_dll(tier, "g_pThreadPool").value
     require(
-        ptr(clientbase + 0x42906D0) == host.interfaces["Source2EngineToServer001"]
-        and ptr(clientbase + 0x4290660) == host.interfaces["VPhysics2_Interface_001"],
+        ptr(client_api.server_engine) == host.interfaces["Source2EngineToServer001"]
+        and ptr(client_api.physics) == host.interfaces["VPhysics2_Interface_001"],
         "unset boundary service",
     )
     require(
@@ -308,6 +379,7 @@ def capture(world: World, shot: Shot, critical):
     )
     first_draw = WARMUP - 2
     for step in range(WARMUP + 1):
+        endpoints.check()
         scene_enter()
         try:
             check_dev("enter")
@@ -339,7 +411,7 @@ def capture(world: World, shot: Shot, critical):
             if step >= 3:
                 pre_output(step)
             if step == 3:
-                free_camera(clientbase, *observer, shot.pose)
+                free_camera(client_api, *observer, shot.pose)
             if draw:
                 require_view()
                 check_dev("pre-output")
@@ -399,7 +471,8 @@ def capture(world: World, shot: Shot, critical):
             )
             require(integer(gpu + 0x20) == before + 1, "frame clock mismatch")
             check_dev("closed")
-            dispatch(0x5B8610, (Float * 1)(interval), "EventFrameBoundary_t")
+            end_frame(rt, interval)
+            endpoints.check()
             require(presented == draw, "Unexpected presentation status")
         finally:
             if integer(scene + 0x2B88) == current_tid:

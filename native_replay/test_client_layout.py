@@ -1,0 +1,131 @@
+"""Verify registration, patch selection and address binding without starting the game."""
+
+import json
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from client_frames import replay_callbacks
+from client_layout import Libraries, select_layout
+
+
+class PlaybackEvents(unittest.TestCase):
+    systems = (
+        "CCitadelVScriptGameSystem@@",
+        "CBodyGameSystem@@",
+        "CPhysicsGameSystem@@",
+        "C_Peer2PeerInit@@",
+        "CSparseShadowTreeGameSystem@@",
+        "CGameJobSystem@@",
+        "CCitadelClientGCSystem@@",
+        "CSpawnGroupMgrGameSystem@@",
+        "CCitadelSteamInputHandler@@",
+    )
+
+    def test_only_replay_callbacks_in_client_order(self):
+        for sequence in (self.systems, self.systems[::-1]):
+            table = list(zip(sequence, range(1, 10), strict=True))
+            order = replay_callbacks(table)
+            self.assertEqual(len(order), 6)
+            self.assertEqual(tuple(sorted(order)), order)
+            self.assertEqual(
+                [table[i][0] for i, obj in order if table[i][1] == obj],
+                [
+                    name
+                    for name in sequence
+                    if name
+                    not in (
+                        "C_Peer2PeerInit@@",
+                        "CCitadelClientGCSystem@@",
+                        "CCitadelSteamInputHandler@@",
+                    )
+                ],
+            )
+
+    def test_rejects_unknown_listener_or_reused_slot(self):
+        table = list(zip(self.systems, range(1, 10), strict=True))
+        for bad in (
+            table[:-1],
+            table + [table[1]],
+            table[1:] + [("NEW", 10)],
+            table[1:] + [(self.systems[0], 8)],
+            table[1:] + [(self.systems[0], 0)],
+        ):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(ValueError, "frame listeners"),
+            ):
+                replay_callbacks(bad)
+
+
+class ClientLayouts(unittest.TestCase):
+    def setUp(self):
+        manifest = Path(__file__).with_name("client_modules.json")
+        self.variants = json.loads(manifest.read_bytes())["variants"]
+
+    def test_selects_each_approved_bundle_independent_of_order(self):
+        for version in self.variants:
+            known = version["hashes"]
+            layout = select_layout(self.variants[::-1], known)
+            bound = Libraries({}, layout)
+            for i, name in enumerate(sorted(known), 1):
+                handle = i << 32
+                with patch(
+                    "client_layout.C.CDLL", return_value=SimpleNamespace(_handle=handle)
+                ):
+                    bound.load(name, Path(name + ".dll"))
+                expected = version["symbols"][name]
+                addresses = getattr(bound, name)._asdict()
+                self.assertEqual(
+                    addresses, {k: handle + int(rva, 16) for k, rva in expected.items()}
+                )
+
+    def test_incomplete_or_unknown_build_never_selects_the_closest_layout(self):
+        variants = self.variants
+        for version in variants:
+            hashes = version["hashes"]
+            for name in hashes:
+                missing = hashes.copy()
+                del missing[name]
+                with self.assertRaises(ValueError):
+                    select_layout(variants, missing)
+                with self.assertRaises(ValueError):
+                    select_layout(variants, hashes | {name: "0" * 64})
+            with self.assertRaises(ValueError):
+                select_layout([*variants, version], hashes)
+
+    def test_does_not_mix_old_client_and_new_server(self):
+        by_client = {v["hashes"]["client"]: v["hashes"] for v in self.variants}
+        original = by_client[
+            "a90c0374b9f4851a66d96377bd9cc6c19d7b68c0a955af77c8fd4f08475356a5"
+        ]
+        update = by_client[
+            "8e218d0fcb78c2d56eb684cec53d4cc6938417797e8960dd80f8a8c443660583"
+        ]
+        with self.assertRaises(ValueError):
+            select_layout(self.variants, update | {"client": original["client"]})
+        a, b = [select_layout(self.variants, hashes) for hashes in (original, update)]
+        self.assertEqual(b["server"].update_jobs, 0x1D42510)
+        self.assertEqual(a["client"].local_pawn, 0x18373D0)
+        self.assertEqual(b["client"].local_pawn, 0x18373B0)
+        self.assertEqual(b["panorama"].window_type, a["panorama"].window_type)
+
+    def test_incomplete_or_malformed_symbols_rejected_before_loading(self):
+        variant = self.variants[0]
+        installed = variant["hashes"]
+        data = variant["symbols"]
+        client = data["client"]
+        for malformed in (
+            {},
+            client | {"typo": "0x1000"},
+            client | {"local_pawn": -1},
+            client | {"local_pawn": "0x0"},
+        ):
+            with self.assertRaises(ValueError):
+                select_layout(
+                    [variant | {"symbols": data | {"client": malformed}}], installed
+                )
+        layout = select_layout(self.variants, installed)
+        with self.assertRaises(ValueError):
+            Libraries({"client": object()}, layout)

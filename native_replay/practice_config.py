@@ -57,7 +57,7 @@ def practice_options(game: Path):
 
 class PracticeSettings:
     def __init__(self, rt, settings):
-        self.cv = ptr(rt.modules["server"]._handle + 0x4815A48)
+        self.cv = ptr(rt.modules.server.convars)
         self.tier = rt.modules["tier0"]._handle
         require(
             self.cv
@@ -127,11 +127,12 @@ def check_local(addr):
 
 
 def local_session(rt):
-    sv = rt.modules["server"]._handle
+    sv = rt.modules.server
     tier = rt.modules["tier0"]
     cfg = rt.host.interfaces["GameConfigServerV001"]
     require(
-        ptr(cfg) == sv + 0x2D19AA0 and ptr(ptr(cfg) + 21 * 8) == sv + 0x1D9D7D0,
+        ptr(cfg) == sv.config_owner_type
+        and ptr(ptr(cfg) + 21 * 8) == sv.configure_local,
         "Server configuration changed",
     )
     makekv = F(P, S, S, P)(("?FromString@KeyValues@@SAPEAV1@PEBD0PEAPEBD@Z", tier))
@@ -150,15 +151,15 @@ def local_session(rt):
     storage = (C.c_uint64 * 20)()
     opts = C.addressof(storage)
     require(
-        F(P, P, P, B)(sv + 0x1BE7B50)(opts, None, False) == opts
-        and ptr(opts) == sv + 0x311D5E0,
+        F(P, P, P, B)(sv.init_session)(opts, None, False) == opts
+        and ptr(opts) == sv.session_message_type,
         "session config",
     )
-    storage[0] = sv + 0x3178C80
+    storage[0] = sv.base_options_type
     storage[2] |= 0x20
-    empty = F(P, P, P)(sv + 0x236E0A0)(opts + 0x58, None)
+    empty = F(P, P, P)(sv.init_payload)(opts + 0x58, None)
     require(empty and not integer(empty + 0x10), "session data")
-    storage[0] = sv + 0x3178D10
+    storage[0] = sv.session_options_type
     require(invoke(cfg, 21, B, (P, kv), (P, opts)), "session refused")
     check_local(opts)
     return kv

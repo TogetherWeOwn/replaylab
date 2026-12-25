@@ -32,7 +32,7 @@ class LocalMatch:
 
     @property
     def sv(self):
-        return self.rt.modules["server"]._handle
+        return self.rt.modules.server
 
     def check(self):
         require(
@@ -61,11 +61,11 @@ class LocalMatch:
         require(not ptr(nss + 0x150), "World did not close")
         invoke(loop, 1, None)
         invoke(lf, 3, None, (P, loop))
-        decals = sv + 0x39DC2E0
-        require(ptr(decals) == sv + 0x3160808, "unknown emitter")
+        decals = sv.decals
+        require(ptr(decals) == sv.decals_type, "unknown emitter")
         loaded = integer(decals + 32)
         if loaded:
-            require(0 < loaded < 100 and ptr(sv + 0x4815B20), "invalid level data")
+            require(0 < loaded < 100 and ptr(sv.level_data), "invalid level data")
             invoke(decals, 4, None)
         require(not integer(decals + 32), "decal assets still active")
         host.invoke(rs, 5, None)
@@ -92,7 +92,7 @@ def prepare(match, tasks):
     host, sv, base = match.rt.host, match.sv, match.rt.base
     host.invoke(rs, 14, None)
     require(
-        len(tasks) == 4 and all(ptr(j) == sv + 0x2DFB080 for j in tasks[:3]),
+        len(tasks) == 4 and all(ptr(j) == sv.manifest_task_type for j in tasks[:3]),
         "stage list",
     )
     for j in tasks[:3]:
@@ -136,11 +136,11 @@ def prepare(match, tasks):
 
 
 def start(rt, options, endpoints):
-    host, base, sv = rt.host, rt.base, rt.modules["server"]._handle
+    host, base, sv = rt.host, rt.base, rt.modules.server
     nss = host.interfaces["NetworkServerService_001"]
     ns = host.interfaces["NetworkSystemVersion001"]
     require(
-        ptr(sv + 0x4558360) and not ptr(nss + 0x150) and not integer(ns + 0x98),
+        ptr(sv.level_service) and not ptr(nss + 0x150) and not integer(ns + 0x98),
         "Previous server or missing navigation",
     )
     kv = local_session(rt)
@@ -165,18 +165,18 @@ def start(rt, options, endpoints):
     )
     endpoints.check()
     require(
-        B.from_address(sv + 0x38C97F0).value
-        and F(P, P, I)(sv + 0x8215C0)(sv + 0x38C97C0, 1),
+        B.from_address(sv.local_ready).value
+        and F(P, P, I)(sv.lookup_local)(sv.local_registry, 1),
         "required bot profiles unavailable",
     )
-    lf = sv + 0x39DFE60
+    lf = sv.loop_factory
     require(
-        ptr(lf) == sv + 0x3176250 and not ptr(sv + 0x455FF18),
+        ptr(lf) == sv.loop_factory_type and not ptr(sv.loop_delegate),
         "local game factory unavailable",
     )
     loop = invoke(lf, 2, P)
     require(
-        loop and ptr(loop) == sv + 0x3178DD0 and ptr(sv + 0x455FF18) == loop + 16,
+        loop and ptr(loop) == sv.loop_type and ptr(sv.loop_delegate) == loop + 16,
         "loop mismatch",
     )
     tasks = []
@@ -239,17 +239,17 @@ def one_tick(match):
     tell(0x5B92C0, last)
     tell(0x5B9170, post)
     tell(0x5B8AE0, srvstep)
-    jobsys = sv + 0x39DDF30
+    jobsys = sv.jobs
     require(
-        ptr(jobsys) == sv + 0x3168008
-        and ptr(ptr(jobsys) + 48 * 8) == sv + 0x1D41BF0
-        and ptr(sv + 0x39D6330) == ptr(base + 0x5B8610),
+        ptr(jobsys) == sv.jobs_type
+        and ptr(ptr(jobsys) + 48 * 8) == sv.update_jobs
+        and ptr(sv.boundary_event) == ptr(base + 0x5B8610),
         "game job scheduling not registered",
     )
     delta = C.c_float.from_address(srv + 0xAC).value
     require(delta == 0.015625, "unexpected tick interval")
     clk = integer(srv + 0x44)
-    pending = integer(sv + 0x48167A0)
+    pending = integer(sv.pending_jobs)
     if pending or clk < 70:
         invoke(jobsys, 48, B, (P, (C.c_float * 1)(delta)))
     if clk < 76 or not clk % 64:
@@ -354,7 +354,7 @@ def start_recording(match, tv, output: Path):
 
 
 def sample(sv, slots):
-    system = ptr(sv + 0x4559388)
+    system = ptr(sv.entities)
     require(system, "Missing entity system")
     actors = []
     for index in slots:

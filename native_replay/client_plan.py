@@ -11,6 +11,8 @@ from pathlib import Path
 
 from engine_host import require, sha, validate_game
 
+from client_layout import TYPES, select_layout
+
 
 @dataclass(frozen=True)
 class Recording:
@@ -215,21 +217,107 @@ def steam_build(game: Path):
     return int(build)
 
 
+def module_path(game, name):
+    root = game / "citadel" if name in {"host", "client", "server"} else game
+    return root / "bin" / "win64" / (name + ".dll")
+
+
+def module_catalog():
+    catalog = read_document(Path(__file__).with_name("client_modules.json"))
+    common = catalog["common"]
+    core = read_document(Path(__file__).with_name("profile.json"))["modules"]
+    require(
+        not (common.keys() | core.keys()) & TYPES.keys(), "Conflicting client profile"
+    )
+    require(
+        all(core[name] == common[name] for name in core.keys() & common.keys()),
+        "Conflicting core profiles",
+    )
+    return core, common, catalog["variants"]
+
+
+def installed_variant(game):
+    return {name: sha(module_path(game, name)) for name in TYPES}
+
+
+def confirm_loaded(game, loaded, practice=False):
+    core, common, variants = module_catalog()
+    expected = core | common
+    required = set(TYPES) | {
+        "engine2",
+        "tier0",
+        "steam_api64",
+        "scenesystem",
+        "animationsystem",
+        "particles",
+        "materialsystem2",
+        "rendersystemdx11",
+        "worldrenderer",
+        "filesystem_stdio",
+    }
+    if practice:
+        required.add("navsystem")
+    require(
+        isinstance(loaded, dict) and required <= loaded.keys(),
+        "Missing engine module evidence",
+    )
+    hashes = {name: loaded[name] for name in TYPES}
+    require(
+        hashes == installed_variant(game), "Receipt belongs to another installation"
+    )
+    select_layout(variants, hashes)
+    for name in loaded.keys() - TYPES.keys():
+        require(
+            name in expected and loaded[name] == expected[name],
+            "Unknown installed module " + name,
+        )
+
+
+def loaded_modules(game, modules, practice=False):
+    import ctypes as C
+
+    core, common, _ = module_catalog()
+    kernel = C.WinDLL("kernel32", use_last_error=True)
+    module = kernel.GetModuleHandleW
+    module.argtypes = [C.c_wchar_p]
+    module.restype = C.c_void_p
+    filename = kernel.GetModuleFileNameW
+    filename.argtypes = [C.c_void_p, C.POINTER(C.c_wchar), C.c_uint32]
+    filename.restype = C.c_uint32
+    buf = C.create_unicode_buffer(32768)
+    seen = {}
+    for name in sorted(core.keys() | common.keys() | TYPES.keys()):
+        handle = module(name + ".dll")
+        if name in modules:
+            require(handle == modules[name]._handle, "Wrong loaded handle for " + name)
+        if not handle:
+            continue
+        n = filename(handle, buf, len(buf))
+        expected = module_path(game, name)
+        require(
+            0 < n < len(buf) and expected.samefile(buf.value),
+            "Wrong installed copy of " + name,
+        )
+        seen[name] = sha(expected)
+    confirm_loaded(game, seen, practice)
+    return seen
+
+
 def game_files(game: Path, *, practice=False):
     stamp = steam_build(game)
     profile = validate_game(game)
+    _, common, variants = module_catalog()
+    layout = select_layout(variants, installed_variant(game))
     files = {}
-    for name, digest in read_document(
-        Path(__file__).with_name("client_modules.json")
-    ).items():
+    for name in (*common, *TYPES):
         if name == "navsystem" and not practice:
             continue
-        root = game / "citadel" if name in {"host", "client", "server"} else game
-        p = root / "bin" / "win64" / (name + ".dll")
-        require(sha(p) == digest, "Client ABI needs verification for " + name)
+        p = module_path(game, name)
+        if name in common:
+            require(sha(p) == common[name], "Client ABI needs verification for " + name)
         files[name] = p
     require(steam_build(game) == stamp, "Steam build changed during file verification")
-    return profile, files
+    return profile, files, layout
 
 
 def uint(data, pos, end):

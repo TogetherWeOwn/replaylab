@@ -12,6 +12,7 @@ from client_demo import WARMUP
 from client_plan import (
     Shot,
     Subject,
+    confirm_loaded,
     inspect_recording,
     natural,
     read_document,
@@ -228,6 +229,7 @@ def load_practice(directory, game, expected_seconds=None):
     audit = directory / "audit.json"
     demo = directory / "practice.dem"
     doc = read_document(receipt)
+    confirm_loaded(game, doc.get("loaded_modules"), practice=True)
     seconds = seconds_ok(doc["seconds"])
     require(
         (expected_seconds is None or expected_seconds == seconds)

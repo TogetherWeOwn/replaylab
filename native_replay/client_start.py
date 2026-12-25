@@ -9,6 +9,7 @@ from pathlib import Path
 
 from engine_host import F, Factory, Host, I, P, Pair, S, paths, require, rs
 
+from client_layout import Libraries
 from client_plan import game_files
 
 B = C.c_bool
@@ -29,7 +30,8 @@ def integer(a):
 
 
 class Endpoints:
-    def __init__(self):
+    def __init__(self, stop_file=None):
+        self.stop_file = stop_file
         self.checks = 0
         self.buffer = C.create_string_buffer(1 << 20)
 
@@ -54,7 +56,11 @@ class Endpoints:
                 == os.getpid()
                 for i in range(n)
             ):
-                os._exit(51)
+                try:
+                    if self.stop_file is not None:
+                        self.stop_file.touch(exist_ok=False)
+                finally:
+                    os._exit(51)
         self.checks += 1
 
 
@@ -185,12 +191,12 @@ def close_surface(surface, host, sdl, base):
     F(None, C.c_uint)(("SDL_QuitSubSystem", sdl))(0x20)
 
 
-def bind_services(host, files):
-    modules = host.modules.copy()
+def bind_services(host, files, layout):
+    modules = Libraries(host.modules, layout)
 
     def request(name, key):
         if name not in modules:
-            modules[name] = C.CDLL(str(files[name]))
+            modules.load(name, files[name])
         rc = I(-1)
         obj = Factory(("CreateInterface", modules[name]))(key.encode(), C.byref(rc))
         require(obj and rc.value == 0, "unavailable " + name + " " + key)
@@ -202,7 +208,7 @@ def bind_services(host, files):
 
     client = request("client", "Source2Client002")
     ns = request("engine2", "NetworkClientService_001")
-    require(ptr(client) - modules["client"]._handle == 0x2D8FC48, "client layout")
+    require(ptr(client) == modules.client.client_type, "client layout")
     require(ptr(ns) - modules["engine2"]._handle == 0x521DE8, "network layout")
     for mod, key in needs(client) + needs(ns):
         request(mod, key)
@@ -217,9 +223,7 @@ def bind_services(host, files):
             if key not in host.interfaces:
                 request(mod, key)
     config = request("client", "Source2ClientConfig001")
-    require(
-        ptr(config) - modules["client"]._handle == 0x2927E40, "configuration layout"
-    )
+    require(ptr(config) == modules.client.config_type, "configuration layout")
     own = invoke(config, 2, P, (S, b"GameConfigClientV001"))
     require(own == config, "configuration lookup")
     host.interfaces["GameConfigClientV001"] = config
@@ -260,7 +264,7 @@ def bind_services(host, files):
         require(
             owner
             and owner + 8 == cfg
-            and ptr(owner) == modules["server"]._handle + 0x2D19AA0,
+            and ptr(owner) == modules.server.config_owner_type,
             "GameConfigServerV001",
         )
         host.interfaces["GameConfigServerV001"] = owner
@@ -306,12 +310,12 @@ def configure(host, modules, files, registered_configs, init):
     init("Source2ClientConfig001")
     init("HostUtils001")
     for slot, k, mod, layout in [
-        (0x8B72B0, "Source2ClientConfig001", "client", 0x2927E40),
-        (0x8B72B8, "Source2ServerConfig001", "server", 0x2D19BB8),
+        (0x8B72B0, "Source2ClientConfig001", "client", modules.client.config_type),
+        (0x8B72B8, "Source2ServerConfig001", "server", modules.server.config_type),
     ]:
         ref = host.interfaces[k]
         require(
-            ptr(ref) == modules[mod]._handle + layout
+            ptr(ref) == layout
             and Factory(("CreateInterface", modules[mod]))(k.encode(), None) == ref,
             "configuration owner",
         )
@@ -420,32 +424,31 @@ def start_ui(host, modules, base, connect, init):
     require(
         ui_engine
         and invoke(ui, 13, P) == ui_engine
-        and ptr(modules["panoramauiclient"]._handle + 0x27C1C0) == ui_engine,
+        and ptr(modules.panoramauiclient.ui_engine) == ui_engine,
         "no UI object",
     )
     return ui_engine
 
 
 def bind_pipeline(host, modules, base, surface, ui_engine, init):
-    clientbase = modules["client"]._handle
+    client_api = modules.client
     uiapp = host.interfaces["PanoramaUIClient001"]
     mgr = host.interfaces["EngineServiceMgr001"]
     gpu = host.interfaces["RenderDevice003"]
     config = host.interfaces["Source2ClientConfig001"]
     chain, desc = surface.chain, surface.description
     require(
-        ptr(ui_engine) == modules["panorama"]._handle + 0x4C1A30
-        and invoke(ui_engine, 92, P),
+        ptr(ui_engine) == modules.panorama.engine_type and invoke(ui_engine, 92, P),
         "UI engine not ready",
     )
-    require(not ptr(clientbase + 0x4226340), "UI client already registered")
-    F(None, P)(clientbase + 0x23DA830)(ui_engine)
-    require(ptr(clientbase + 0x4290540) == uiapp, "missing client UI service")
+    require(not ptr(client_api.panorama_engine), "UI client already registered")
+    F(None, P)(client_api.bind_panorama)(ui_engine)
+    require(ptr(client_api.panorama_client) == uiapp, "missing client UI service")
     init("Source2Client002")
     rend = host.interfaces["RenderService_001"]
     su = host.interfaces["SceneUtils_001"]
     require(
-        ptr(clientbase + 0x42905D0) == su
+        ptr(client_api.scene_utils) == su
         and ptr(base + 0x62F740) == su
         and rend == base + 0x8B4670,
         "renderer configuration",
@@ -464,8 +467,8 @@ def bind_pipeline(host, modules, base, surface, ui_engine, init):
     )
     require(
         invoke(mgr, 19, P) == chain
-        and ptr(clientbase + 0x4290570) == gpu
-        and ptr(clientbase + 0x42905C0) == host.interfaces["SceneSystem_002"],
+        and ptr(client_api.render_device) == gpu
+        and ptr(client_api.scene_system) == host.interfaces["SceneSystem_002"],
         "surface services",
     )
     invoke(config, 12, None, (P, chain), (P, C.addressof(desc)))
@@ -475,7 +478,7 @@ def bind_pipeline(host, modules, base, surface, ui_engine, init):
 
 
 def start_loop(host, modules, startup, ui_engine, surface):
-    clientbase = modules["client"]._handle
+    client_api = modules.client
     width, height = surface.width, surface.height
     for group in (b"GameStartup",):
         h = host.invoke(
@@ -491,10 +494,10 @@ def start_loop(host, modules, startup, ui_engine, surface):
         startup.append(h)
         host.invoke(rs, 27, None, (P, h))
         host.invoke(rs, 14, None)
-    require(ptr(clientbase + 0x3AF7498), "game startup missing on client")
-    subclasses = ptr(clientbase + 0x3531A30)
+    require(ptr(client_api.startup), "game startup missing on client")
+    subclasses = ptr(client_api.subclass_system)
     require(
-        subclasses and ptr(subclasses) == clientbase + 0x29E4938,
+        subclasses and ptr(subclasses) == client_api.subclass_system_type,
         "subclass registry missing",
     )
     if not B.from_address(subclasses + 0x182).value:
@@ -502,17 +505,17 @@ def start_loop(host, modules, startup, ui_engine, surface):
         host.invoke(rs, 14, None)
     require(B.from_address(subclasses + 0x182).value, "Missing entity definitions")
     clientui = host.interfaces["Source2ClientUI001"]
-    require(ptr(clientui) == clientbase + 0x2DCEC28, "invalid client UI")
+    require(ptr(clientui) == client_api.client_ui_type, "invalid client UI")
     require(
-        ptr(clientbase + 0x4226340) in (None, ui_engine)
-        and not ptr(clientbase + 0x40EC958),
+        ptr(client_api.panorama_engine) in (None, ui_engine)
+        and not ptr(client_api.panels),
         "unexpected prior UI",
     )
-    if not ptr(clientbase + 0x4226340):
-        F(None, P)(clientbase + 0x23DA830)(ui_engine)
+    if not ptr(client_api.panorama_engine):
+        F(None, P)(client_api.bind_panorama)(ui_engine)
     ui_service = host.interfaces["GameUIService_001"]
-    root_name = S(clientbase + 0x2DCF3A8).value
-    layout = S(clientbase + 0x2994430).value
+    root_name = S(client_api.ui_root).value
+    layout = S(client_api.ui_layout).value
     require(
         root_name == b"CitadelHudRoot"
         and layout == b"file://{resources}/layout/base_hud.xml",
@@ -534,7 +537,7 @@ def start_loop(host, modules, startup, ui_engine, surface):
         (P, stack),
     )
     require(
-        window and ptr(window) == modules["panorama"]._handle + 0x4C2568,
+        window and ptr(window) == modules.panorama.window_type,
         "HUD overlay target failed",
     )
     invoke(window, 52, None, (I, 1002))
@@ -547,33 +550,34 @@ def start_loop(host, modules, startup, ui_engine, surface):
     inner = ptr(hudroot + 8)
     invoke(invoke(inner, 71, P), 38, None, (I, 0))
     loaded = invoke(inner, 15, B, (S, layout), (B, False))
-    require(loaded and ptr(clientbase + 0x40EC958), "Missing client panels")
-    loop_factory = clientbase + 0x35F0240
+    require(loaded and ptr(client_api.panels), "Missing client panels")
+    loop_factory = client_api.loop_factory
     require(
-        ptr(loop_factory) == clientbase + 0x2D606B8 and not ptr(clientbase + 0x40A6AA8),
+        ptr(loop_factory) == client_api.loop_factory_type
+        and not ptr(client_api.loop_delegate),
         "unexpected loop owner",
     )
     require(
-        ptr(clientbase + 0x4290768)
-        and ptr(clientbase + 0x4290660)
-        and ptr(clientbase + 0x4290600),
+        ptr(client_api.loop_dependency)
+        and ptr(client_api.physics)
+        and ptr(client_api.loop_service),
         "client static deps",
     )
     loop = invoke(loop_factory, 2, P)
     require(
         loop
-        and ptr(loop) == clientbase + 0x2D61E20
-        and ptr(loop + 16) == clientbase + 0x2D61E70,
+        and ptr(loop) == client_api.loop_type
+        and ptr(loop + 16) == client_api.loop_delegate_type,
         "loop class mismatch",
     )
-    require(ptr(clientbase + 0x40A6AA8) == loop + 16, "loop registration failed")
+    require(ptr(client_api.loop_delegate) == loop + 16, "loop registration failed")
     return loop_factory, loop
 
 
 @dataclass(frozen=True)
 class Runtime:
     host: Host
-    modules: dict
+    modules: Libraries
     surface: Surface
     loop: int
     pipeline: int
@@ -584,11 +588,11 @@ class Runtime:
 
     @property
     def client(self):
-        return self.modules["client"]._handle
+        return self.modules.client
 
 
 @contextmanager
-def client_session(host, game, files, sdl, tier, width, height):
+def client_session(host, game, files, layout, sdl, tier, width, height):
     objects = []
     ready = []
     registered_configs = []
@@ -598,9 +602,9 @@ def client_session(host, game, files, sdl, tier, width, height):
     practice = "navsystem" in files
     sv_active = False
     native_ui_started = False
-    modules = bind_services(host, files)
+    modules = bind_services(host, files, layout)
     base = modules["engine2"]._handle
-    clientbase = modules["client"]._handle
+    client_api = modules.client
     dll = files["engine2"]
 
     def connect(key):
@@ -691,18 +695,18 @@ def client_session(host, game, files, sdl, tier, width, height):
         else:
             init("ServerToolsInfo_001")
             init("EntitySubclassUtilsV001")
-            sv = modules["server"]._handle
-            svfactory = sv + 0x391B528
+            sv = modules.server
+            svfactory = sv.subclass_factory
             require(
-                ptr(svfactory + 0x18) == sv + 0x391B3F0
-                and ptr(sv + 0x391B3F0) == sv + 0x2DFBCB8,
+                ptr(svfactory + 0x18) == sv.subclass_system
+                and ptr(sv.subclass_system) == sv.subclass_system_type,
                 "subclass owner mismatch",
             )
-            require(not ptr(sv + 0x391B410), "subclasses double-start")
+            require(not ptr(sv.subclass_registry), "subclasses double-start")
             invoke(svfactory, 6, None)
             require(invoke(svfactory, 0, B), "server entity subclasses")
             sv_active = True
-            require(ptr(sv + 0x391B410), "subclass registry failed")
+            require(ptr(sv.subclass_registry), "subclass registry failed")
         init("NetworkService_001")
         init("NetworkServerService_001")
         init("NetworkClientService_001")
@@ -722,19 +726,19 @@ def client_session(host, game, files, sdl, tier, width, height):
         init("RenderService_001")
         connect_steam(host, dll, modinfo, modules, files, connect)
         if practice:
-            sv = modules["server"]._handle
+            sv = modules.server
             require(
-                not ptr(sv + 0x4723890) and not integer(sv + 0x4723898),
+                not ptr(sv.startup_objects) and not integer(sv.startup_count),
                 "Previous server entity system",
             )
             connect("Source2Server001")
             require(
-                ptr(sv + 0x4557D58) == host.interfaces["GameConfigServerV001"],
+                ptr(sv.config_owner) == host.interfaces["GameConfigServerV001"],
                 "Server config registration failed",
             )
             init("Source2Server001")
             require(
-                ptr(sv + 0x4559388) and ptr(sv + 0x391B410),
+                ptr(sv.entities) and ptr(sv.subclass_registry),
                 "Server initialization failed",
             )
             for slot, key in [
@@ -750,7 +754,7 @@ def client_session(host, game, files, sdl, tier, width, height):
         yield Runtime(host, modules, surface, loop, primary)
     finally:
         if loop and I.from_address(loop + 0x468).value:
-            require(ptr(clientbase + 0x35F7890), "missing loop service")
+            require(ptr(client_api.loop_state), "missing loop service")
             invoke(loop, 1, None)
         ready.sort(key=lambda t: 1 if t[0] == "NetworkClientService_001" else 0)
         for k, obj in ready[::-1]:
@@ -778,7 +782,7 @@ def client_session(host, game, files, sdl, tier, width, height):
 
 @contextmanager
 def open_client(game: Path, width: int, height: int, *, practice=False):
-    profile, files = game_files(game, practice=practice)
+    profile, files, layout = game_files(game, practice=practice)
     C.windll.kernel32.SetErrorMode(0x8003)
     with os.add_dll_directory(str(files["engine2"].parent)):
         sdl = C.CDLL(str(files["SDL3"]))
@@ -792,7 +796,9 @@ def open_client(game: Path, width: int, height: int, *, practice=False):
         try:
             host.initialize([p for p in paths if "shaders" not in p])
             protect_mt(ptr(host.interfaces["RenderDevice003"] + 0x1F1 * 8))
-            with client_session(host, game, files, sdl, tier, width, height) as runtime:
+            with client_session(
+                host, game, files, layout, sdl, tier, width, height
+            ) as runtime:
                 yield runtime
         finally:
             host.finish()

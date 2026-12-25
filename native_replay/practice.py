@@ -12,6 +12,7 @@ if __name__ == "__main__":
 
 from engine_host import require, sha
 
+from client_plan import loaded_modules
 from play import (
     capture_worker,
     game_closed,
@@ -44,11 +45,12 @@ def record(options):
         game_closed()
         build = build_identity(game)
         settings = practice_options(game)
-        endpoints = Endpoints()
+        endpoints = Endpoints(Path.cwd() / "offline-stop")
         endpoints.check()
         with open_client(game, 640, 360, practice=True) as rt:
             try:
                 first, samples = simulate(rt, settings, work, seconds, endpoints)
+                loaded = loaded_modules(game, rt.modules, practice=True)
             except (
                 ValueError,
                 OSError,
@@ -93,6 +95,7 @@ def record(options):
                 "recording_options": CAPTURE,
                 "unavailable": sorted(UNAVAILABLE),
                 "endpoint_checks": endpoints.checks,
+                "loaded_modules": loaded,
                 "replay_sha256": digest,
                 "audit_sha256": sha(audit),
                 "labels_produced": False,

@@ -151,7 +151,7 @@ def index_client(client, player, recording):
 
 
 def start_player(rt: Runtime, path: Path, recording: Recording):
-    base, clientbase = rt.base, rt.client
+    base, client_api = rt.base, rt.client
     host = rt.host
     loop = rt.loop
     ns = host.interfaces["NetworkClientService_001"]
@@ -160,14 +160,17 @@ def start_player(rt: Runtime, path: Path, recording: Recording):
     jobs = prerequisites(rt, path, recording.level)
     result = invoke(jobs[0], 3, I)
     require(result == 1 and invoke(ns, 23, P), "game client failed")
-    entity_factory = clientbase + 0x409F898
+    entity_factory = client_api.entity_factory
     require(
-        ptr(entity_factory) == clientbase + 0x2D51868, "Source2EntitySystem missing"
+        ptr(entity_factory) == client_api.entity_factory_type,
+        "Source2EntitySystem missing",
     )
     resource = host.interfaces["GameResourceServiceClientV001"]
-    require(ptr(clientbase + 0x4210388) == resource, "unbound game resource interface")
-    code = bool(ptr(clientbase + 0x40A0FA0))
-    stateptr = ptr(clientbase + 0x40A0FA0)
+    require(
+        ptr(client_api.game_resources) == resource, "unbound game resource interface"
+    )
+    code = bool(ptr(client_api.entity_system))
+    stateptr = ptr(client_api.entity_system)
     require(
         code and stateptr and ptr(stateptr + 0x2110), "missing client entity manager"
     )
@@ -191,7 +194,7 @@ def start_player(rt: Runtime, path: Path, recording: Recording):
         "player state",
     )
     require(
-        after_count > before_count and ptr(stateptr) == clientbase + 0x2D54FB0,
+        after_count > before_count and ptr(stateptr) == client_api.entity_system_type,
         "Client did not register its callbacks",
     )
     try:
@@ -219,7 +222,7 @@ def start_player(rt: Runtime, path: Path, recording: Recording):
 
 def load_world(p: Player, level):
     rt = p.runtime
-    host, jobs, local, clientbase = rt.host, p.jobs, p.local, rt.client
+    host, jobs, local, client_api = rt.host, p.jobs, p.local, rt.client
     resource = host.interfaces["GameResourceServiceClientV001"]
     task = jobs[2]
     n = integer(task + 0x18)
@@ -230,7 +233,9 @@ def load_world(p: Player, level):
     )
     for i in range(count):
         secondary = ptr(ptr(task + 0x50) + 8 * i)
-        require(ptr(secondary) == clientbase + 0x29E42A8, "unexpected load operation")
+        require(
+            ptr(secondary) == client_api.manifest_task_type, "unexpected load operation"
+        )
         require(0 <= integer(secondary + 16) <= 200, "unexpected secondary resources")
         for j in range(integer(secondary + 16)):
             handle = ptr(ptr(secondary + 24) + 8 * j)

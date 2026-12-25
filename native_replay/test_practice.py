@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from engine_host import sha
 
-from client_plan import header, inspect_recording
+from client_plan import header, inspect_recording, module_catalog
 from play import publish
 from practice_config import CAPTURE, PROFILES, UNAVAILABLE
 from practice_plan import (
@@ -219,8 +219,11 @@ class PracticeTests(unittest.TestCase):
         audit = self.root / "audit.json"
         audit.write_text(json.dumps(self.doc))
         receipt = self.root / "match.json"
+        core, common, variants = module_catalog()
+        modules = core | common | variants[0]["hashes"]
         match = {
             "schema": 1,
+            "loaded_modules": modules,
             "source": "valve_local_practice",
             "seconds": 8,
             "tick_rate": 64,
@@ -238,6 +241,7 @@ class PracticeTests(unittest.TestCase):
             "audit_sha256": sha(audit),
         }
         with (
+            patch("client_plan.installed_variant", return_value=variants[0]["hashes"]),
             patch("practice_plan.build_identity", return_value=self.build),
             patch("practice_plan.practice_options", return_value={}),
         ):
@@ -253,6 +257,13 @@ class PracticeTests(unittest.TestCase):
                 {"tick_zero": 65},
                 {"tick_rate": 32},
                 {"endpoint_checks": 0},
+                {"loaded_modules": modules | variants[1]["hashes"]},
+                {"loaded_modules": modules | {"unverified": "1" * 64}},
+                {
+                    "loaded_modules": {
+                        k: v for k, v in modules.items() if k != "navsystem"
+                    }
+                },
                 {"unavailable": []},
                 {"replay_sha256": ""},
                 {"settings": {"tv_enable": 1}},
@@ -273,6 +284,19 @@ class PracticeTests(unittest.TestCase):
         for seconds in (True, 7, 65, 8.0):
             with self.assertRaises(ValueError):
                 validate_audit(self.doc, seconds)
+
+    def test_worker_stop_message_survives_a_changed_exit_code(self):
+        def stopped(*args, cwd, **kwargs):
+            (Path(cwd) / "offline-stop").touch()
+            return SimpleNamespace(returncode=1)
+
+        out = self.root / "stopped"
+        with (
+            patch("play.subprocess.run", side_effect=stopped),
+            self.assertRaisesRegex(ValueError, "Offline check"),
+        ):
+            publish(out, self.root / "game", [], lambda p: self.fail())
+        self.assertFalse(out.exists())
 
     def test_network_stop_and_verifier_failure_publish_nothing(self):
         out = self.root / "new"

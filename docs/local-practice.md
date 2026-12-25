@@ -24,7 +24,9 @@ On success the supervisor verifies and publishes three files together.
 
 * `practice.dem` is the unmodified output from Valve's recorder. ReplayLab checks its header, packet sequence, sign-on, seek points, duration and trailer.
 * `audit.json` holds the server clock and twelve player observations at every tick from the fourth second. It includes full serials, teams, hero IDs, model availability, health status and positions.
-* `match.json` records the build, source files, recording options, endpoint check count, hashes and timing. Hashes detect changed inputs. They cannot establish who created an untrusted recording.
+* `match.json` records the build, source files, libraries found in the recording process, recording options, endpoint check count, hashes and timing. Hashes detect changed inputs. They cannot establish who created an untrusted recording.
+
+Keep the three files together. The loader checks the game build, the map and package hashes, the profile files and the loaded libraries. Receipts from before the library check lack that evidence. Preserve the old match for inspection and record a new one for this workflow. A different supported build still needs a fresh match.
 
 ## Render
 

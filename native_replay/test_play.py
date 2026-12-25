@@ -13,7 +13,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from client_plan import header, inspect_recording, sha, shot_for, steam_build
+from client_plan import (
+    header,
+    inspect_recording,
+    module_catalog,
+    sha,
+    shot_for,
+    steam_build,
+)
 from play import run, verify_result, write_capture
 
 PREFIX = b"\x0a\x08PBDEMS2\0\x2a\x05start"
@@ -33,25 +40,30 @@ class WorkerEndpoints(unittest.TestCase):
 import socket, sys
 sys.path.insert(0,sys.argv[1])
 from client_start import Endpoints
-worker = Endpoints()
+from pathlib import Path
+worker = Endpoints(Path(sys.argv[2]))
 worker.check()
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as own:
     own.bind(('127.0.0.1', 0))
     worker.check()
 """
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                "-c",
-                check,
-                str(Path(__file__).parent.resolve()),
-            ],
-            check=False,
-            timeout=10,
-        )
-        self.assertEqual(result.returncode, 51)
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "offline-stop"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    check,
+                    str(Path(__file__).parent.resolve()),
+                    str(marker),
+                ],
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 51)
+            self.assertTrue(marker.exists())
 
 
 class SteamCheck(unittest.TestCase):
@@ -271,7 +283,8 @@ class PlaybackTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             write_capture(image, 2, 2, pixels)
 
-    def test_parent_rechecks_the_plan_camera_subjects_and_clocks(self):
+    @patch("client_plan.installed_variant")
+    def test_parent_rechecks_the_plan_camera_subjects_and_clocks(self, installed):
         o = self.options
         shot = self.shot()
         p = o.output
@@ -302,10 +315,14 @@ class PlaybackTests(unittest.TestCase):
         def profile(name):
             return sha(Path(__file__).with_name(name))
 
+        core, common, variants = module_catalog()
+        installed.return_value = variants[0]["hashes"]
+        modules = core | common | variants[0]["hashes"]
         receipt = {
             "schema": 1,
+            "loaded_modules": modules,
             "use": "review_only",
-            "endpoint_checks": 4,
+            "endpoint_checks": 22,
             "labels_produced": False,
             "pipeline": "Citadel",
             "frame": frame,
@@ -321,8 +338,11 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(verify_result(p, o)["frame"]["tick"], 12)
         for key, value in (
             ("labels_produced", True),
-            ("endpoint_checks", 3),
+            ("endpoint_checks", 21),
             ("endpoint_checks", True),
+            ("loaded_modules", modules | variants[1]["hashes"]),
+            ("loaded_modules", modules | {"client": "0" * 64}),
+            ("loaded_modules", {k: v for k, v in modules.items() if k != "engine2"}),
             ("client_profile", None),
             ("width", 320),
             ("png_sha256", "f" * 64),

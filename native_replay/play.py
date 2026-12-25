@@ -20,9 +20,12 @@ if __name__ == "__main__":
 
 from engine_host import require, sha
 
+from client_demo import WARMUP
 from client_plan import (
+    confirm_loaded,
     confirm_pose,
     inspect_recording,
+    loaded_modules,
     natural,
     read_document,
     shot_for,
@@ -106,7 +109,7 @@ def capture_worker(options, practice=None):
     game = options.game
     with worker_slot():
         game_closed()
-        endpoints = Endpoints()
+        endpoints = Endpoints(Path.cwd() / "offline-stop")
         endpoints.check()
         if practice is None:
             shot = shot_for(
@@ -146,7 +149,8 @@ def capture_worker(options, practice=None):
             endpoints.check()
             if practice is not None:
                 check_players(world.player, practice)
-            pixels, frame = capture(world, shot, critical)
+            pixels, frame = capture(world, shot, critical, endpoints)
+            loaded = loaded_modules(game, rt.modules)
             meta = world.player.metadata
             meta.update(
                 {
@@ -174,6 +178,7 @@ def capture_worker(options, practice=None):
                 "schema": 1,
                 "use": "review_only",
                 "endpoint_checks": endpoints.checks,
+                "loaded_modules": loaded,
                 "labels_produced": False,
                 "source": asdict(shot),
                 "frame": frame,
@@ -193,6 +198,7 @@ def capture_worker(options, practice=None):
 
 def verify_result(output, options, practice=None):
     receipt = read_document(output / "frame.json")
+    confirm_loaded(options.game, receipt.get("loaded_modules"))
     frame = receipt["frame"]
     shot = receipt["source"]
     width = options.width
@@ -203,7 +209,7 @@ def verify_result(output, options, practice=None):
         == sha(Path(__file__).with_name("client_modules.json"))
         and receipt["render_profile"] == sha(Path(__file__).with_name("profile.json"))
         and natural(receipt["endpoint_checks"])
-        and receipt["endpoint_checks"] >= 4
+        and receipt["endpoint_checks"] >= 4 + 2 * (1 + WARMUP)
         and receipt["use"] == "review_only"
         and receipt["labels_produced"] is False,
         "Unrecognized capture type",
@@ -289,11 +295,11 @@ def publish(out, game, args, verify, timeout=180):
             stderr=subprocess.DEVNULL,
             timeout=timeout,
         )
+        if proc.returncode == 51 or (Path(tmp) / "offline-stop").exists():
+            raise ValueError(
+                "Offline check stopped the worker after a network endpoint was observed"
+            )
         if proc.returncode:
-            if proc.returncode == 51:
-                raise ValueError(
-                    "Offline check stopped the worker after a network endpoint was observed"
-                )
             error = Path(tmp) / "failure.json"
             reason = (
                 read_document(error)["reason"]

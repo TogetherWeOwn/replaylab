@@ -8,10 +8,10 @@ To create a new replay with Valve's local practice server and watch it without a
 
 ## Before running
 
-* Use 64-bit Windows, Python 3.11 or later, a D3D11 desktop and a running Steam client with access to Deadlock. The supported build at introduction is client 6957. Leave the game closed and finish any Steam update first. Steam may show the client as active during playback.
+* Use 64-bit Windows, Python 3.11 or later, a D3D11 desktop and a running Steam client with access to Deadlock. Leave the game closed. Steam may show the client as active during playback.
 * Keep the original game installation, local replay, camera study and output on the same machine. Use stock content with no custom addons. The study must contain matching `motion.json` (schema 12) and `views.json` files from the native camera planner. Use the zero-based index of a candidate in `views.json`.
-* Finish any pending Steam update first. Both playback and recording check that Steam has completed the selected build. The worker samples Windows TCP and UDP tables for its own process before startup, after opening the replay, after drawing and after shutdown. It stops on an observed endpoint. These samples do not cover the separate Steam process or every instant between checks.
-* Treat game files, studies and recordings as trusted input. An isolated child limits the impact of a failed call on the supervisor. It is not a security sandbox. This is a build-specific compatibility adapter, not a supported Valve SDK. A changed engine binary requires checking the interface layouts before enabling playback.
+* Finish any pending Steam update first. Both playback and recording check that Steam has completed the selected build. The worker samples Windows TCP and UDP tables for its own process before startup, after opening the replay, before and after each frame step, after drawing and after shutdown. If an endpoint appears, the worker leaves a stop marker in its private directory. The parent refuses to publish the frame even if process cleanup changes the exit code. These samples do not cover the separate Steam process or every instant between checks.
+* Treat game files, studies and recordings as trusted input. An isolated child limits the impact of a failed call on the supervisor. The child can access files with your account's permissions. Valve supplies the libraries. ReplayLab maintains the version-specific calls into them.
 * The example below uses an existing local camera study and an existing parent directory. Pick a fresh output name each time. Each worker copies the recording into temporary storage next to the output, then discards its temporary copy.
 
 ```powershell
@@ -25,6 +25,18 @@ if ($LASTEXITCODE) { throw 'Stopped before publication' }
 ```
 
 Widths of 640 and 1280 produce 16:9 images. These are native render sizes, separate from the square training inputs. No pixel corrections, drawn boxes or generated overlays are applied. A spectator effect, including an outline behind a wall, can still appear in the client output.
+
+## Frame processing
+
+The standalone host advances Valve's replay, simulation, scene and output events. At the end of each step it runs the registered script, body, physics, shadow, job and spawn callbacks in the order the client supplies, followed by the render service. It omits the general peer startup, coordinator and controller callbacks. An unrecognized frame listener or a changed table stops playback. A full desktop client can run additional systems.
+
+## After a Steam update
+
+Before starting the client, ReplayLab checks the installed libraries against `profile.json` and `client_modules.json`. The latter pairs each known combination of client, server and two Panorama DLLs with one set of named addresses. The first two sets cover 6957 and 6959. Selection uses file hashes. An update that keeps those binaries and changes game content can reuse the same bindings. Recheck the map, model and replay data separately.
+
+A new combination stops before startup. Check every changed interface and data layout against the installed files before adding a complete profile. A method can move within a library whose public name stayed the same. Never substitute addresses from the nearest build. Verify a downloaded replay and a fresh practice recording on the updated installation.
+
+`loaded_modules` lists the profiled libraries the worker found in its process. ReplayLab checks their installed paths and file hashes, then checks the four variable hashes against the current installation again before publishing. The list excludes system and graphics driver libraries. It cannot prove every game feature ran or every asset contributed pixels.
 
 ## What to check
 
