@@ -34,7 +34,9 @@ The standalone host advances Valve's replay, simulation, scene and output events
 
 ## After a Steam update
 
-Before starting the client, ReplayLab checks the installed libraries against `profile.json` and `client_modules.json`. The latter pairs each known combination of client, server and two Panorama DLLs with one set of named addresses. The first three sets cover 6957, 6959 and 6960. Selection uses file hashes. For 6960 the observer pawn changed its method order. ReplayLab checks the actual pawn type before requesting the spectator view. An update that keeps those binaries and changes game content can reuse the same bindings. Recheck the map, model and replay data separately.
+Before starting the client, ReplayLab checks the installed libraries against `profile.json` and `client_modules.json`. The second file selects one layout from the hashes of the client, server and two Panorama DLLs. It covers 6957, 6959, 6960 and 6961. The observer pawn changed its method order in 6960, so ReplayLab checks its type before requesting the spectator view. The 6961 update changed both the client and the server. Mixing either new DLL with its 6960 counterpart fails before startup.
+
+An update that keeps those binaries and changes game content can reuse the same layout. Recheck the map, model and replay data separately. When extending the catalog, keep its previous SHA-256 in `archived_profiles` only for layouts it already described. The exporter uses that history to verify previously measured frames. It cannot authorize a different library combination.
 
 A new combination stops before startup. Check every changed interface and data layout against the installed files before adding a complete profile. Never substitute addresses from the nearest build. Verify a downloaded replay and a fresh practice recording on the updated installation.
 

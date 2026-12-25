@@ -138,7 +138,10 @@
         "panoramauiclient": {
           "ui_engine": "0x27c1c0"
         }
-      }
+      },
+      "archived_profiles": [
+        "af137ff90a566ec6b374ffc0458df634a413f8807b9cbdc14fb0a1c81eede15c"
+      ]
     },
     {
       "hashes": {
@@ -250,7 +253,8 @@
         "enable_rendering": "0xaedef0"
       },
       "archived_profiles": [
-        "6c1deb0c991ae70df91677723cd558ce88b720d010d55cf85c7949aa6c6ef6ec"
+        "6c1deb0c991ae70df91677723cd558ce88b720d010d55cf85c7949aa6c6ef6ec",
+        "af137ff90a566ec6b374ffc0458df634a413f8807b9cbdc14fb0a1c81eede15c"
       ]
     },
     {
@@ -361,6 +365,119 @@
       "measurement": {
         "render_type": "0x29a2e28",
         "enable_rendering": "0xaf22e0"
+      },
+      "archived_profiles": [
+        "af137ff90a566ec6b374ffc0458df634a413f8807b9cbdc14fb0a1c81eede15c"
+      ]
+    },
+    {
+      "hashes": {
+        "client": "e65c0eff8c5073b398b28fa44546c80e49bc3df38b9a3b67ac5af250cc3fe571",
+        "server": "3f2673571a877880e2f6c11c1e8bca47f155aedca72162603555d455fba0ef47",
+        "panorama": "50283fba567de5032719c4138cbff27d77dbe98298651c9c29392ad42da73383",
+        "panoramauiclient": "9c20c15371fc4efb7f91c2981ca4b0d9cb71c5a3cdc3b8455c0aee8d0b185e3f"
+      },
+      "symbols": {
+        "client": {
+          "bind_panorama": "0x23ded90",
+          "boundary_index": "0x35382a0",
+          "camera_tracker": "0x66e720",
+          "client_type": "0x2d95690",
+          "client_ui_type": "0x2dd46f8",
+          "config_type": "0x292c078",
+          "controller_pawn": "0x1806b30",
+          "current_camera": "0x671ac0",
+          "director": "0x40d6948",
+          "director_state": "0x40d6950",
+          "entity_factory": "0x40a8818",
+          "entity_factory_type": "0x2d571c8",
+          "entity_system": "0x40a9f20",
+          "entity_system_type": "0x2d5a910",
+          "game_resources": "0x4219318",
+          "input_service": "0x34f6378",
+          "local_pawn": "0x183b980",
+          "loop_delegate": "0x40afa28",
+          "loop_delegate_type": "0x2d677d0",
+          "loop_dependency": "0x4299708",
+          "loop_factory": "0x35f6850",
+          "loop_factory_type": "0x2d66018",
+          "loop_service": "0x42995a0",
+          "loop_state": "0x35fde90",
+          "loop_type": "0x2d67780",
+          "manifest_task_type": "0x29e9878",
+          "observer_controller": "0x1944a80",
+          "observer_pawn_type": "0x28d6b38",
+          "observer_services_type": "0x295ca60",
+          "observer_slot": "0x1808550",
+          "panels": "0x40f5898",
+          "panorama_client": "0x42994e0",
+          "panorama_engine": "0x422f2e0",
+          "physics": "0x4299600",
+          "render_device": "0x4299510",
+          "scene_system": "0x4299560",
+          "scene_utils": "0x4299570",
+          "select_director": "0x64a5b0",
+          "server_engine": "0x4299670",
+          "set_abs_angles": "0xb65870",
+          "set_abs_origin": "0xb65930",
+          "set_camera_angles": "0x6a83a0",
+          "set_view_angles": "0x1a502f0",
+          "startup": "0x3b003e8",
+          "subclass_system": "0x35380a0",
+          "subclass_system_type": "0x29e9f08",
+          "system_event_count": "0x3bc4328",
+          "system_event_table": "0x3bc4330",
+          "ui_layout": "0x29998b0",
+          "ui_root": "0x2dd4e78",
+          "view_owner": "0x40df650"
+        },
+        "server": {
+          "base_options_type": "0x317ee90",
+          "boundary_event": "0x39ddba0",
+          "config_owner": "0x4561fb8",
+          "config_owner_type": "0x2d1ead8",
+          "config_type": "0x2d1ebf0",
+          "configure_local": "0x1da2f50",
+          "convars": "0x481fcc8",
+          "decals": "0x39e3b50",
+          "decals_type": "0x3166a18",
+          "entities": "0x45635e8",
+          "init_payload": "0x23738b0",
+          "init_session": "0x1becfd0",
+          "jobs": "0x39e57a0",
+          "jobs_type": "0x316e218",
+          "level_data": "0x481fda0",
+          "level_service": "0x45625c0",
+          "local_ready": "0x38d0970",
+          "local_registry": "0x38d0940",
+          "lookup_local": "0x821d80",
+          "loop_delegate": "0x456a198",
+          "loop_factory": "0x39e76e0",
+          "loop_factory_type": "0x317c460",
+          "loop_type": "0x317efe0",
+          "manifest_task_type": "0x2e01300",
+          "pending_jobs": "0x4820a20",
+          "session_message_type": "0x31237f0",
+          "session_options_type": "0x317ef20",
+          "startup_count": "0x472db18",
+          "startup_objects": "0x472db10",
+          "subclass_factory": "0x3922d38",
+          "subclass_registry": "0x3922c20",
+          "subclass_system": "0x3922c00",
+          "subclass_system_type": "0x2e01f38",
+          "update_jobs": "0x1d47370"
+        },
+        "panorama": {
+          "engine_type": "0x4c1a30",
+          "window_type": "0x4c2568"
+        },
+        "panoramauiclient": {
+          "ui_engine": "0x27c200"
+        }
+      },
+      "measurement": {
+        "render_type": "0x29a2df8",
+        "enable_rendering": "0xaf24c0"
       }
     }
   ]
