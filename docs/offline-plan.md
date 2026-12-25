@@ -14,6 +14,19 @@ if ($LASTEXITCODE) { throw 'Planning failed' }
 
 Choose a new output directory. Replace the example match ID with one in the verified library for the installed client. Use `import-replay` to validate a local recording first. The fetcher rejects a known client mismatch before the full indexing pass. Use `--encounters neutrals` (the default), `troopers`, `summons` or `all`. To inspect damage directly, use `combat MATCH OUT.json` with the same optional `--prepared` argument. A direct hero bullet hit on a summon supplies its own time. It does not imply a counterattack. Neutrals and lane troopers require a matching return hit. Recording identity and the final parsed client are still checked.
 
+## Split a large study
+
+Use `--study-part 1/4` to verify one part of a recording first. Keep the same match, installation and encounter settings for each part. Choose a new directory each time.
+
+```powershell
+& $lab offline-plan 160651608 "${plan}-part1" --encounters all --study-part 1/4
+& $lab offline-plan 160651608 "${plan}-part2" --encounters all --study-part 2/4
+```
+
+ReplayLab scans the match and groups all supported camera angles by tick. Part 1 of 4 takes the first, fifth and ninth distinct ticks and keeps going in that order. Part 2 takes the second, sixth and tenth. Parts 3 and 4 cover the rest. The selected views retain all actors and pass the same pose and visibility checks as a full study. A part without a candidate tick stops before publication. Omit the option for a full study.
+
+`study.json` records the part as `N/M`. Both values must be positive decimal integers without leading zeros. M ranges from 2 to 65535. N cannot exceed M. Match and exchange counts describe the full scan. Camera counts, view numbers, pose checks and the queue belong to this directory. The queue applies its spacing and zone limits within each part. Combining the short queues can give different choices from a single full study.
+
 ## What changes on a game update
 
 The live command checks the installation, extractor, recording and local cache. If a derived map file is missing, ReplayLab can rebuild it from verified map inputs for the same source. A new Steam build also qualifies for reuse when the map, extractor, shader indexes, search paths and compiled Midtown dependencies still match. ReplayLab compares the package priority, name, size, CRC, dependencies, shadowed names and unresolved names. It decodes the retained scene textures and verifies the hashes of all copied scene inputs. It re-extracts the three gameplay definition files for the new build. If the check fails, the extractor runs on the whole map again. Actor and NPC definition checks run when the map is reusable too. A successful generation is published only after the consistency checks pass. The command stops if Steam has a patch pending. Let Steam finish and rerun it. Verified earlier generations stay available for analysis. An incompatible recording never becomes current by being reindexed.

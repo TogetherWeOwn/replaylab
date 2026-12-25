@@ -25,6 +25,17 @@ $work = "D:\ReplayLabReview"
 * By default ReplayLab takes the first three cameras in each verified plan queue, or fewer if the queue is shorter. `--limit` accepts 1 through 32 and counts attempts, including held views. `--per-zone` controls how many entries to plan per screen region for a fresh study.
 * `--no-spectator-glow` asks the client to turn off its spectator highlights for players and troopers. ReplayLab checks those settings during measurement on supported builds. Inspect other effects in the original color image.
 
+## Start with part of a long match
+
+`--limit` controls how many views the client attempts after planning. To reduce the number of replay moments that need pose checks, use [a study part](offline-plan.md#split-a-large-study) with `--matches` or `--download`. Both `client-batch` and `engine-batch` support it. For example, take every fourth eligible moment from a local recording and attempt two views.
+
+```powershell
+& $lab client-batch "$work\part1" --matches 160651608 --study-part 1/4 --limit 2 --varied --no-spectator-glow
+& $lab client-batch "$work\part1" --resume
+```
+
+Use the same match ID in a new directory for the next part. A new download can select a different match. An existing `--plan` already contains its camera selection. Resuming reads the saved part from the batch. Neither command accepts a new part. Keep all views from the same recording in one dataset split.
+
 ## Try different subjects
 
 Use `--varied` with a plan, local matches or a download when the first few queue entries repeat the same fight. ReplayLab ranks every eligible camera in each study. A choice can fall outside the short list in `queue.json`. The queue stays intact, and the same spacing and screen region limits apply.

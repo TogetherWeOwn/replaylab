@@ -211,6 +211,9 @@ enum Action {
         /// Maximum encounters per screen zone, including the four edges.
         #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u8).range(1..=32))]
         per_zone: u8,
+        /// Check every Mth candidate tick starting at N. Keep all its camera angles.
+        #[arg(long, value_name = "N/M")]
+        study_part: Option<plan::fights::StudyPart>,
     },
     /// Find and measure both participants in neutral counterattacks from one verified demo.
     FightStudy {
@@ -880,6 +883,7 @@ fn main() -> Result<()> {
             prepared,
             per_zone,
             encounters,
+            study_part,
         } => {
             use plan::fights::{Clock, Participants, StudyMode};
             plan::fights::study(
@@ -891,6 +895,7 @@ fn main() -> Result<()> {
                 StudyMode::Offline {
                     per_zone,
                     encounters,
+                    study_part,
                 },
             )?;
         }
@@ -1005,6 +1010,8 @@ fn offline_plan_requires_an_explicit_match_and_bounded_zone_budget() {
         }
     ));
     assert!(parse(&["--encounters", "all"]).is_ok());
+    assert!(parse(&["--study-part", "2/4", "--encounters", "all"]).is_ok());
+    assert!(parse(&["--study-part", "0/2"]).is_err());
     assert!(parse(&["--encounters", "bosses"]).is_err());
     assert!(parse(&["--per-zone", "0"]).is_err());
     assert!(parse(&["--per-zone", "33"]).is_err());

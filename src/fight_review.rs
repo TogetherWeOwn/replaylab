@@ -396,6 +396,10 @@ fn validated(views: &[FightView], study: &Value, dir: &Path) -> Result<(Motion, 
     let verify = study["verify_repeats"] == true;
     let props = study["check_breakables"] == true;
     let offline = study["schema"] == 6;
+    if let Some(part) = study.get("study_part") {
+        ensure!(offline, "Unexpected study part");
+        serde_json::from_value::<super::StudyPart>(part.clone())?;
+    }
     if offline {
         ensure!(
             verify && props && study["verify_idle"] == true && study["check_frustum"] == true,

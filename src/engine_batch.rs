@@ -5,7 +5,7 @@ use crate::replay::combat::Encounters;
 use crate::{
     fetch,
     install::{self, Source, sha},
-    plan::fights::{self, Clock, Participants, StudyMode, review},
+    plan::fights::{self, Clock, Participants, StudyMode, StudyPart, review},
     read, replay, write,
 };
 use anyhow::{Context, Result, ensure};
@@ -70,6 +70,9 @@ struct Inputs {
     /// Cameras per screen zone for a new plan. Default 1.
     #[arg(long,value_parser=clap::value_parser!(u8).range(1..=32),conflicts_with_all=["resume","plan"])]
     per_zone: Option<u8>,
+    /// Check every Mth candidate tick starting at N for each fresh plan.
+    #[arg(long, value_name = "N/M", conflicts_with_all = ["resume", "plan"])]
+    study_part: Option<StudyPart>,
     /// Maximum match lookups for --download. Default 12.
     #[arg(long,requires="download",conflicts_with_all=["matches","plan","resume"],value_parser=clap::value_parser!(u32).range(1..=500))]
     max_lookups: Option<u32>,
@@ -96,6 +99,8 @@ struct Selection {
     producer_sha256: String,
     profile: String,
     per_zone: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    study_part: Option<StudyPart>,
     #[serde(default)]
     confirm: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,6 +248,7 @@ impl Inputs {
             producer_sha256: producer.to_owned(),
             profile: profile_digest(),
             per_zone: self.per_zone.unwrap_or(1),
+            study_part: self.study_part,
             confirm,
             client,
             encounters: self.encounters.unwrap_or(Encounters::All),
@@ -291,6 +297,8 @@ impl Inputs {
                 && input.client.is_some() == client_mode
                 && (!client_mode || !input.confirm)
                 && !input.recordings.is_empty()
+                && (input.study_part.is_none()
+                    || input.recordings.iter().all(|r| r.existing.is_none()))
                 && (1..=32).contains(&input.per_zone)
                 && source == input.source
                 && input.producer_sha256 == producer
@@ -369,6 +377,7 @@ impl Recording {
                     StudyMode::Offline {
                         per_zone: input.per_zone,
                         encounters: input.encounters,
+                        study_part: input.study_part,
                     },
                 )?;
             }
@@ -394,6 +403,10 @@ impl Recording {
                 .transpose()?
                 .unwrap_or_default();
             ensure!(set == input.encounters, "Study targets changed");
+            ensure!(
+                study.get("study_part") == input.study_part.map(|part| json!(part)).as_ref(),
+                "Study part changed"
+            );
         }
         persist(
             &root.join("planned.json"),
@@ -601,6 +614,8 @@ mod tests {
             "--plan one --views 0,10",
             "--plan one --varied",
             "--matches 45,46 --varied --limit 4 --no-spectator-glow",
+            "--matches 45 --study-part 2/4 --varied --limit 2",
+            "--download 1 --study-part 3/8",
             "--download 1 --varied",
             "--resume",
         ] {
@@ -614,6 +629,9 @@ mod tests {
             "--resume --limit 3",
             "--resume --views 0",
             "--resume --varied",
+            "--resume --study-part 1/4",
+            "--plan one --study-part 3/4",
+            "--matches 45 --study-part 3/2",
             "--plan one --varied --views 0,10",
             "--plan one --limit 0",
             "--plan one --views 0,1 --limit 2",
@@ -641,6 +659,8 @@ mod tests {
             "--plan foo --plan bar",
             "--plan foo --confirm",
             "--matches 100 --confirm",
+            "--matches 100 --study-part 1/2 --confirm",
+            "--download 1 --study-part 2/2",
             "--download 2 --max-lookups 6",
             "--download 2 --fill-from sample --group-goal 2",
         ] {
@@ -655,6 +675,9 @@ mod tests {
             "--matches 8 --download 2",
             "--resume --download 1",
             "--resume --per-zone 2",
+            "--resume --study-part 1/4",
+            "--plan foo --study-part 2/2",
+            "--download 1 --study-part 1/1",
             "--resume --confirm",
             "--matches 5 --varied",
             "--matches 5 --per-zone 33",
