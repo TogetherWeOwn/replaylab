@@ -42,6 +42,8 @@ A pixel may move farther away when the visible actor disappears. It must change 
 
 `visibility.json` lists actors and omissions. `depth\0.z` holds compressed little-endian D24S8 words. Each later file contains the compressed bytewise XOR with the first sample. Playback and review check the file and unpacked data hashes. The Rust reader derives ownership from the low 24 bits. Boxes use the outermost owned pixels with exclusive right and bottom edges. A shadow, effect, translucent layer or an actor without a depth-writing component may be visible in color alone. A complete depth partition cannot guarantee the entire visible scene has labels.
 
+For public matches, review and export compare the complete player and NPC list with the original recording at the capture tick. Each actor must match its entity number, serial, class, team and hero or NPC ID. This also distinguishes weak and normal Specimens that use the same model. A missing actor, a different ID or a mismatched replay clock stops the check. The client still supplies the visible positions and pixels.
+
 ## Check for spectator highlights
 
 The client can draw a colored silhouette over a crate without changing the crate's depth. In one practice shot the trooper behind the crate owned zero visible depth pixels. A second shot had a partly hidden hero with 857 visible pixels. Checking only actors without depth would miss the second case.
