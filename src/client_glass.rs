@@ -133,7 +133,7 @@ fn track(
     Ok(tracked)
 }
 
-fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask) -> Result<Region> {
+fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask, opaque_pixels: u64) -> Result<Region> {
     let pad = ids.width() / 320;
     let minimum = (pad * pad) as usize;
     let [surface]: [Region; 1] = components(tracked, minimum)
@@ -155,7 +155,6 @@ fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask) -> Result<Region> {
             core.insert((x, y));
         }
     }
-    ensure!(contact.len() >= pad as usize, "Detached glass");
     let mut pixels = 0;
     let mut bounds = [ids.width(), ids.height(), 0, 0];
     for (x, y) in components(core, minimum).into_iter().flatten() {
@@ -171,6 +170,14 @@ fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask) -> Result<Region> {
         pixels == patch.pixels && bounds == patch.bbox,
         "Glass did not reproduce the measured color patch"
     );
+    ensure!(
+        opaque_pixels >= u64::from(pad),
+        UnusableView(format!(
+            "Specimen {} has too few visible pixels to verify glass",
+            patch.entity
+        ))
+    );
+    ensure!(contact.len() >= pad as usize, "Detached glass");
     Ok(surface)
 }
 
@@ -234,10 +241,10 @@ pub(crate) fn restore(
     let mut pending = Vec::new();
     for (patch, tracked) in regions {
         let entity = patch.entity;
-        let &(opaque_bbox, _) = opaque.get(&entity).ok_or_else(|| {
+        let &(opaque_bbox, opaque_pixels) = opaque.get(&entity).ok_or_else(|| {
             UnusableView(format!("Specimen {entity} has color but no visible body"))
         })?;
-        let surface = measure(tracked, patch, ids)?;
+        let surface = measure(tracked, patch, ids, opaque_pixels)?;
         let [left, top, right, bottom] = opaque_bbox;
         let [l, t, r, b] = patch.bbox;
         ensure!(
