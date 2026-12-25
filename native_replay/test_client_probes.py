@@ -117,7 +117,7 @@ class Evidence(unittest.TestCase):
                 }
             )
 
-    def verify(self, checks=198, schema=2):
+    def verify(self, checks=198, schema=3, with_color=True):
         proof = self.directory / "visibility.json"
         proof.write_text(
             json.dumps(
@@ -125,6 +125,7 @@ class Evidence(unittest.TestCase):
                     "schema": schema,
                     "actors": [{"drawable": True}] * 2,
                     "passes": self.rows,
+                    **({"color_patches": []} if with_color else {}),
                 }
             )
         )
@@ -137,6 +138,13 @@ class Evidence(unittest.TestCase):
                 "height": 1,
             },
         )
+
+    def test_new_measurements_cannot_omit_the_color_check(self):
+        self.verify()
+        with self.assertRaises(ValueError):
+            self.verify(with_color=False)
+        with self.assertRaises(ValueError):
+            self.verify(schema=2, with_color=False)
 
     def test_primary_draw_waits_for_client_and_requires_the_entire_interval(self):
         self.assertEqual(self.rows[0]["step"], 40)
@@ -207,6 +215,32 @@ class Evidence(unittest.TestCase):
 
 
 class Draw(unittest.TestCase):
+    @patch("client_probes.measurement_layout", return_value=object())
+    @patch("client_probes.read_depth", return_value=bytes(640 * 4))
+    @patch("client_probes.show")
+    @patch("client_probes.cast")
+    def test_hidden_color_is_bound_to_the_actual_entity(self, cast, *_):
+        cast.return_value = [
+            Instance(42, 123, "CNPC_Trooper", 2, None, 45, "m", (1.0, 2.0, 3.0), True)
+        ]
+        player = type("Player", (), {"runtime": None})()
+        with tempfile.TemporaryDirectory() as tmp:
+            measure = Measurements(None, Path(tmp))
+            for i, removed in enumerate(omissions(1)):
+                step = FIRST + i * STRIDE
+                measure.begin(player, step)
+                measure.restore(player)
+                rgba = bytearray(640 * 4)
+                if not removed:
+                    rgba[40:56:4] = bytes([80] * 4)
+                measure.measure(player, step, {"tick": 100}, bytes(rgba))
+            proof = measure.report(640)
+            self.assertEqual(proof["schema"], 3)
+            self.assertEqual(
+                proof["color_patches"],
+                [{"entity": 42, "pixels": 4, "bbox": [10, 0, 14, 1]}],
+            )
+
     @patch("client_probes.measurement_layout", return_value=object())
     @patch("client_probes.read_depth", return_value=b"\x01\0\0\x06")
     @patch("client_probes.show")
