@@ -14,6 +14,15 @@ from engine_host import require, sha, validate_game
 from client_layout import TYPES, select_layout
 
 
+class ViewRejected(ValueError):
+    """A local visibility check ruled out this camera."""
+
+
+def require_view(condition, reason):
+    if not condition:
+        raise ViewRejected(reason)
+
+
 @dataclass(frozen=True)
 class Recording:
     level: str

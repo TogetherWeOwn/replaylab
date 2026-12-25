@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from client_layout import addresses, match_variant
-from client_plan import installed_variant, module_catalog
+from client_plan import installed_variant, module_catalog, require_view
 from client_start import B, integer, ptr
 from client_view import class_id, current_members, entity
 from engine_host import F, P, require
@@ -102,7 +102,7 @@ def cast(p, public_camera=None):
         token = None if player else C.c_uint32.from_address(obj + 0x388).value
         model = None
         if enabled or not suppressed:
-            require(
+            require_view(
                 enabled
                 or (
                     public_camera is not None
@@ -114,7 +114,7 @@ def cast(p, public_camera=None):
             )
             resource = ptr(node + 0x1E0)
             path = ptr(node + 0x1E8)
-            require(
+            require_view(
                 not suppressed
                 and resource
                 and ptr(resource)
@@ -129,7 +129,7 @@ def cast(p, public_camera=None):
                 and ".." not in model,
                 "Unrecognized actor model",
             )
-            require(
+            require_view(
                 enabled or rear_camp(kind, token, team, model, pos, public_camera),
                 "Unverified off-camera actor " + str(i),
             )

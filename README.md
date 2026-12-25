@@ -29,7 +29,7 @@ Explicit ticks supplement the periodic samples. Set stride to zero for a single 
 
 ## Render directly from a recording
 
-For training images drawn by the installed replay client, start with a [local practice recording](docs/local-practice.md) or a [public match in the library](docs/offline-plan.md). Follow [client capture and paired export](docs/client-dataset.md) to check visible targets at 320 and 640. Use `--preview` on `client-pairs` for separate annotated images. The scene assembly workflow below is a separate experiment.
+For training images drawn by the installed replay client, start with a [local practice recording](docs/local-practice.md) or a [public replay batch](docs/client-batch.md). A batch can use an existing [offline plan](docs/offline-plan.md), local match IDs or a limited download. Follow [client capture and paired export](docs/client-dataset.md) to check visible targets at 320 and 640. Use `--preview` on `client-pairs` for separate annotated images. The scene assembly workflow below is a separate experiment.
 
 The [native still renderer](docs/native-replay.md) uses the local Source 2 world, mesh, material and graphics components. It operates on completed recordings with Deadlock closed. It does not use a game window, console commands or simulated input. Keep the optional window workflow below for older capture studies.
 

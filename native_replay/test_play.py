@@ -269,6 +269,31 @@ class PlaybackTests(unittest.TestCase):
             self.assertEqual((o.output / "note").read_bytes(), b"keep")
             worker.assert_called_once()
 
+    def test_only_a_declined_view_can_continue_a_batch(self):
+        from play import ViewRejected
+
+        def decline(*args, cwd, **kwargs):
+            save(Path(cwd) / "failure.json", {"reason": "unsettled actor"})
+            if network:
+                (Path(cwd) / "offline-stop").touch()
+            return SimpleNamespace(returncode=code)
+
+        for network, code, error in (
+            (False, 3, ViewRejected),
+            (False, 1, ValueError),
+            (True, 3, ValueError),
+        ):
+            with (
+                self.subTest(network=network, code=code),
+                patch("play.subprocess.run", side_effect=decline),
+                self.assertRaises(ValueError) as result,
+            ):
+                run(self.options)
+            self.assertIs(type(result.exception), error)
+            if network:
+                self.assertIn("network endpoint", str(result.exception))
+            self.assertFalse(self.options.output.exists())
+
     def test_public_glow_switch_requires_measuring_the_original_in_the_worker(self):
         opts = self.options
         opts.no_spectator_glow = True

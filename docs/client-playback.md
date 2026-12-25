@@ -1,5 +1,7 @@
 # Capture an offline replay through the installed client
 
+Use [client-batch](client-batch.md) for a set of measured views, a limited download or a restart after an interruption.
+
 Use `native_replay/play.py` to review one spectator frame from a trusted local Deadlock match. The worker loads Valve's Windows client libraries and local demo player in its own process. It leaves `deadlock.exe` closed. It does not drive the desktop, send console commands, join a match or draw replacement actors.
 
 For this path the only visual input from a study is the requested camera pose. The match, clocks and two entity identities in the study are checks. Valve supplies the scene, actual camera, animation and effects. The earlier [scene assembly experiment](native-replay.md) remains separate. It has different acceptance criteria. Its label export must never ingest these review images.

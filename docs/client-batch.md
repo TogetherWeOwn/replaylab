@@ -1,0 +1,41 @@
+# Capture an offline replay batch
+
+Use `client-batch` to collect free-camera views from the installed replay client. The command records candidates for review. It cannot approve a frame or write training labels.
+
+## Start small
+
+Use the Windows release build, Python 3.11 or newer on PATH, a complete supported game installation and the [offline planner prerequisites](offline-plan.md). Leave Steam running and close Deadlock. Create an output parent outside the game. Keep the executable and the recording library for restarts.
+
+Use one of these PowerShell commands for each new directory. Replace the paths and match number with your own.
+
+```powershell
+$lab = ".\target\release\replaylab.exe"
+$work = "D:\ReplayLabReview"
+
+& $lab client-batch "$work\first" --plan "$work\study" --limit 2 --no-spectator-glow
+& $lab client-batch "$work\chosen" --plan "$work\study" --views 7,68 --no-spectator-glow
+& $lab client-batch "$work\local" --matches 160591075 --encounters neutrals --limit 2 --no-spectator-glow
+& $lab client-batch "$work\download" --download 1 --max-lookups 2 --budget-gib 12 --encounters neutrals --no-spectator-glow
+```
+
+* `--plan` reuses a complete offline study. Repeat it for distinct matches. With one plan you can choose up to 32 distinct zero-based entries in `views.json` using `--views`. The shorter queue uses different positions.
+* `--matches` builds new plans from the verified library. Use commas to list more than one completed match.
+* Only `--download` looks for new public recordings. Both the match count and the lookups are upper limits. A public feed may have no compatible recordings. Some downloads use HTTP. A local digest detects later edits but cannot authenticate an unsigned source.
+* By default ReplayLab takes the first three cameras in each verified plan queue, or fewer if the queue is shorter. `--limit` accepts 1 through 32 and counts attempts, including held views. `--per-zone` controls how many entries to plan per screen region for a fresh study.
+* `--no-spectator-glow` asks the client to turn off its spectator highlights for players and troopers. ReplayLab checks those settings during measurement on supported builds. Inspect other effects in the original color image.
+
+## Resume
+
+```powershell
+& $lab client-batch "$work\first" --resume
+```
+
+Run this with the same executable, installation, recording library and plan paths. Supply no selection flags on resume. The batch records the input choices before planning. A restart uses only those local inputs. A complete capture can rebuild an unfinished review. A completed review is checked against a reconstruction of its five files. A changed input or a missing file in a completed review stops the run. Keep the original folder for diagnosis and use a new folder to change cameras or builds.
+
+## Inspect the results
+
+Read `summary.json` after the batch succeeds. Each row gives the match, study view, tick and outcome. A camera with a review has a relative `selection` path and a digest. Open `frame.png`, `frame.320.png` and `frame.640.png` next to that file. Check the original scene, including partially obscured targets, edges, distant bystanders and color effects. The separate `ids.png` is diagnostic.
+
+An unsettled actor can produce a `held` row without an image. A Specimen with a color silhouette behind a wall and no visible body can leave a capture but no review. ReplayLab checks all recorded glass files before holding that view. It continues to the next camera. A broken file, an installation mismatch or an offline check failure stops the command. See the [color review states](client-dataset.md#check-for-spectator-highlights) before making any selections.
+
+Copy the empty `review-template.json` to a new decision file. Leave the template untouched. Follow [client review and paired export](client-dataset.md) to add only confirmed frames, assign a single split per recording and export with `client-pairs`. Add `--preview` there for separate labeled copies. Keep held and uncertain frames out. No export or training runs automatically.

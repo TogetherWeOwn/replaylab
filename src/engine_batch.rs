@@ -15,11 +15,41 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+#[path = "client_batch.rs"]
+mod client;
+pub(crate) use client::ClientBatch;
+
+#[derive(Args)]
+pub(crate) struct Batch {
+    #[command(flatten)]
+    input: Inputs,
+    /// Compare each frame to an independent run that omits one actor at a time.
+    #[arg(long, conflicts_with = "resume")]
+    confirm: bool,
+}
+
+impl Batch {
+    pub(crate) fn run(self, home: &Path) -> Result<()> {
+        self.input.run(
+            home,
+            Product::Engine {
+                confirm: self.confirm,
+            },
+        )
+    }
+}
+
+enum Product {
+    Engine { confirm: bool },
+    Client(client::Options),
+}
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("input").args(["matches","plan","download","resume"]).required(true)))]
-pub(crate) struct Batch {
+struct Inputs {
     /// New batch directory, or the same directory for --resume.
     out: PathBuf,
     /// Comma-separated completed match IDs in the verified local library.
@@ -34,9 +64,6 @@ pub(crate) struct Batch {
     /// Recheck finished matches and continue locally with the original inputs.
     #[arg(long)]
     resume: bool,
-    /// Compare each frame to an independent run that omits one actor at a time.
-    #[arg(long, conflicts_with = "resume")]
-    confirm: bool,
     /// Target families in a fresh plan. Default all eligible small targets.
     #[arg(long,value_enum,conflicts_with_all=["resume","plan"])]
     encounters: Option<Encounters>,
@@ -71,6 +98,8 @@ struct Selection {
     per_zone: u8,
     #[serde(default)]
     confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client: Option<client::Options>,
     encounters: Encounters,
     recordings: Vec<Recording>,
 }
@@ -117,8 +146,34 @@ fn persist(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-impl Batch {
-    fn select(&self, home: &Path, source: &Source, producer: &str) -> Result<Selection> {
+fn batch_parent(out: &Path) -> &Path {
+    out.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn check_client_output(out: &Path, game: &Path) -> Result<()> {
+    let target = if out.try_exists()? {
+        out
+    } else {
+        ensure!(!out.is_symlink(), "Dangling batch folder link");
+        batch_parent(out)
+    };
+    ensure!(
+        !target.canonicalize()?.starts_with(game.canonicalize()?),
+        "Keep the batch outside the game"
+    );
+    Ok(())
+}
+
+impl Inputs {
+    fn select(
+        &self,
+        home: &Path,
+        source: &Source,
+        producer: &str,
+        product: Product,
+    ) -> Result<Selection> {
         let mut ids = self.matches.clone();
         if let Some(count) = self.download {
             ids = fetch::acquire(
@@ -178,47 +233,63 @@ impl Batch {
                 existing: existing.remove(&mid),
             });
         }
+        let (confirm, client) = match product {
+            Product::Engine { confirm } => (confirm, None),
+            Product::Client(options) => (false, Some(options)),
+        };
         Ok(Selection {
-            schema: 1,
+            schema: if client.is_some() { 2 } else { 1 },
             source: source.clone(),
             producer_sha256: producer.to_owned(),
             profile: profile_digest(),
             per_zone: self.per_zone.unwrap_or(1),
-            confirm: self.confirm,
+            confirm,
+            client,
             encounters: self.encounters.unwrap_or(Encounters::All),
             recordings,
         })
     }
 
-    pub(crate) fn run(self, home: &Path) -> Result<()> {
+    fn run(self, home: &Path, product: Product) -> Result<()> {
         ensure!(
             self.resume || !self.out.exists(),
             "Use a new folder or --resume"
         );
         let (game, source) = install::identity()?;
-        super::compatible(game.parent().context("Missing game root")?)?.check()?;
+        let root = game.parent().context("Missing game root")?;
+        let client_mode = matches!(product, Product::Client(_));
+        if client_mode {
+            check_client_output(&self.out, root)?;
+        }
+        super::compatible(root)?.check()?;
         let producer = sha(&std::env::current_exe()?)?;
         let path = self.out.join("batch.json");
         if !self.resume {
-            let input = self.select(home, &source, &producer)?;
+            let input = self.select(home, &source, &producer, product)?;
             ensure!(
                 install::identity()?.1 == source,
                 "Game changed during selection"
             );
-            let parent = self
-                .out
-                .parent()
-                .filter(|v| !v.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let stage = tempfile::tempdir_in(parent)?;
-            write(&stage.path().join("batch.json"), &input)?;
+            let stage = tempfile::tempdir_in(batch_parent(&self.out))?;
+            let file = stage.path().join("batch.json");
+            write(&file, &input)?;
+            if client_mode {
+                write(
+                    &stage.path().join("inputs.json"),
+                    &json!({"sha256":sha(&file)?}),
+                )?;
+            }
             fs::rename(stage.path(), &self.out)?;
         }
         let lock = fs::File::open(&path)?;
         FileExt::try_lock_exclusive(&lock).context("This batch is already running")?;
-        let input: Selection = serde_json::from_reader(&lock)?;
+        let mut bytes = Vec::new();
+        (&lock).read_to_end(&mut bytes)?;
+        let input: Selection = serde_json::from_slice(&bytes)?;
         ensure!(
-            input.schema == 1
+            input.schema == if client_mode { 2 } else { 1 }
+                && input.client.is_some() == client_mode
+                && (!client_mode || !input.confirm)
                 && !input.recordings.is_empty()
                 && (1..=32).contains(&input.per_zone)
                 && source == input.source
@@ -226,6 +297,15 @@ impl Batch {
                 && input.profile == profile_digest(),
             "Batch needs its original game and renderer"
         );
+        if let Some(options) = &input.client {
+            use sha2::{Digest, Sha256};
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            ensure!(
+                read::<Value>(&self.out.join("inputs.json"))? == json!({"sha256":digest}),
+                "Batch inputs changed"
+            );
+            return options.capture(home, &game, &self.out, &input, &digest);
+        }
         let mut runs = Vec::new();
         let mut stats = Stats::default();
         let mut matches = BTreeSet::new();
@@ -256,14 +336,16 @@ impl Batch {
     }
 }
 
+struct Planned {
+    demo: replay::Recording,
+    root: PathBuf,
+    plan: PathBuf,
+    queue: Value,
+    queue_hash: String,
+}
+
 impl Recording {
-    fn render(
-        &self,
-        home: &Path,
-        out: &Path,
-        input: &Selection,
-        stats: &mut Stats,
-    ) -> Result<Value> {
+    fn plan(&self, home: &Path, out: &Path, input: &Selection) -> Result<Planned> {
         let mid = self.match_id;
         let demo = replay::Recording::open(home, mid, input.source.client)?;
         ensure!(demo.digest() == self.demo, "Recording changed");
@@ -317,6 +399,30 @@ impl Recording {
             &root.join("planned.json"),
             &json!({"sha256":queue_hash,"study":queue["study_sha256"]}),
         )?;
+        Ok(Planned {
+            demo,
+            root,
+            plan,
+            queue,
+            queue_hash,
+        })
+    }
+
+    fn render(
+        &self,
+        home: &Path,
+        out: &Path,
+        input: &Selection,
+        stats: &mut Stats,
+    ) -> Result<Value> {
+        let mid = self.match_id;
+        let Planned {
+            demo,
+            root,
+            plan,
+            queue,
+            queue_hash,
+        } = self.plan(home, out, input)?;
         let dir = root.join("stills");
         if !dir.exists() {
             Options {
@@ -428,6 +534,93 @@ impl Stats {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn client_batches_stay_outside_the_game_before_creation_and_on_resume() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let game = root.path().join("game");
+        let sibling = root.path().join("game-results");
+        fs::create_dir_all(game.join("citadel"))?;
+        fs::create_dir(&sibling)?;
+        for out in [
+            game.clone(),
+            game.join("citadel"),
+            game.join("new"),
+            sibling.join("../game/citadel/new"),
+        ] {
+            assert!(
+                check_client_output(&out, &game).is_err(),
+                "{}",
+                out.display()
+            );
+        }
+        check_client_output(&sibling, &game)?;
+        check_client_output(&game.join("../game-results/new"), &game)?;
+        assert!(!game.join("new").exists() && !sibling.join("new").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn client_batches_follow_existing_directory_aliases_before_checking() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let game = root.path().join("game");
+        let alias = root.path().join("alias");
+        fs::create_dir(&game)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&game, &alias)?;
+        #[cfg(windows)]
+        {
+            let junction = std::process::Command::new("cmd.exe")
+                .current_dir(root.path())
+                .args(["/D", "/C", "mklink", "/J", "alias", "game"])
+                .output()?;
+            ensure!(
+                junction.status.success(),
+                "Junction setup failed: {junction:?}"
+            );
+        }
+        assert_eq!(alias.canonicalize()?, game.canonicalize()?);
+        assert!(check_client_output(&alias, &game).is_err());
+        assert!(check_client_output(&alias.join("new"), &game).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn client_batch_requires_one_input_and_locks_options_on_resume() {
+        let parse = |args: &str| {
+            crate::Args::try_parse_from(
+                ["replaylab", "client-batch", "out"]
+                    .into_iter()
+                    .chain(args.split_whitespace()),
+            )
+        };
+        for args in [
+            "--matches 45,46 --no-spectator-glow",
+            "--download 1 --max-lookups 2 --limit 3 --encounters neutrals",
+            "--plan one --plan two --limit 1",
+            "--plan one --views 0,10",
+            "--resume",
+        ] {
+            assert!(parse(args).is_ok(), "{args}");
+        }
+        for args in [
+            "",
+            "--matches 45 --download 1",
+            "--resume --download 2",
+            "--resume --no-spectator-glow",
+            "--resume --limit 3",
+            "--resume --views 0",
+            "--plan one --limit 0",
+            "--plan one --views 0,1 --limit 2",
+            "--plan one --confirm",
+            "--matches 45 --views 0",
+            "--download 1 --views 0",
+            "--plan one --hero 25",
+        ] {
+            assert!(parse(args).is_err(), "{args}");
+        }
+    }
+
     #[test]
     fn only_a_fresh_download_can_contact_the_recording_service() {
         let parse = |args: &[&str]| {
