@@ -12,7 +12,7 @@ if __name__ == "__main__":
 
 from engine_host import require, sha
 
-from client_plan import loaded_modules
+from client_plan import loaded_modules, supports_extended
 from play import (
     capture_worker,
     game_closed,
@@ -150,9 +150,8 @@ def render_source(options):
     if options.no_spectator_glow:
         require(
             options.measure
-            and source.build["version"] == 6961
-            and source.build["build"] == 27669078,
-            "--no-spectator-glow requires --measure and practice build 6961 (27669078)",
+            and supports_extended(source.build["build"], source.build["version"]),
+            "--no-spectator-glow requires --measure and a verified practice build",
         )
     return source
 
@@ -324,7 +323,7 @@ def main():
     draw_parser.add_argument(
         "--no-spectator-glow",
         action="store_true",
-        help="Disable the replay viewer's player and trooper glow during measured practice captures (6961 only)",
+        help="Disable the replay viewer's player and trooper glow during measured practice captures on a verified build",
     )
     draw_parser.add_argument(
         "--also-view",

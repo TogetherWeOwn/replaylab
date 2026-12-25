@@ -98,6 +98,29 @@ class ClientLayouts(unittest.TestCase):
         self.assertEqual(layout["server"].update_jobs, 0x1D47370)
         self.assertEqual(layout["server"].pending_jobs, 0x4820A20)
 
+    def test_6962_pairs_the_installed_build_with_both_libraries(self):
+        by_client = {v["hashes"]["client"]: v["hashes"] for v in self.variants}
+        before = by_client[
+            "e65c0eff8c5073b398b28fa44546c80e49bc3df38b9a3b67ac5af250cc3fe571"
+        ]
+        after = before | {
+            "client": "1091679e970517188ee35bb3e0f8efc1dfffe7df0a4ca948b3df8802171f3993",
+            "server": "cf9e8cf4db29d44468cb1ee57a6db90dfa4eef0412c3939a55c43d8d9b62daf1",
+        }
+        for module in ("client", "server"):
+            with self.subTest(module=module), self.assertRaises(ValueError):
+                select_layout(self.variants, before | {module: after[module]})
+        layout = select_layout(self.variants, after)
+        self.assertEqual(
+            layout["client"], select_layout(self.variants, before)["client"]
+        )
+        self.assertEqual(layout["server"].update_jobs, 0x1D47310)
+        self.assertEqual(layout["server"].pending_jobs, 0x48209A0)
+        with self.assertRaisesRegex(ValueError, "Steam build"):
+            select_layout(self.variants, after, steam_build=27669078)
+        with self.assertRaisesRegex(ValueError, "Steam build"):
+            select_layout(self.variants, before, steam_build=27671643)
+
     def test_incomplete_or_unknown_build_never_selects_the_closest_layout(self):
         variants = self.variants
         for version in variants:

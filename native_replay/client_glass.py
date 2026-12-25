@@ -1,8 +1,8 @@
-"""Keep native color samples for visible Specimen glass on the measured build."""
+"""Keep native color samples for visible Specimen glass on verified builds."""
 
+from client_plan import extended_builds
 from engine_host import require, sha
 
-BUILD = 27669078
 SCHEMA = 6
 MODEL = "models/npc_units/neutral_specimens/neutral_specimen_01.vmdl"
 
@@ -52,7 +52,9 @@ def save(folder, record, width, frames):
 def verify(folder, record, receipt):
     glass = record.get("glass")
     require(
-        receipt["source"]["build"] == BUILD and isinstance(glass, list) and glass,
+        receipt["source"]["build"] in extended_builds()
+        and isinstance(glass, list)
+        and glass,
         "Missing glass evidence or unsupported build",
     )
     clips = windows(record, receipt["width"], receipt["height"])

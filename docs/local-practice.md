@@ -47,7 +47,7 @@ The suggested example tick falls a quarter second past the last whole second bef
 
 ## Turn off spectator glow for a measured practice view
 
-The replay viewer can show a player through a solid wall. On practice build 6961 (Steam 27669078), add `--no-spectator-glow` to a measured render to turn off player and trooper glow in the replay client. The default keeps the viewer's settings. The switch also works with `--tick` and `--also-view`.
+The replay viewer can show a player through a solid wall. On practice build 6961 (Steam 27669078) or 6962 (Steam 27671643), add `--no-spectator-glow` to a measured render to turn off player and trooper glow in the replay client. The default keeps the viewer's settings. The switch also works with `--tick` and `--also-view`.
 
 ```powershell
 $out = Join-Path $env:LOCALAPPDATA 'practice-without-glow'

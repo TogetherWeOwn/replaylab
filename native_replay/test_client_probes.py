@@ -237,6 +237,11 @@ class Evidence(unittest.TestCase):
         for sample in self.rows:
             sample["step"] += 32
         self.verify(**controls, checks=262)
+        updated = source | {"version": 6962, "build": 27671643}
+        self.verify(**(controls | {"source": updated}), checks=262)
+        for wrong in ({"version": 6961}, {"build": 27669078}):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                self.verify(**(controls | {"source": updated | wrong}), checks=262)
         for change in [
             {"display": None},
             {"display": display | {"citadel_trooper_glow_disabled": False}},

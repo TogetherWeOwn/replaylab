@@ -410,6 +410,12 @@ class PracticeTests(unittest.TestCase):
             with patch("practice.recording_for"):
                 run(opts)
                 self.assertIn("--no-spectator-glow", publish.call_args.args[2])
+                self.source.build.update(version=6962)
+                with self.assertRaises(ValueError):
+                    run(opts)
+                self.source.build.update(build=27671643)
+                run(opts)
+                self.assertIn("--no-spectator-glow", publish.call_args.args[2])
                 opts.measure = False
                 with self.assertRaises(ValueError):
                     run(opts)

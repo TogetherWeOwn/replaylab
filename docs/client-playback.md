@@ -30,7 +30,7 @@ Widths of 640 and 1280 produce 16:9 images. These are native render sizes, separ
 
 ### Turn off spectator highlights
 
-For an original public match on client 6961 (Steam 27669078), add `--measure --no-spectator-glow` to the capture command. Omit `--rewrite`. The client turns off the player and trooper outlines for this worker only. Review any remaining color changes under [client dataset checks](client-dataset.md#check-for-spectator-highlights). The option leaves the installation and camera plan unchanged.
+For an original public match on client 6961 (Steam 27669078) or 6962 (Steam 27671643), add `--measure --no-spectator-glow` to the capture command. Omit `--rewrite`. The client turns off the player and trooper outlines for this worker only. Review any remaining color changes under [client dataset checks](client-dataset.md#check-for-spectator-highlights). The option leaves the installation and camera plan unchanged.
 
 ## Frame processing
 
@@ -38,7 +38,7 @@ The standalone host advances Valve's replay, simulation, scene and output events
 
 ## After a Steam update
 
-Before starting the client, ReplayLab checks the installed libraries against `profile.json` and `client_modules.json`. The second file selects one layout from the hashes of the client, server and two Panorama DLLs. It covers 6957, 6959, 6960 and 6961. The observer pawn changed its method order in 6960, so ReplayLab checks its type before requesting the spectator view. The 6961 update changed both the client and the server. Mixing either new DLL with its 6960 counterpart fails before startup.
+Before starting the client, ReplayLab checks the installed libraries against `profile.json` and `client_modules.json`. The second file selects one layout from the hashes of the client, server and two Panorama DLLs. It covers 6957, 6959, 6960, 6961 and 6962. The observer pawn changed its method order in 6960, so ReplayLab checks its type before requesting the spectator view. For 6961 and 6962 the same catalog entry also records the Steam build and client version that support extended visibility checks. A partial update or an older library pair under a newer Steam build fails before playback. Rebuild the Rust reviewer after updating the catalog. Completed captures still require matching saved definitions and a catalog that recognized the original libraries.
 
 An update that keeps those binaries and changes game content can reuse the same layout. Recheck the map, model and replay data separately. When extending the catalog, keep its previous SHA-256 in `archived_profiles` only for layouts it already described. The exporter uses that history to verify previously measured frames. It cannot authorize a different library combination.
 

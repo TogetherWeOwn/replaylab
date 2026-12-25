@@ -30,7 +30,7 @@ ReplayLab reads the actual camera, actor identities, models and positions. The s
 
 ## How visibility works
 
-The worker holds the simulation at the requested tick. After the eight-tick lead-in it completes 32 more draws for practice and 64 for original 6961 public matches. On a late public view, 96 background pixels still moved after 32 draws. They repeated exactly at 64. Every sample stays eight presentations apart to preserve the observed depth sampling phase. The reader checks the schedule and offline checks for each measurement version. Each draw must retain the camera, cast, identities, positions and clocks.
+The worker holds the simulation at the requested tick. After the eight-tick lead-in it completes 32 more draws for practice and 64 for original public matches on clients 6961 and 6962. On a late public view, 96 background pixels still moved after 32 draws. They repeated exactly at 64. Every sample stays eight presentations apart to preserve the observed depth sampling phase. The reader checks the schedule and offline checks for each measurement version. Each draw must retain the camera, cast, identities, positions and clocks.
 
 Versions 7 and 8 record the longer public schedule starting at step 72. A resting Drain Creature may still be alive when the client disables its render component. The worker accepts this case only for the two known models on team 4, more than 2,048 units behind the camera plane. It retains the creature's identity and model without assigning any pixels. Review and export check the actual camera and read the original recording from eight ticks before the shot through the shot itself. Position, model, scale, health, animation state and the recorded resting flags must agree throughout. An unrecognized disabled actor without a suppression flag still stops the capture.
 
@@ -50,7 +50,7 @@ At 1280 wide the check ignores samples within three pixels of a depth change. Ea
 
 The worker records the results in `visibility.json`. In versions 4 through 8 each `color_patches` entry gives one entity's total qualifying pixels and the rectangle enclosing all its qualifying patches. The right and bottom edges are exclusive. Versions 1 through 5 use only depth for the training boxes.
 
-For an original public match on client 6961 (Steam 27669078), pass `--measure --no-spectator-glow` to `play.py` to disable the replay viewer's player and trooper highlights. Choose a new output directory. This uses version 8. Omitting the switch keeps the viewer's settings and produces version 7 on the same build. Rewritten recordings cannot use this option.
+For an original public match on client 6961 (Steam 27669078) or 6962 (Steam 27671643), pass `--measure --no-spectator-glow` to `play.py` to disable the replay viewer's player and trooper highlights. Choose a new output directory. This uses version 8. Omitting the switch keeps the viewer's settings and produces version 7 on the same build. Rewritten recordings cannot use this option.
 
 The worker checks both client switches before and after each measurement and restores their prior values. In version 8, `display` must contain exactly `citadel_player_glow_disabled` and `citadel_trooper_glow_disabled`, both true. [Measured practice without spectator glow](local-practice.md#turn-off-spectator-glow-for-a-measured-practice-view) uses version 5 or version 6 with Specimen glass. Other effects can still cover a target. All modes require the same color checks and visual inspection.
 
@@ -60,7 +60,7 @@ The worker checks both client switches before and after each measurement and res
 
 ## Check transparent Specimen glass
 
-On client 6961 (Steam 27669078), a Neutral Specimen can have a bright glass rim above the body that writes depth. A capture with a qualifying patch on that exact model uses version 6 or the extended public schedule in versions 7 and 8. Keep each `glass-<entity>.rgba` beside `visibility.json`. It contains the original color rectangle in draw order, padded on all sides by one pixel at training size 320 and clipped to the native frame. The first rectangle comes from the unmarked image.
+On clients 6961 (Steam 27669078) and 6962 (Steam 27671643), a Neutral Specimen can have a bright glass rim above the body that writes depth. A capture with a qualifying patch on that exact model uses version 6 or the extended public schedule in versions 7 and 8. Keep each `glass-<entity>.rgba` beside `visibility.json`. It contains the original color rectangle in draw order, padded on all sides by one pixel at training size 320 and clipped to the native frame. The first rectangle comes from the unmarked image.
 
 Review and export both check the sample hashes, original pixels and actor identity. The measured color must reproduce the original patch count and bounds. A single connected surface must touch the Specimen's own depth pixels, avoid other actors and overlap the upper body. Only measured pixels join the instance mask. The training photo stays unchanged.
 
