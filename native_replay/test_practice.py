@@ -288,6 +288,60 @@ class PracticeTests(unittest.TestCase):
             row["players"][5]["alive"] = False
         self.assertEqual(select_views(self.source, 3), [])
 
+    def test_ranked_render_passes_the_exact_selected_view_to_the_worker(self):
+        from practice import run
+        from practice_angles import select_views
+
+        opts = SimpleNamespace(
+            command="render",
+            match=self.root,
+            demo=self.demo,
+            output=self.root / "output",
+            game=self.root,
+            width=1280,
+            tick=None,
+            pick=2,
+            players=None,
+            camera=None,
+            also_view=[],
+            measure=True,
+        )
+        expected = select_views(self.source, 2)[1]
+        with (
+            patch("practice.load_practice", return_value=self.source),
+            patch("practice.publish") as publish,
+        ):
+            publish.return_value = {
+                ".": {
+                    "frame": {"tick": expected.tick},
+                    "index": {"practice": {}},
+                    "use": "review_only",
+                }
+            }
+            run(opts)
+            args = publish.call_args.args[2]
+            self.assertEqual(args[args.index("--tick") + 1], str(expected.tick))
+            start = args.index("--players") + 1
+            self.assertEqual(
+                list(map(int, args[start : start + 2])),
+                [expected.hero.entity, expected.unit.entity],
+            )
+            start = args.index("--camera") + 1
+            self.assertEqual(
+                tuple(map(float, args[start : start + 5])), expected.pose[:5]
+            )
+            self.assertIn("--measure", args)
+            for conflict in (
+                {"pick": 0},
+                {"pick": 9999},
+                {"camera": [1, 2, 3, 4, 5]},
+                {"players": [90, 91]},
+                {"also_view": [["90", "91", "1", "2", "3", "4", "5"]]},
+            ):
+                with self.assertRaises(ValueError):
+                    run(SimpleNamespace(**(vars(opts) | conflict)))
+            publish.assert_called_once()
+
     def test_bad_camera_and_absent_subjects_are_not_silently_substituted(self):
         for tick, pair, camera in [
             (263, None, None),
