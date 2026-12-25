@@ -188,7 +188,7 @@ def capture_worker(options, practice=None):
                         "Actor state changed between cameras",
                     )
                     proof = folder / "visibility.json"
-                    write_json(proof, probes.report())
+                    write_json(proof, probes.report(width))
                     evidence["visibility_sha256"] = sha(proof)
                 pending.append(
                     (
@@ -316,7 +316,7 @@ def verify_result(output, options, practice=None, requested=None):
     if options.measure:
         from client_probes import verify_probe
 
-        verify_probe(output, receipt)
+        receipt["color_patches"] = verify_probe(output, receipt)
         expected.update({"visibility.json", "depth"})
     else:
         require("visibility_sha256" not in receipt, "Unexpected depth reference")
@@ -406,6 +406,7 @@ def run(options):
                 "frame": str(out / "frame.png"),
                 "tick": report["frame"]["tick"],
                 "warnings": report["warnings"],
+                "color_patches": report.get("color_patches"),
                 "use": report["use"],
             }
         )

@@ -21,7 +21,7 @@ pub(super) struct Pass {
 pub(super) fn check_timeline(schema: u32, passes: &[Pass], checks: usize) -> Result<()> {
     let first = match schema {
         1 => 16,
-        2 => 40,
+        2..=4 => 40,
         _ => anyhow::bail!("Unknown visibility schema"),
     };
     ensure!(
@@ -284,10 +284,16 @@ mod tests {
         assert!(check_timeline(2, &passes, 197).is_err());
         assert!(check_timeline(2, &passes, 199).is_err());
         assert!(check_timeline(1, &passes, 150).is_err());
-        assert!(check_timeline(3, &passes, 198).is_err());
+        check_timeline(3, &passes, 198)?;
+        assert!(check_timeline(3, &passes, 197).is_err());
+        check_timeline(4, &passes, 198)?;
+        assert!(check_timeline(4, &passes, 197).is_err());
+        assert!(check_timeline(5, &passes, 198).is_err());
         assert!(check_timeline(2, &[], 198).is_err());
         passes[2].step += 1;
         assert!(check_timeline(2, &passes, 198).is_err());
+        assert!(check_timeline(3, &passes, 198).is_err());
+        assert!(check_timeline(4, &passes, 198).is_err());
         Ok(())
     }
 

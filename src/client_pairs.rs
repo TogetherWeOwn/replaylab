@@ -1,6 +1,6 @@
 use crate::{
     client_depth::{self, Mask},
-    client_receipt::{Proof, Receipt},
+    client_receipt::{ColorPatch, Proof, Receipt, present_patches},
     dataset::{self, Item, Sample, SourceRef},
     engine_pairs,
     install::{self, sha},
@@ -31,6 +31,68 @@ struct Study {
     objects: Vec<Item>,
     exclusions: Vec<Value>,
     ivy: Vec<[u32; 2]>,
+    #[serde(
+        default,
+        deserialize_with = "present_patches",
+        skip_serializing_if = "Option::is_none"
+    )]
+    color_patches: Option<Vec<ColorPatch>>,
+}
+
+enum ColorReview<'a> {
+    Held,
+    Review(&'a [ColorPatch]),
+}
+
+impl ColorReview<'_> {
+    fn status(&self) -> &'static str {
+        match self {
+            Self::Held => "held_color_only",
+            Self::Review([]) => "awaiting_visual_review",
+            Self::Review(_) => "review_color_effects",
+        }
+    }
+}
+
+impl Study {
+    fn color_review(&self, visibility_schema: u32) -> ColorReview<'_> {
+        let patches = self.color_patches.as_deref().unwrap_or_default();
+        if !patches.is_empty() && visibility_schema != 4 {
+            return ColorReview::Held;
+        }
+        for patch in patches {
+            let [l, t, r, b] = patch.bbox;
+            if !self.objects.iter().any(|item| {
+                let [left, top, right, bottom] = item.bbox;
+                item.id == patch.entity && left <= l && top <= t && r <= right && b <= bottom
+            }) {
+                return ColorReview::Held;
+            }
+        }
+        ColorReview::Review(patches)
+    }
+
+    fn check_selection(&self, row: &Decision, visibility_schema: u32) -> Result<()> {
+        let ColorReview::Review(patches) = self.color_review(visibility_schema) else {
+            anyhow::bail!(
+                "Frame at tick {} held for color-only patches. Inspect color_patches in the review",
+                self.tick
+            );
+        };
+        ensure!(
+            patches
+                .iter()
+                .map(|p| p.entity)
+                .eq(row.confirmed_effects.iter().copied()),
+            "Frame at tick {} requires confirmed_effects to match the reviewed patch entities in order",
+            self.tick
+        );
+        ensure!(
+            row.ordinary_ivy == self.ivy,
+            "Confirm ordinary Ivy by entity and serial"
+        );
+        Ok(())
+    }
 }
 
 struct Scene {
@@ -273,6 +335,7 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
             objects,
             exclusions,
             ivy,
+            color_patches: proof.color_patches,
         },
         image,
         ids,
@@ -328,8 +391,19 @@ pub fn prepare(
     };
     let file = path.join("client.json");
     write(&file, &report)?;
-    let summary = json!({"status":"awaiting_visual_review","selection":out.join("client.json"),"sha256":sha(&file)?,
-        "actors":report.study.actors,"visible_targets":report.study.objects.len(),"excluded":report.study.exclusions.len(),"missing_resource_messages":report.study.missing_resources.len()});
+    let study = &report.study;
+    let mut summary = json!({
+        "status": study.color_review(scene.visibility_schema).status(),
+        "selection": out.join("client.json"),
+        "sha256": sha(&file)?,
+        "actors": study.actors,
+        "visible_targets": study.objects.len(),
+        "excluded": study.exclusions.len(),
+        "missing_resource_messages": study.missing_resources.len()
+    });
+    if let Some(patches) = &study.color_patches {
+        summary["color_patches"] = json!(patches);
+    }
     assets.study.check()?;
     fs::rename(path, out)?;
     println!("{summary}");
@@ -353,6 +427,8 @@ struct Decision {
     split: String,
     #[serde(default)]
     ordinary_ivy: Vec<[u32; 2]>,
+    #[serde(default)]
+    confirmed_effects: Vec<u16>,
 }
 
 struct Approved {
@@ -404,10 +480,7 @@ fn approved(assets: &Assets<'_>, path: &Path, only: Option<&str>) -> Result<Appr
             serde_json::to_value(&study)? == serde_json::to_value(&scene.study)?,
             "Review does not match the recorded frame"
         );
-        ensure!(
-            row.ordinary_ivy == study.ivy,
-            "Confirm ordinary Ivy by entity and serial"
-        );
+        scene.study.check_selection(&row, scene.visibility_schema)?;
         let image = parent.join("frame.png");
         let mask = parent.join("ids.png");
         ensure!(
@@ -523,4 +596,91 @@ pub fn export(
         evidence,
         &digest,
     )
+}
+
+#[cfg(test)]
+fn review_fixture() -> Value {
+    json!({
+        "capture":{"file":"frame.json","sha256":"digest"},"practice":null,
+        "group":"practice","tick":2952,"recording":"demo","source":[1280,720],
+        "camera":[0.,0.,0.,0.,0.,0.,106.],"image":"image","missing_resources":[],
+        "probes":20,"actors":127,"objects":[],"exclusions":[],"ivy":[]
+    })
+}
+
+#[test]
+fn legacy_reviews_preserve_their_fields_and_new_reviews_keep_patch_locations() -> Result<()> {
+    let mut study = review_fixture();
+    let roundtrip = |value: &Value| -> Result<Study> {
+        let report: Study = serde_json::from_value(value.clone())?;
+        assert_eq!(serde_json::to_value(&report)?, *value);
+        Ok(report)
+    };
+    let row: Decision = serde_json::from_value(json!({
+        "review":"client.json","sha256":"digest","split":"train"
+    }))?;
+    let stale: Decision = serde_json::from_value(json!({
+        "review":"client.json","sha256":"digest","split":"train","confirmed_effects":[3148]
+    }))?;
+    let legacy = roundtrip(&study)?;
+    study["color_patches"] = json!([]);
+    for (version, report) in [
+        (1, legacy),
+        (3, roundtrip(&study)?),
+        (4, roundtrip(&study)?),
+    ] {
+        assert_eq!(
+            report.color_review(version).status(),
+            "awaiting_visual_review"
+        );
+        report.check_selection(&row, version)?;
+        assert!(report.check_selection(&stale, version).is_err());
+    }
+    study["color_patches"] = json!([{"entity":3148,"pixels":52,"bbox":[1149,279,1160,287]}]);
+    let report = roundtrip(&study)?;
+    assert_eq!(report.color_review(4).status(), "held_color_only");
+    assert!(report.check_selection(&row, 4).is_err());
+    assert!(report.check_selection(&stale, 4).is_err());
+    Ok(())
+}
+
+#[test]
+fn effects_need_exact_confirmation_and_must_fit_their_own_label() -> Result<()> {
+    let mut study = review_fixture();
+    study["objects"] = json!([
+        {"id":2825,"class":"hero_1","pixels":3300,"bbox":[725,283,854,451]},
+        {"id":2834,"class":"hero_20","pixels":900,"bbox":[271,326,298,387]}
+    ]);
+    study["ivy"] = json!([[2834, 91]]);
+    study["color_patches"] = json!([
+        {"entity":2825,"pixels":67,"bbox":[780,283,795,299]},
+        {"entity":2834,"pixels":25,"bbox":[293,382,298,387]}
+    ]);
+    let mut row: Decision = serde_json::from_value(json!({
+        "review":"client.json","sha256":"digest","split":"train","confirmed_effects":[2825,2834]
+    }))?;
+    let report: Study = serde_json::from_value(study.clone())?;
+    assert_eq!(report.color_review(4).status(), "review_color_effects");
+    assert!(report.check_selection(&row, 4).is_err());
+    row.ordinary_ivy.push([2834, 91]);
+    assert_eq!(report.color_review(3).status(), "held_color_only");
+    assert!(report.check_selection(&row, 3).is_err());
+    report.check_selection(&row, 4)?;
+    for bbox in [
+        [270, 382, 275, 387],
+        [293, 325, 298, 330],
+        [293, 382, 299, 387],
+        [293, 382, 298, 388],
+        [780, 283, 795, 299],
+    ] {
+        study["color_patches"][1]["bbox"] = json!(bbox);
+        let held: Study = serde_json::from_value(study.clone())?;
+        assert_eq!(held.color_review(4).status(), "held_color_only");
+        assert!(held.check_selection(&row, 4).is_err());
+    }
+    for ids in [vec![], vec![2825], vec![2834, 2825], vec![2825, 2825, 2834]] {
+        row.confirmed_effects = ids;
+        assert!(report.check_selection(&row, 4).is_err());
+    }
+    Ok(())
 }

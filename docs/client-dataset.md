@@ -24,13 +24,27 @@ ReplayLab reads the actual camera, actor identities, models and positions. The s
 
 ## How visibility works
 
-The measurement takes additional draws in the same worker. Simulation stays at the requested tick. After the eight-tick lead-in, the client completes 32 more draws before the primary measurement. On 6960 one camera still had three changing background pixels after eight draws. At 32 draws all controls repeated exactly. The client can still change shading. The reader checks the full schedule for both the original measurement format and version 2. Samples eight presentations apart use the same observed depth sampling phase on the tested build. Frames must retain the camera, cast, identities, actor positions and clocks.
+The measurement takes additional draws in the same worker. Simulation stays at the requested tick. After the eight-tick lead-in, the client completes 32 more draws before the primary measurement. On 6960 one camera still had three changing background pixels after eight draws. The same test repeated exactly at 32 draws. Other views can still fail. The reader checks the full schedule for each measurement version. Samples eight presentations apart use the same observed depth sampling phase on the tested build. Frames must retain the camera, cast, identities, actor positions and clocks.
 
 The primary draw supplies the 24-bit depth buffer. The client then omits player and NPC render components in diagnostic draws, restoring each group after submission. A repeated all-present draw must restore the original depth. A repeated all-omitted draw must also restore its own depth. ReplayLab assigns a temporary one-based index to each drawable actor. For each bit it omits one group of actors and then the complement. This takes 20 depth samples including controls for 130 actors.
 
 A pixel may move farther away when the visible actor disappears. It must change for exactly one group per bit and stay unchanged everywhere outside the all-omitted difference. A nearer surface, missing owner, conflicting bit, changed control, unrecognized visible model or incomplete measurement rejects the entire frame. The diagnostic draws contribute no training colors. Stencil bits and spectator highlights never count as a visible body.
 
 `visibility.json` lists actors and omissions. `depth\0.z` holds compressed little-endian D24S8 words. Each later file contains the compressed bytewise XOR with the first sample. Playback and review check the file and unpacked data hashes. The Rust reader derives ownership from the low 24 bits. Boxes use the outermost owned pixels with exclusive right and bottom edges. A shadow, effect, translucent layer or an actor without a depth-writing component may be visible in color alone. A complete depth partition cannot guarantee the entire visible scene has labels.
+
+## Check for spectator highlights
+
+The client can draw a colored silhouette over a crate without changing the crate's depth. In one practice shot the trooper behind the crate owned zero visible depth pixels. A second shot had a partly hidden hero with 857 visible pixels. Checking only actors without depth would miss the second case.
+
+Versions 3 and 4 compare the existing diagnostic draws in color as well as depth. At a pixel with unchanged depth, ReplayLab picks the RGB channel that brightened most when the actors returned. It looks for a single actor whose presence raises that channel by at least 12 levels across both controls and every complementary pair. Darkening alone often comes from a shadow.
+
+At 1280 wide the check ignores samples within three pixels of a depth change. Each patch must cover at least 16 native pixels connected by shared edges, the area of one pixel at 320. At 640 wide the margin is one pixel and the minimum area is four. These are screening thresholds. A faint or dark-only outline may escape them, and a bright effect can cause a hold.
+
+The worker records the results in `visibility.json` and discards the extra color buffers. In version 4 each `color_patches` entry gives one entity's total qualifying pixels and the rectangle enclosing all its qualifying patches. The right and bottom edges are exclusive. Only the original depth measurements supply training boxes.
+
+* `held_color_only` means an actor has no training box or some part of its patch falls outside its own box. Version 3 kept only the largest patch per actor, so any flag from that version also holds the frame. `client-pairs` refuses it even with a confirmation. Try another angle or measure again with the current worker.
+* `review_color_effects` means every patch fits inside its own actor's box. Inspect all the flagged areas in the original and at both training sizes. Keep the shot only if each effect belongs on the visible actor, such as the flame on Infernus's head. A box can also contain a piece of wall. Reject a silhouette there. If all effects pass inspection, add `"confirmed_effects": [2825]` to the decision row, replacing the example with the exact entity numbers in `study.color_patches` order. Any missing, extra or reordered number blocks export.
+* `awaiting_visual_review` still requires inspection. An empty array means the check ran and found no qualifying patch. Older versions 1 and 2 have no array. They remain readable and require the original visual checks.
 
 ## Decide at training size
 

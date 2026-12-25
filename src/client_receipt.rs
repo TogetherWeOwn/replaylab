@@ -4,7 +4,7 @@ use crate::{
     read, replay,
 };
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,12 +24,58 @@ pub(crate) struct Actor {
     pub drawable: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ColorPatch {
+    pub entity: u16,
+    pixels: u32,
+    pub bbox: [u32; 4],
+}
+
+pub(super) fn present_patches<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Vec<ColorPatch>>, D::Error> {
+    Vec::deserialize(input).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Proof {
     pub schema: u32,
     pub actors: Vec<Actor>,
     pub passes: Vec<Pass>,
+    #[serde(default, deserialize_with = "present_patches")]
+    pub color_patches: Option<Vec<ColorPatch>>,
+}
+
+impl Proof {
+    fn check_color_patches(&self, width: u32, height: u32) -> Result<()> {
+        let patches = match (self.schema, &self.color_patches) {
+            (1 | 2, None) => return Ok(()),
+            (3 | 4, Some(patches)) => patches,
+            _ => anyhow::bail!("Color evidence does not match the visibility version"),
+        };
+        let mut previous = 0;
+        for patch in patches {
+            let [l, t, r, b] = patch.bbox;
+            ensure!(
+                patch.entity > previous
+                    && self
+                        .actors
+                        .iter()
+                        .any(|a| a.entity == patch.entity && a.drawable)
+                    && l < r
+                    && r <= width
+                    && t < b
+                    && b <= height
+                    && ((width / 320).pow(2)..=(r - l) * (b - t)).contains(&patch.pixels),
+                "Invalid color patch for entity {}",
+                patch.entity
+            );
+            previous = patch.entity;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -315,6 +361,7 @@ impl Receipt {
                 a.entity
             );
         }
+        proof.check_color_patches(self.width, self.height)?;
         ensure!(s.hero.entity != s.unit.entity, "Duplicated subject");
         for (src, shown) in [&s.hero, &s.unit].into_iter().zip(&f.subjects) {
             let actor = proof
@@ -560,6 +607,67 @@ struct Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_color_measurements_have_patch_evidence_and_an_empty_check_is_explicit() -> Result<()> {
+        let mut input = json!({"schema":1,"actors":[],"passes":[]});
+        let check = |value: &Value| -> Result<()> {
+            serde_json::from_value::<Proof>(value.clone())?.check_color_patches(1280, 720)
+        };
+        for version in [1, 2] {
+            input["schema"] = json!(version);
+            check(&input)?;
+            input["color_patches"] = json!([]);
+            assert!(check(&input).is_err());
+            input.as_object_mut().unwrap().remove("color_patches");
+        }
+        for version in [3, 4] {
+            input["schema"] = json!(version);
+            assert!(check(&input).is_err());
+            input["color_patches"] = Value::Null;
+            assert!(check(&input).is_err());
+            input["color_patches"] = json!([]);
+            check(&input)?;
+            input.as_object_mut().unwrap().remove("color_patches");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn color_patches_identify_distinct_drawable_actors_in_native_pixels() -> Result<()> {
+        let actor = |entity, drawable| {
+            json!({
+                "entity":entity,"serial":9,"kind":"CNPC_Trooper","team":2,
+                "token":42,"origin":[0,0,0],"drawable":drawable
+            })
+        };
+        let check = |patches: Value, width| -> Result<()> {
+            let proof: Proof = serde_json::from_value(json!({
+                "schema":4,"passes":[],"color_patches":patches,
+                "actors":[actor(1,true),actor(2,false),actor(3,true)]
+            }))?;
+            proof.check_color_patches(width, width * 9 / 16)
+        };
+        let edge = |entity| json!({"entity":entity,"pixels":16,"bbox":[1276,716,1280,720]});
+        check(json!([edge(1), edge(3)]), 1280)?;
+        for bad in [
+            json!([edge(1), edge(1)]),
+            json!([edge(3), edge(1)]),
+            json!([edge(2)]),
+            json!([edge(4)]),
+            json!([{"entity":1,"pixels":15,"bbox":[0,0,4,4]}]),
+            json!([{"entity":1,"pixels":17,"bbox":[0,0,4,4]}]),
+            json!([{"entity":1,"pixels":16,"bbox":[5,0,4,4]}]),
+            json!([{"entity":1,"pixels":16,"bbox":[0,0,1281,4]}]),
+            json!([{"entity":1,"pixels":16,"bbox":[0,0,4,721]}]),
+        ] {
+            assert!(check(bad, 1280).is_err());
+        }
+        check(
+            json!([{"entity":1,"pixels":4,"bbox":[638,358,640,360]}]),
+            640,
+        )
+    }
 
     #[test]
     fn missing_files_need_distinct_paths_and_an_observed_warning() {
