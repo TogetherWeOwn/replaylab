@@ -8,7 +8,6 @@ use crate::reader::*;
 #[cfg(feature = "entity-field-updates")]
 use crate::Interests;
 use crate::{try_observers, Parser, StringTable};
-use std::cell::RefCell;
 
 pub trait SvcMsg {
     fn server_info(&mut self, server_info: CSvcMsgServerInfo) -> Result<(), ParserError>;
@@ -70,17 +69,10 @@ where
         &mut self,
         string_table: CSvcMsgCreateStringTable,
     ) -> Result<(), ParserError> {
-        let mut table = StringTable {
-            index: self.context.string_tables.tables.len() as i32,
-            name: string_table.name().into(),
-            items: vec![],
-            user_data_fixed_size: string_table.user_data_fixed_size(),
-            user_data_size: string_table.user_data_size(),
-            flags: string_table.flags() as u32,
-            var_int_bit_counts: string_table.using_varint_bitcounts(),
-            keys: RefCell::new(vec![Vec::new(); 32]),
-        };
-
+        let mut table = StringTable::from_create_message(
+            self.context.string_tables.tables.len(),
+            &string_table,
+        )?;
         let table_index = table.index as usize;
 
         let buf = if string_table.data_compressed() {

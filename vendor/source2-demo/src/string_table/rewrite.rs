@@ -91,31 +91,36 @@ impl StringTableEntryUpdate {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct PackedStringTableFormat {
-    user_data_fixed_size: bool,
-    user_data_size: i32,
-    flags: u32,
-    var_int_bit_counts: bool,
+    pub(super) fixed_bits: Option<u32>,
+    pub(super) flags: u32,
+    pub(super) var_int_bit_counts: bool,
 }
 
 impl PackedStringTableFormat {
-    pub(crate) fn from_create_message(msg: &CSvcMsgCreateStringTable) -> Self {
-        Self {
-            user_data_fixed_size: msg.user_data_fixed_size(),
-            user_data_size: msg.user_data_size(),
+    pub(crate) fn from_create_message(msg: &CSvcMsgCreateStringTable) -> Result<Self, ParserError> {
+        let fixed_bits = if msg.user_data_fixed_size() {
+            let bytes = msg.user_data_size();
+            let bits = msg.user_data_size_bits.unwrap_or(bytes);
+            if bits < 0
+                || bytes < 0
+                || (msg.user_data_size.is_some() && i64::from(bits) > i64::from(bytes) * 8)
+            {
+                return Err(ParserError::IoError(format!(
+                    "invalid fixed width of {bits} bits for {bytes} bytes in {}",
+                    msg.name()
+                )));
+            }
+            Some(bits as u32)
+        } else {
+            None
+        };
+        Ok(Self {
+            fixed_bits,
             flags: msg.flags() as u32,
             var_int_bit_counts: msg.using_varint_bitcounts(),
-        }
-    }
-
-    pub(crate) fn from_table(table: &crate::StringTable) -> Self {
-        Self {
-            user_data_fixed_size: table.user_data_fixed_size,
-            user_data_size: table.user_data_size,
-            flags: table.flags,
-            var_int_bit_counts: table.var_int_bit_counts,
-        }
+        })
     }
 }
 
@@ -135,7 +140,7 @@ impl PackedStringTableState {
 
     pub(crate) fn from_table(table: &crate::StringTable) -> Self {
         Self {
-            format: PackedStringTableFormat::from_table(table),
+            format: table.format,
             keys: table.keys.borrow().clone(),
         }
     }
@@ -190,8 +195,8 @@ impl PackedStringTableState {
 
             let mut value_compressed = false;
             let value = reader.read_bool().then(|| {
-                let bit_size = if self.format.user_data_fixed_size {
-                    self.format.user_data_size as u32
+                let bit_size = if let Some(bits) = self.format.fixed_bits {
+                    bits
                 } else {
                     if (self.format.flags & 0x1) != 0 {
                         value_compressed = reader.read_bool();
@@ -322,15 +327,15 @@ fn encode_entries(
         if let Some(value) = entry.value.as_deref() {
             writer.write_bit(true)?;
 
-            if format.user_data_fixed_size {
-                let expected_bytes = (format.user_data_size as usize).div_ceil(8);
+            if let Some(bits) = format.fixed_bits {
+                let expected_bytes = (bits as usize).div_ceil(8);
                 if value.len() != expected_bytes {
                     return Err(ParserError::IoError(format!(
                         "fixed-size string table entry expected {expected_bytes} bytes, got {}",
                         value.len()
                     )));
                 }
-                writer.write_bits_as_bytes(value, format.user_data_size as u32)?;
+                writer.write_bits_as_bytes(value, bits)?;
             } else {
                 let compressed;
                 let (value, is_compressed) = if (format.flags & 0x1) != 0 {

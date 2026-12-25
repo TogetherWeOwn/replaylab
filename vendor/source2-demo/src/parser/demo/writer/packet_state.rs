@@ -80,18 +80,8 @@ where
         &mut self,
         msg: &CSvcMsgCreateStringTable,
     ) -> Result<(), ParserError> {
-        use std::cell::RefCell;
-
-        let mut table = StringTable {
-            index: self.parser.context.string_tables.tables.len() as i32,
-            name: msg.name().into(),
-            items: vec![],
-            user_data_fixed_size: msg.user_data_fixed_size(),
-            user_data_size: msg.user_data_size(),
-            flags: msg.flags() as u32,
-            var_int_bit_counts: msg.using_varint_bitcounts(),
-            keys: RefCell::new(vec![Vec::new(); 32]),
-        };
+        let mut table =
+            StringTable::from_create_message(self.parser.context.string_tables.tables.len(), msg)?;
 
         let buf = if msg.data_compressed() {
             let mut decoder = snap::raw::Decoder::new();

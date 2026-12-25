@@ -17,3 +17,9 @@ ReplayLab preserves `CUtlBinaryBlock` as `FieldValue::BinaryBlock(Vec<u8>)` in t
 The client 6938 serializers for m_angRotation and m_playerAngles use qangle_precise with bit count zero. The decoder centers each present 20-bit value at 524288. Omitted axes stay at zero. Encoding reverses the conversion. The previous unsigned interpretation put a body with code 786432 at 270 degrees instead of 90. m_angEyeAngles uses a different, unchanged encoder. The [demofile-net parity notes](https://github.com/saul/demofile-net/blob/main/ENGINE_PARITY.md) describe this representation in Source 2. Four Deadlock replays provided the serializer and heading checks for this patch.
 
     cargo test --manifest-path vendor/source2-demo/Cargo.toml --release --no-default-features --features deadlock --lib precise_rotation
+
+The fixed-width rows in Deadlock's `genericprecache` and `ActiveModifierHotEntries` tables use 2 and 64 bits. Their storage sizes are 1 and 8 bytes. Reading those byte counts as bit counts moved the start of the next row. Both parsers and the writer now take the wire width from `user_data_size_bits`. If that optional field is absent the reader preserves the previous interpretation. A negative fixed width or one that exceeds the stated capacity fails before parsing.
+
+The regression tests use two adjacent values in each format, including an update to only the first value. The reader and writer share one format in `src/string_table/mod.rs` and `src/string_table/rewrite.rs`. Both creation paths in `src/parser/demo/svc.rs` and `src/parser/demo/writer/packet_state.rs` use the same constructor. The rewrite callback in `src/parser/demo/writer/string_table.rs` propagates invalid widths.
+
+    cargo test --manifest-path vendor/source2-demo/Cargo.toml --release --no-default-features --features deadlock --lib fixed_width_tests

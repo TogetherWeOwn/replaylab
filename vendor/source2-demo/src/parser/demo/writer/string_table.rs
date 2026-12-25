@@ -65,7 +65,7 @@ where
             return Ok(false);
         }
         let mut state =
-            PackedStringTableState::new(PackedStringTableFormat::from_create_message(msg));
+            PackedStringTableState::new(PackedStringTableFormat::from_create_message(msg)?);
 
         let changed = rewrite_create_string_table(msg, &mut state, |entry| {
             if rewrite_baselines {
