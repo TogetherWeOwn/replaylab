@@ -1,7 +1,8 @@
 use crate::{
     client_depth::{Pass, check_timeline},
     install::{self, sha},
-    read, replay,
+    read,
+    replay::{self, rear_camps::Demo},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -463,7 +464,7 @@ impl Receipt {
         practice: Option<&Path>,
         actors: &[Actor],
     ) -> Result<()> {
-        if let Some(id) = self.source.match_id {
+        let demo = if let Some(id) = self.source.match_id {
             ensure!(
                 id > 0
                     && self.source.view.is_some()
@@ -476,24 +477,32 @@ impl Receipt {
                 recording.digest() == self.recording(),
                 "Different recording"
             );
-            return replay::rear_camps::verify(
-                &recording,
+            Demo::Public(recording)
+        } else {
+            self.local_check(
+                practice.context("Expected --practice with the original match directory")?,
+                current,
                 actors,
-                self.camera(),
-                self.tick(),
-                self.frame.engine_tick,
-            );
-        }
-        self.local_check(
-            practice.context("Expected --practice with the original match directory")?,
-            current,
+            )?
+        };
+        replay::rear_camps::verify(
+            demo,
             actors,
+            self.camera(),
+            self.tick(),
+            self.frame.engine_tick,
         )
     }
 
-    fn local_check(&self, dir: &Path, current: &install::Source, actors: &[Actor]) -> Result<()> {
+    fn local_check(
+        &self,
+        dir: &Path,
+        current: &install::Source,
+        actors: &[Actor],
+    ) -> Result<Demo<'_>> {
         let rec = dir.join("match.json");
         let audit = dir.join("audit.json");
+        let path = dir.join("practice.dem");
         let meta = &self.index["practice"];
         let m: Value = read(&rec)?;
         ensure!(
@@ -528,7 +537,7 @@ impl Receipt {
                 && meta["receipt_sha256"] == sha(&rec)?
                 && meta["audit_sha256"] == m["audit_sha256"]
                 && m["audit_sha256"] == sha(&audit)?
-                && sha(&dir.join("practice.dem"))? == self.recording(),
+                && sha(&path)? == self.recording(),
             "Changed practice recording"
         );
         let engine = &m["engine"];
@@ -651,7 +660,10 @@ impl Receipt {
                 "Changed scene position evidence"
             );
         }
-        Ok(())
+        Ok(Demo::Practice {
+            path,
+            digest: self.recording(),
+        })
     }
 }
 
