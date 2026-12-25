@@ -35,6 +35,7 @@ class Client(NamedTuple):
     loop_type: int
     manifest_task_type: int
     observer_controller: int
+    observer_pawn_type: int
     observer_services_type: int
     observer_slot: int
     panels: int
@@ -126,13 +127,17 @@ def addresses(kind, values):
     return kind(**{key: int(value, 16) for key, value in values.items()})
 
 
-def select_layout(variants, digests):
+def match_variant(variants, digests):
     require(set(digests) == set(TYPES), "Incomplete game libraries")
     matches = [v for v in variants if v["hashes"] == digests]
     require(
         len(matches) == 1, "The installed game libraries need a verified client layout"
     )
-    symbols = matches[0]["symbols"]
+    return matches[0]
+
+
+def select_layout(variants, digests):
+    symbols = match_variant(variants, digests)["symbols"]
     require(set(symbols) == set(TYPES), "Incomplete client layout")
     return {name: addresses(kind, symbols[name]) for name, kind in TYPES.items()}
 

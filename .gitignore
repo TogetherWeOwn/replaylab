@@ -7,6 +7,7 @@
 !/src/
 !/src/*.rs
 !/src/targets.txt
+!/src/target_order_v1.json
 !/src/bin/
 !/src/bin/*.rs
 !/tests/

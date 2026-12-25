@@ -42,6 +42,41 @@ class Groups(unittest.TestCase):
         with self.assertRaises(ValueError):
             delta(a, b[:-1])
 
+    def test_exact_recording_and_playback_libraries_select_one_measurement(self):
+        variants = json.loads(
+            Path(__file__).with_name("client_modules.json").read_bytes()
+        )["variants"]
+        seen = set()
+        for v in variants:
+            if "measurement" not in v:
+                continue
+            seen.add(v["hashes"]["client"])
+            with patch("client_instances.installed_variant", return_value=v["hashes"]):
+                layout = measurement_layout(None)
+                self.assertEqual(
+                    layout._asdict(),
+                    {k: int(rva, 16) for k, rva in v["measurement"].items()},
+                )
+            mixed = v["hashes"] | {"server": "0" * 64}
+            with (
+                patch("client_instances.installed_variant", return_value=mixed),
+                self.assertRaisesRegex(ValueError, "verified client layout"),
+            ):
+                measurement_layout(None)
+        self.assertGreaterEqual(len(seen), 2)
+
+    def test_incomplete_measurement_fails_before_client_start(self):
+        variant = json.loads(
+            Path(__file__).with_name("client_modules.json").read_bytes()
+        )["variants"][0]
+        variant["measurement"] = {"enable_rendering": "0x1234"}
+        with (
+            patch("client_instances.installed_variant", return_value=variant["hashes"]),
+            patch("client_instances.module_catalog", return_value=({}, {}, [variant])),
+            self.assertRaisesRegex(ValueError, "symbol names"),
+        ):
+            measurement_layout(None)
+
     def test_older_playback_profile_cannot_measure_by_accident(self):
         variants = json.loads(
             Path(__file__).with_name("client_modules.json").read_bytes()

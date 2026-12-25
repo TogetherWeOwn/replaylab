@@ -34,9 +34,9 @@ The standalone host advances Valve's replay, simulation, scene and output events
 
 ## After a Steam update
 
-Before starting the client, ReplayLab checks the installed libraries against `profile.json` and `client_modules.json`. The latter pairs each known combination of client, server and two Panorama DLLs with one set of named addresses. The first two sets cover 6957 and 6959. Selection uses file hashes. An update that keeps those binaries and changes game content can reuse the same bindings. Recheck the map, model and replay data separately.
+Before starting the client, ReplayLab checks the installed libraries against `profile.json` and `client_modules.json`. The latter pairs each known combination of client, server and two Panorama DLLs with one set of named addresses. The first three sets cover 6957, 6959 and 6960. Selection uses file hashes. For 6960 the observer pawn changed its method order. ReplayLab checks the actual pawn type before requesting the spectator view. An update that keeps those binaries and changes game content can reuse the same bindings. Recheck the map, model and replay data separately.
 
-A new combination stops before startup. Check every changed interface and data layout against the installed files before adding a complete profile. A method can move within a library whose public name stayed the same. Never substitute addresses from the nearest build. Verify a downloaded replay and a fresh practice recording on the updated installation.
+A new combination stops before startup. Check every changed interface and data layout against the installed files before adding a complete profile. Never substitute addresses from the nearest build. Verify a downloaded replay and a fresh practice recording on the updated installation.
 
 `loaded_modules` lists the profiled libraries the worker found in its process. ReplayLab checks their installed paths and file hashes, then checks the four variable hashes against the current installation again before publishing. The list excludes system and graphics driver libraries. It cannot prove every game feature ran or every asset contributed pixels.
 

@@ -43,47 +43,56 @@ struct Assets<'a> {
     study: install::Study<'a>,
     units: npc::Catalog,
     heroes: BTreeMap<String, BTreeSet<String>>,
-    generation: PathBuf,
+    names: roster::Roster,
 }
 
 impl<'a> Assets<'a> {
     fn open(home: &'a Path, prepared: Option<install::Generation>) -> Result<Self> {
         let study = install::Study::open(home, prepared)?;
-        let units = study.catalog()?;
-        let generation = study.map()?;
-        let heroes = roster::models(&generation)?;
+        let (units, heroes, names) = match &study.origin {
+            install::Origin::Installed(game) => {
+                let units = npc::Catalog::prepare(home, game, &study.source)?.for_training()?;
+                let tmp = tempfile::tempdir_in(home)?;
+                install::extract(
+                    &install::vrf()?,
+                    game,
+                    "pak01_dir.vpk",
+                    "scripts/heroes.vdata_c",
+                    tmp.path(),
+                    false,
+                )?;
+                let definitions = tmp.path().join("scripts");
+                let heroes = roster::models(&definitions)?;
+                let names = roster::Roster::from_cache(game, &study.source, &definitions)?;
+                (units, heroes, names)
+            }
+            install::Origin::Prepared(_) => {
+                let units = study.catalog()?;
+                let heroes = roster::models(&study.map()?)?;
+                let names = roster::Roster {
+                    build: study.source.build,
+                    client: study.source.client,
+                    names: heroes.keys().cloned().map(|k| (k.clone(), k)).collect(),
+                    added: vec![],
+                    order: vec![],
+                };
+                (units, heroes, names)
+            }
+        };
         Ok(Self {
             study,
             units,
             heroes,
-            generation,
+            names,
         })
     }
 
     fn roster(&self, preview: Option<&SourceRef>) -> Result<roster::Roster> {
         let home = self.study.home;
-        let mut names = match &self.study.origin {
-            install::Origin::Installed(game) => {
-                roster::Roster::from_cache(game, &self.study.source, &self.generation)?
-            }
-            install::Origin::Prepared(_) => {
-                let names = self
-                    .heroes
-                    .keys()
-                    .cloned()
-                    .map(|k| (k.clone(), k))
-                    .collect();
-                roster::Roster {
-                    build: self.study.source.build,
-                    client: self.study.source.client,
-                    names,
-                    added: vec![],
-                    order: vec![],
-                }
-            }
-        };
+        let mut names = self.names.clone();
         names.units(home, &self.units)?;
         names.pin_targets(home)?;
+        names.check_target_ids()?;
         if let Some(source) = preview {
             ensure!(
                 matches!(self.study.origin, install::Origin::Prepared(_))

@@ -274,7 +274,7 @@ impl Catalog {
         Self::current(home)?.for_training()
     }
 
-    fn for_training(self) -> Result<Self> {
+    pub(crate) fn for_training(self) -> Result<Self> {
         check_damage_policy(&self.definitions)?;
         Ok(self)
     }

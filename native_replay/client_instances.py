@@ -7,7 +7,7 @@ from typing import NamedTuple
 
 from engine_host import F, P, require
 
-from client_layout import select_layout
+from client_layout import addresses, match_variant
 from client_plan import installed_variant, module_catalog
 from client_start import B, integer, ptr
 from client_view import class_id, current_members, entity
@@ -18,19 +18,12 @@ class Component(NamedTuple):
     enable_rendering: int
 
 
-SUPPORTED = {
-    "8e218d0fcb78c2d56eb684cec53d4cc6938417797e8960dd80f8a8c443660583": Component(
-        render_type=0x299D938, enable_rendering=0xAEDEF0
-    ),
-}
-
-
 def measurement_layout(game):
     hashes = installed_variant(game)
     _, _, variants = module_catalog()
-    select_layout(variants, hashes)
-    require(hashes["client"] in SUPPORTED, "No reviewed depth layout for this client")
-    return SUPPORTED[hashes["client"]]
+    component = match_variant(variants, hashes).get("measurement")
+    require(isinstance(component, dict), "No reviewed depth layout for this client")
+    return addresses(Component, component)
 
 
 @dataclass(frozen=True)

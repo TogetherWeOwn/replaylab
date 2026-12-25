@@ -62,8 +62,14 @@ if ($LASTEXITCODE) { throw 'No dataset published' }
 
 Each side contains unmarked `images`, YOLO `labels` and a pinned `classes.json`. Only `previews` has boxes and captions. The audit rows use `client_mask`. They remain distinct from game window receipts and the earlier scene assembly studies. `paired.json` records the game, selection, counts and sizes. The client path creates no negative examples. Keep the two resolutions separate. Never count them as two independent observations.
 
+## Preserve class numbers
+
+A new data directory starts with the 63 target keys in `src/target_order_v1.json`. The list pins the order of the original training set. New targets append after that list. A client export refuses a conflicting or retired key. Keep a custom order with its existing dataset. To start a separate collection set `REPLAYLAB_HOME` to a new directory. Compare the full `classes.json` files before combining datasets.
+
 ## Continue after an update
 
-New captures always require a complete supported installation. To review or export a previously measured capture while Steam updates, supply `--prepared build-<build>-<generation>` to both Rust commands. Use the original verified folder name under the ReplayLab home. Omit this option to check the current installation. The saved mode holds a read lock and verifies the map, package identities, hero models and NPC definitions from that generation. A different build or incomplete cache cannot replace it. The option never loads a cached game binary or enables playback.
+New captures always require a complete supported installation. Live review and export read the installed hero definitions and verify the NPC catalog for this build. The client loads the original map. The optional geometry cache can still belong to an older build. It plays no role in the live client export.
+
+To review or export a previously measured capture while Steam updates, supply `--prepared build-<build>-<generation>` to both Rust commands. Use the original verified folder name under the ReplayLab home. Omit this option to check the current installation. The saved mode holds a read lock and verifies the map, package identities, hero models and NPC definitions from that generation. A different build or incomplete cache cannot replace it. The option never loads a cached game binary or enables playback.
 
 A prepared export uses stable hero keys for preview text if localized names were not saved. To use the public display names from a previous paired export of the same version, set `preview_names` in the selection to an object containing `file` (the relative path to its `roster.json`) and `sha256`. The build, client, key set and full class order must match. This changes only display names. Keep the original frame, review folder, recording and game generation together. File hashes detect changed evidence within a trusted workflow. They cannot authenticate untrusted submissions.

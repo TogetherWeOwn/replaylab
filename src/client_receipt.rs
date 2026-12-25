@@ -124,6 +124,8 @@ struct Profiles {
 #[derive(Deserialize)]
 struct Variant {
     hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    archived_profiles: BTreeSet<String>,
 }
 #[derive(Deserialize)]
 struct Core {
@@ -165,17 +167,23 @@ fn warnings_complete(counts: &BTreeMap<String, usize>, missing: &[String]) -> bo
     })
 }
 
-fn bindings(files: &BTreeMap<String, String>) -> Result<()> {
-    let profiles: Profiles =
-        serde_json::from_slice(include_bytes!("../native_replay/client_modules.json"))?;
+const CATALOG: &[u8] = include_bytes!("../native_replay/client_modules.json");
+
+fn bindings(files: &BTreeMap<String, String>, profile: &str) -> Result<()> {
+    let profiles: Profiles = serde_json::from_slice(CATALOG)?;
     let core: Core = serde_json::from_slice(include_bytes!("../native_replay/profile.json"))?;
     let mut matched = profiles.variants.into_iter().filter(|v| {
         v.hashes
             .iter()
             .all(|(name, hash)| files.get(name) == Some(hash))
     });
-    let mut allowed = matched.next().context("Unsupported client layout")?.hashes;
+    let variant = matched.next().context("Unsupported client layout")?;
     ensure!(matched.next().is_none(), "Ambiguous client layout");
+    ensure!(
+        profile == digest(CATALOG) || variant.archived_profiles.contains(profile),
+        "Wrong profile for these game libraries"
+    );
+    let mut allowed = variant.hashes;
     allowed.extend(profiles.common);
     allowed.extend(core.modules);
     ensure!(
@@ -227,8 +235,6 @@ impl Receipt {
                 && self.purpose == "review_only"
                 && !self.labels_produced
                 && self.pipeline == "Citadel"
-                && self.client_profile
-                    == digest(include_bytes!("../native_replay/client_modules.json"))
                 && self.render_profile == crate::engine::profile_digest()
                 && s.build == current.build
                 && s.version == current.client
@@ -238,7 +244,7 @@ impl Receipt {
                 && matches!((self.width, self.height), (640, 360) | (1280, 720)),
             "Wrong client, resolution or recording"
         );
-        bindings(&self.loaded_modules)?;
+        bindings(&self.loaded_modules, &self.client_profile)?;
         ensure!(
             warnings_complete(&self.warnings, &self.missing_resources),
             "Incomplete resource report"
@@ -419,7 +425,7 @@ impl Receipt {
             "Practice install changed"
         );
         let loaded: BTreeMap<String, String> = serde_json::from_value(m["loaded_modules"].clone())?;
-        bindings(&loaded)?;
+        bindings(&loaded, &self.client_profile)?;
         ensure!(
             loaded.contains_key("navsystem")
                 && self
@@ -578,14 +584,22 @@ mod tests {
 
     #[test]
     fn client_receipts_require_one_complete_set_of_loaded_libraries() -> Result<()> {
-        let profiles: Profiles =
-            serde_json::from_slice(include_bytes!("../native_replay/client_modules.json"))?;
+        let profiles: Profiles = serde_json::from_slice(CATALOG)?;
+        let current = digest(CATALOG);
         let core: Core = serde_json::from_slice(include_bytes!("../native_replay/profile.json"))?;
         for entry in &profiles.variants {
             let mut ok = entry.hashes.clone();
             ok.extend(profiles.common.clone());
             ok.extend(core.modules.clone());
-            bindings(&ok)?;
+            bindings(&ok, &current)?;
+            assert!(bindings(&ok, &"0".repeat(64)).is_err());
+            for archive in profiles.variants.iter().flat_map(|v| &v.archived_profiles) {
+                assert!(valid_hash(archive));
+                assert_eq!(
+                    bindings(&ok, archive).is_ok(),
+                    entry.archived_profiles.contains(archive)
+                );
+            }
             for key in [
                 "engine2",
                 "client",
@@ -602,10 +616,10 @@ mod tests {
             ] {
                 let mut missing = ok.clone();
                 missing.remove(key);
-                assert!(bindings(&missing).is_err(), "{key}");
+                assert!(bindings(&missing, &current).is_err(), "{key}");
             }
             ok.insert("unverified".into(), "e".repeat(64));
-            assert!(bindings(&ok).is_err());
+            assert!(bindings(&ok, &current).is_err());
         }
         Ok(())
     }

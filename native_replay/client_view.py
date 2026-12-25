@@ -109,7 +109,9 @@ def spectator(p, shot):
     client_api = p.runtime.client
     spectator = F(P, I)(client_api.local_pawn)(0)
     require(
-        spectator and class_id(modules, spectator) == "C_CitadelObserverPawn@@",
+        spectator
+        and ptr(spectator) == client_api.observer_pawn_type
+        and class_id(modules, spectator) == "C_CitadelObserverPawn@@",
         "no replay observer",
     )
     obs = ptr(spectator + 0xE98)
@@ -140,7 +142,7 @@ def free_camera(client_api, spectator, obs, request):
     if invoke(obs, 30, I) != 4:
         require(invoke(obs, 38, B, (I, 4)), "observer free view unavailable")
     require(
-        invoke(obs, 30, I) == 4 and invoke(spectator, 347, B),
+        invoke(obs, 30, I) == 4 and ptr(spectator) == client_api.observer_pawn_type,
         "mode or spectator missing",
     )
     controller = F(P, P)(client_api.observer_controller)(obs)
@@ -201,14 +203,13 @@ def camera_at(world, observer, request):
     )
     mode = invoke(obs, 30, I)
     target = invoke(obs, 32, P)
-    is_spectator = invoke(spectator, 347, B)
     confirmed = F(P, I)(client_api.local_pawn)(0) == spectator
     require(
         mode == 4
         and not target
         and class_id(rt.modules, spectator) == "C_CitadelObserverPawn@@"
         and confirmed
-        and is_spectator,
+        and ptr(spectator) == client_api.observer_pawn_type,
         "inactive roaming spectator",
     )
     confirm_pose(xyz + rot + (fov,), request)
