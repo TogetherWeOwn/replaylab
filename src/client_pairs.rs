@@ -1,5 +1,6 @@
 use crate::{
     client_depth::{self, Mask},
+    client_glass,
     client_labels::{LabelId, LabelSet},
     client_receipt::{ColorPatch, Proof, Receipt, present},
     dataset::{self, Item, Sample, SourceRef},
@@ -38,6 +39,8 @@ struct Study {
         skip_serializing_if = "Option::is_none"
     )]
     color_patches: Option<Vec<ColorPatch>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    glass: Vec<client_glass::Addition>,
 }
 
 enum ColorReview<'a> {
@@ -58,7 +61,7 @@ impl ColorReview<'_> {
 impl Study {
     fn color_review(&self, visibility_schema: u32) -> ColorReview<'_> {
         let patches = self.color_patches.as_deref().unwrap_or_default();
-        if !patches.is_empty() && !matches!(visibility_schema, 4 | 5) {
+        if !patches.is_empty() && !matches!(visibility_schema, 4..=6) {
             return ColorReview::Held;
         }
         for patch in patches {
@@ -283,6 +286,12 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
         r.width,
         r.height,
     )?;
+    let glass = client_glass::restore(
+        dir,
+        &proof,
+        image.as_rgba8().context("Expected RGBA")?,
+        &mut ids,
+    )?;
     let by_id = dataset::bounds(&ids);
     let heroes = &assets.heroes;
     let mut exclusions = vec![];
@@ -346,6 +355,12 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
         });
     }
     ensure!(
+        glass.iter().all(|addition| objects
+            .iter()
+            .any(|o| o.id == addition.entity && o.class == "neutral_specimen")),
+        "Glass measurement does not belong to a Specimen"
+    );
+    ensure!(
         !objects.is_empty() && objects.len() + exclude.len() == by_id.len(),
         "No complete positive view"
     );
@@ -376,6 +391,7 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
             exclusions,
             ivy,
             color_patches: proof.color_patches,
+            glass,
         },
         image,
         ids,
@@ -445,6 +461,9 @@ pub fn prepare(
     });
     if let Some(patches) = &study.color_patches {
         summary["color_patches"] = json!(patches);
+    }
+    if !study.glass.is_empty() {
+        summary["glass"] = json!(study.glass);
     }
     assets.check()?;
     fs::rename(path, out)?;

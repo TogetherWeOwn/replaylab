@@ -311,12 +311,74 @@ class Draw(unittest.TestCase):
                 if not removed:
                     rgba[40:56:4] = bytes([80] * 4)
                 measure.measure(player, step, {"tick": 100}, bytes(rgba))
-            proof = measure.report(640)
+            proof = measure.report(640, 27669078)
             self.assertEqual(proof["schema"], 4)
             self.assertEqual(
                 proof["color_patches"],
                 [{"entity": 42, "pixels": 4, "bbox": [10, 0, 14, 1]}],
             )
+
+    @patch("client_probes.measurement_layout", return_value=object())
+    @patch("client_probes.read_depth", return_value=bytes(640 * 4 * 4))
+    @patch("client_probes.show")
+    @patch("client_probes.cast")
+    def test_glass_keeps_the_same_native_rectangle_from_every_draw(self, cast, *_):
+        cast.return_value = [
+            Instance(
+                42,
+                123,
+                "CNPC_TrooperNeutral",
+                4,
+                None,
+                377425891,
+                "models/npc_units/neutral_specimens/neutral_specimen_01.vmdl",
+                (1.0, 2.0, 3.0),
+                True,
+            )
+        ]
+        player = type("Player", (), {"runtime": None})()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        measure = Measurements(None, Path(temp.name))
+        expected = bytearray()
+        for i, removed in enumerate(omissions(1)):
+            step = FIRST + i * STRIDE
+            measure.begin(player, step)
+            measure.restore(player)
+            rgba = bytearray([i] * (640 * 4 * 4))
+            if not removed:
+                rgba[:16:4] = bytes([80] * 4)
+            measure.measure(player, step, {"tick": 100}, bytes(rgba))
+            for y in range(3):
+                expected += rgba[2560 * y : 2560 * y + 24]
+        folder = measure.directory.parent
+        self.assertNotIn("glass", measure.report(640, 27669077))
+        proof = measure.report(640, 27669078)
+        self.assertEqual(proof["schema"], 6)
+        self.assertEqual(proof["glass"], [{"entity": 42, "sha256": digest(expected)}])
+        file = folder / "glass-42.rgba"
+        self.assertEqual(file.read_bytes(), expected)
+        path = folder / "visibility.json"
+        path.write_text(json.dumps(proof))
+        receipt = {
+            "width": 640,
+            "height": 4,
+            "source": {"build": 27669078},
+            "endpoint_checks": 166,
+            "visibility_sha256": sha(path),
+        }
+        self.assertEqual(verify_probe(folder, receipt), json.loads(path.read_bytes()))
+        with self.assertRaises(ValueError):
+            verify_probe(folder, {**receipt, "source": {"build": 27669077}})
+        extra = folder / "glass-43.rgba"
+        extra.write_bytes(expected)
+        with self.assertRaises(ValueError):
+            verify_probe(folder, receipt)
+        extra.rename(folder / "other.rgba")
+        for altered in [expected[:-1], expected + b"x", bytes(len(expected))]:
+            file.write_bytes(altered)
+            with self.assertRaises(ValueError):
+                verify_probe(folder, receipt)
 
     @patch("client_probes.measurement_layout", return_value=object())
     @patch("client_probes.read_depth", return_value=b"\x01\0\0\x06")
@@ -356,7 +418,7 @@ class Draw(unittest.TestCase):
             with self.assertRaises(ValueError):
                 measure.measure(p, step, {"tick": 101}, bytes(4))
             with self.assertRaises(ValueError):
-                measure.report(640)
+                measure.report(640, 27669078)
 
 
 if __name__ == "__main__":
