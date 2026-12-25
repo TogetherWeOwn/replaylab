@@ -10,6 +10,8 @@ pub(crate) mod evidence;
 pub(crate) mod motion;
 #[path = "play.rs"]
 pub(crate) mod play;
+#[path = "rear_camps.rs"]
+pub(crate) mod rear_camps;
 #[path = "recording.rs"]
 mod recording;
 pub(crate) use recording::Recording;

@@ -5,12 +5,11 @@ import struct
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from engine_host import F, P, require
-
 from client_layout import addresses, match_variant
 from client_plan import installed_variant, module_catalog
 from client_start import B, integer, ptr
 from client_view import class_id, current_members, entity
+from engine_host import F, P, require
 
 
 class Component(NamedTuple):
@@ -59,7 +58,26 @@ def actor_kind(name, label):
     return None
 
 
-def cast(p):
+def rear_camp(kind, token, team, model, pos, camera):
+    models = {
+        2433738403: "models/npc/neutral_drain_creature/neutral_drain_creature.vmdl",
+        1599666197: "models/npc/neutral_drain_creature/neutral_drain_creature_large.vmdl",
+    }
+    if (
+        camera is None
+        or kind != "CNPC_TrooperNeutral"
+        or team != 4
+        or not model
+        or models.get(token) != model
+    ):
+        return False
+    dx, dy, dz = (p - c for p, c in zip(pos, camera[:3], strict=True))
+    pitch, yaw = map(math.radians, camera[3:5])
+    forward = dx * math.cos(yaw) + dy * math.sin(yaw)
+    return forward * math.cos(pitch) - dz * math.sin(pitch) < -2048
+
+
+def cast(p, public_camera=None):
     members = current_members(p)
     result = []
     for i in range(members.bit_length()):
@@ -80,8 +98,20 @@ def cast(p):
         require(all(math.isfinite(x) for x in pos), "Invalid actor position")
         enabled = bool(B.from_address(rc + 0x58).value)
         suppressed = bool(integer(obj + 0x528) & 0x20)
+        team = C.c_ubyte.from_address(obj + 0x3EF).value
+        token = None if player else C.c_uint32.from_address(obj + 0x388).value
         model = None
-        if enabled:
+        if enabled or not suppressed:
+            require(
+                enabled
+                or (
+                    public_camera is not None
+                    and kind == "CNPC_TrooperNeutral"
+                    and team == 4
+                    and integer(obj + 0x528) == 0
+                ),
+                "Unproven non-rendering actor " + str(i),
+            )
             resource = ptr(node + 0x1E0)
             path = ptr(node + 0x1E8)
             require(
@@ -99,16 +129,18 @@ def cast(p):
                 and ".." not in model,
                 "Unrecognized actor model",
             )
-        else:
-            require(suppressed, "Unproven non-rendering actor " + str(i))
+            require(
+                enabled or rear_camp(kind, token, team, model, pos, public_camera),
+                "Unverified off-camera actor " + str(i),
+            )
         result.append(
             Instance(
                 i,
                 serial,
                 kind,
-                C.c_ubyte.from_address(obj + 0x3EF).value,
+                team,
                 integer(obj + 0x1640) if player else None,
-                None if player else C.c_uint32.from_address(obj + 0x388).value,
+                token,
                 model,
                 pos,
                 enabled,

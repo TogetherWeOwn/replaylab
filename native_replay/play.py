@@ -18,8 +18,6 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from engine_host import require, sha
-
 from client_demo import WARMUP
 from client_plan import (
     confirm_loaded,
@@ -33,6 +31,7 @@ from client_plan import (
     steam_build,
     vector,
 )
+from engine_host import require, sha
 
 
 def write_capture(file, width, height, rgba):
@@ -166,7 +165,18 @@ def capture_worker(options, practice=None):
                 if options.measure:
                     from client_probes import Measurements
 
-                    probes = Measurements(game, folder, check_display)
+                    public = (
+                        practice is None
+                        and view.version == 6961
+                        and view.build == 27669078
+                        and view.original == view.recording
+                    )
+                    probes = Measurements(
+                        game,
+                        folder,
+                        check_display,
+                        public_camera=view.pose if public else None,
+                    )
                 start = endpoints.checks
                 pixels, frame, held = capture(
                     world, view, critical, endpoints, probes, held

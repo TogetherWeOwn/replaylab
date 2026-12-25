@@ -63,14 +63,14 @@ impl Proof {
     fn check_color_patches(&self, width: u32, height: u32) -> Result<()> {
         ensure!(
             match &self.glass {
-                Some(clips) => self.schema == 6 && !clips.is_empty(),
+                Some(clips) => matches!(self.schema, 6 | 7) && !clips.is_empty(),
                 None => self.schema != 6,
             },
             "Glass evidence does not match the visibility version"
         );
         let patches = match (self.schema, &self.color_patches, &self.display) {
             (1 | 2, None, None) => return Ok(()),
-            (3 | 4 | 6, Some(patches), None) => patches,
+            (3 | 4 | 6 | 7, Some(patches), None) => patches,
             (5 | 6, Some(patches), Some(display))
                 if display.citadel_player_glow_disabled
                     && display.citadel_trooper_glow_disabled =>
@@ -345,10 +345,18 @@ impl Receipt {
             "Incomplete demo index"
         );
         check_timeline(proof.schema, &proof.passes, self.endpoint_checks)?;
-        if proof.schema == 6 {
+        let rear = proof
+            .actors
+            .iter()
+            .any(|a| !a.drawable && a.model.is_some());
+        ensure!(
+            (!rear || proof.schema == 7) && (proof.schema != 7 || s.match_id.is_some()),
+            "Off-camera evidence requires a measured public recording"
+        );
+        if proof.glass.is_some() || proof.schema == 7 {
             ensure!(
                 s.version == 6961 && s.build == 27669078,
-                "Unverified client build for Specimen glass"
+                "Unverified client build for extended visibility evidence"
             );
         }
         if proof.display.is_some() {
@@ -399,7 +407,7 @@ impl Receipt {
             ensure!(
                 (1..16384).contains(&a.entity)
                     && a.serial < 131072
-                    && a.drawable == a.model.is_some()
+                    && (!a.drawable || a.model.is_some())
                     && a.origin.iter().all(|v| v.is_finite() && v.abs() <= 65536.)
                     && if a.kind == "CCitadelPlayerPawn" {
                         a.hero.is_some_and(|id| id > 0)
@@ -454,7 +462,13 @@ impl Receipt {
                 recording.digest() == self.recording(),
                 "Different recording"
             );
-            return Ok(());
+            return replay::rear_camps::verify(
+                &recording,
+                actors,
+                self.camera(),
+                self.tick(),
+                self.frame.engine_tick,
+            );
         }
         self.local_check(
             practice.context("Expected --practice with the original match directory")?,
