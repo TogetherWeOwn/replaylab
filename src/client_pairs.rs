@@ -524,3 +524,20 @@ pub fn export(
         &digest,
     )
 }
+
+#[test]
+fn legacy_reviews_preserve_their_fields_and_new_reviews_keep_patch_locations() -> Result<()> {
+    let mut study = json!({
+        "capture":{"file":"frame.json","sha256":"digest"},"practice":null,
+        "group":"practice","tick":2952,"recording":"demo","source":[1280,720],
+        "camera":[0.,0.,0.,0.,0.,0.,106.],"image":"image","missing_resources":[],
+        "probes":20,"actors":127,"objects":[],"exclusions":[],"ivy":[]
+    });
+    let roundtrip = |value: &Value| serde_json::to_value(serde_json::from_value::<Study>(value.clone())?);
+    assert_eq!(roundtrip(&study)?, study);
+    study["color_patches"] = json!([]);
+    assert_eq!(roundtrip(&study)?, study);
+    study["color_patches"] = json!([{"entity":3148,"pixels":52,"bbox":[1149,279,1160,287]}]);
+    assert_eq!(roundtrip(&study)?, study);
+    Ok(())
+}
