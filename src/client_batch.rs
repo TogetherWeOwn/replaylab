@@ -427,6 +427,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finished_batches_never_recreate_lost_views_but_recover_a_saved_hold() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let library = home.path().join("library/7");
+        fs::create_dir_all(&library)?;
+        let demo = library.join("7.dem");
+        fs::write(&demo, b"recorded")?;
+        persist(
+            &library.join("verified.json"),
+            &json!({"match_id":7,"client":6959,"sha256":sha(&demo)?}),
+        )?;
+        let game = home.path().join("game");
+        let camera = Camera {
+            tick: 42,
+            engine: 55,
+            pose: [2., 1., 0., 0., 5., 0.],
+            hero: [1, 70],
+            unit: [4, 14],
+        };
+        for marker in ["summary.json", "review-template.json"] {
+            let batch = tempfile::tempdir()?;
+            let out = batch.path();
+            persist(&out.join(marker), &json!({}))?;
+            let job = Planned {
+                demo: replay::Recording::open(home.path(), 7, 6959)?,
+                root: out.join("7"),
+                plan: out.join("7/plan"),
+                queue: Value::Null,
+                queue_hash: String::new(),
+            };
+            fs::create_dir_all(&job.plan)?;
+            let worker = Worker::new(&game)?;
+            let run = || camera.process(home.path(), &job, &worker, 2, false);
+            let dir = job.root.join("view-000002");
+            let err = run().unwrap_err();
+            assert!(!dir.exists(), "{marker}: {err:#}");
+            assert!(err.to_string().contains("Missing previously captured view"));
+
+            fs::create_dir(&dir)?;
+            persist(
+                &dir.join("rejection.json"),
+                &json!({"status":"held","reason":"Unsettled actor"}),
+            )?;
+            assert_eq!(run()?["status"], "held");
+            assert_eq!(read::<Value>(&dir.join("result.json"))?["tick"], 42);
+            assert!(!dir.join("capture").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn explicit_choices_must_be_unique_and_unambiguous() {
         let options = Options {
             views: vec![0, 1],
