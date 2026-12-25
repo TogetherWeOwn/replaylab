@@ -118,6 +118,26 @@ def verify_match(out, options):
     }
 
 
+def verify_views(path, options, current, views):
+    if options.also_view:
+        require(
+            {d.name for d in path.iterdir()} == set(views),
+            "Unexpected view folders",
+        )
+    seen = {}
+    results = {}
+    for name, requested in views.items():
+        report = verify_result(path / name, options, current, requested)
+        if options.also_view:
+            digest = report["visibility_sha256"]
+            require(
+                seen.setdefault(requested.pose, digest) == digest,
+                "Repeated camera produced different visibility evidence",
+            )
+        results[name] = report
+    return results
+
+
 def run(options):
     args = [
         sys.executable,
@@ -168,16 +188,7 @@ def run(options):
             current.receipt_hash == source.receipt_hash,
             "Practice data changed while drawing",
         )
-        if options.also_view:
-            require(
-                {d.name for d in path.iterdir()} == set(views),
-                "Unexpected view folders",
-            )
-        results = {}
-        for name, requested in views.items():
-            report = verify_result(path / name, options, current, requested)
-            results[name] = report
-        return results
+        return verify_views(path, options, current, views)
 
     reports = publish(
         options.output, options.game, args, verify, timeout=180 * len(views)

@@ -40,3 +40,22 @@ Choose a tick from 264 through one before the last packet. The console also prin
 The client opens a private byte-identical copy through the [same playback path](client-playback.md) as the downloaded recordings. It checks all twelve server observations eight ticks before the requested frame. The comparison uses the entity slot, ten transmitted serial bits, hero, team and position. The chosen pair must retain their full server identity across the sampled endpoints. The audit never places an actor. Rendering uses the positions and poses computed by the client as it advances. A moving actor's displayed position can differ from its current server position. The report lists each tick in the lead-in and target with an exact position match. Stationary players may match more than once. Interpolated positions may have no exact match.
 
 `frame.png` contains the client output. `frame.json` includes the server comparison tick, camera, entity digest, four clocks, two subject positions, warnings and file hashes. A matching position does not guarantee visibility. Spectator outlines can show a hidden player. For [label review](client-dataset.md), inspect the measured image at both training sizes. Reject frames with visible wall silhouettes or unexplained objects. Never use a failed or blank capture as an empty example.
+
+## Measure several cameras at one tick
+
+Add `--also-view A B X Y Z PITCH YAW` once for each extra camera. Use `--measure`. All views share the same practice recording, tick, and image size. Read the player entity numbers from your audit. Replace the sample positions and angles with values for your recording.
+
+```powershell
+$batch = Join-Path $env:LOCALAPPDATA 'practice-angles'
+python -I -B .\native_replay\practice.py render --game $game --match $match --tick 1450 --width 1280 --measure --output $batch `
+    --players 2837 2843 --camera -6911 2168 426 15 13 `
+    --also-view 2837 2843 -6340 2210 400 16 153 `
+    --also-view 2837 2843 -6911 2168 426 15 13
+if ($LASTEXITCODE) { throw 'No verified batch' }
+```
+
+The example returns to the first camera to check repeatability. ReplayLab advances the recording once and keeps the clock fixed during camera changes. Each later view starts drawing after the eight setup steps. Its primary measurement follows 32 draws at the target tick. The four checks around startup and shutdown apply to every view. Each view also has its own offline checks, including the identity check at a camera change.
+
+Open `view-000`, `view-001`, and `view-002` under the output folder. Each has a separate frame and depth evidence. ReplayLab publishes the folder only after all views pass. A repeated pose must reproduce the complete visibility file, including the actor list and depth hashes. Lighting may vary. A single view without `--also-view` keeps the original folder layout.
+
+Run [client-review](client-dataset.md) on each distinct view. Leave the repeat out of training. A successful capture can still fail review for a conflicting pixel or a spectator outline.
