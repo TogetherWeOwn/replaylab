@@ -42,3 +42,7 @@
 !/native_replay/*.py
 !/native_replay/profile.json
 !/docs/native-replay.md
+!/examples/
+!/examples/replay_roundtrip.rs
+!/native_replay/client_modules.json
+!/docs/client-playback.md

@@ -1005,6 +1005,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "snap",
  "source2-demo",
  "tempfile",
  "ureq",

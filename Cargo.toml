@@ -32,3 +32,6 @@ chrono = { version = "0.4.42", default-features = false, features = ["std"] }
 
 [patch.crates-io]
 source2-demo = { path = "vendor/source2-demo" }
+
+[dev-dependencies]
+snap = "1"
