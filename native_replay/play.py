@@ -24,6 +24,7 @@ from client_demo import WARMUP
 from client_plan import (
     confirm_loaded,
     confirm_pose,
+    confirm_world,
     inspect_recording,
     loaded_modules,
     natural,
@@ -260,6 +261,7 @@ def verify_result(output, options, practice=None, requested=None):
         and receipt["labels_produced"] is False,
         "Unrecognized capture type",
     )
+    confirm_world(receipt["index"]["groups"], practice=practice is not None)
     if practice is None:
         requested = shot_for(
             options.plan, options.view, options.game, options.demo, options.rewrite
@@ -269,7 +271,6 @@ def verify_result(output, options, practice=None, requested=None):
 
         require(
             receipt["index"]["practice"] == audit_summary(practice, requested, frame)
-            and receipt["index"]["groups"] == ["dl_midtown"]
             and receipt["index"]["last_tick"] == practice.last
             and all(s["type"] == "player" for s in frame["subjects"]),
             "Mismatched practice capture",

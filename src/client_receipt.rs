@@ -272,6 +272,21 @@ fn bindings(files: &BTreeMap<String, String>, profile: &str) -> Result<()> {
     Ok(())
 }
 
+fn recorded_world(groups: &Value, match_id: Option<u32>) -> bool {
+    let Some(groups) = groups.as_array() else {
+        return false;
+    };
+    match match_id {
+        None => groups.len() == 1 && groups[0] == "dl_midtown",
+        Some(_) => {
+            (2..=4096).contains(&groups.len())
+                && groups[0] == "start"
+                && groups[1] == "dl_midtown"
+                && groups[2..].iter().all(|name| name == "maps/dl_midtown")
+        }
+    }
+}
+
 impl Receipt {
     pub fn camera(&self) -> [f64; 7] {
         self.frame.camera
@@ -349,7 +364,7 @@ impl Receipt {
                 && (3..6).all(
                     |i| ((f.camera[i] - s.pose[i] + 180.).rem_euclid(360.) - 180.).abs() < 0.05
                 )
-                && self.index["groups"] == json!(["dl_midtown"])
+                && recorded_world(&self.index["groups"], s.match_id)
                 && self.index["last_tick"]
                     .as_u64()
                     .is_some_and(|t| t >= u64::from(s.tick)),
@@ -634,6 +649,30 @@ struct Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_and_practice_worlds_cannot_substitute_for_each_other() {
+        let local = json!(["dl_midtown"]);
+        assert!(recorded_world(&local, None));
+        assert!(!recorded_world(&local, Some(1)));
+        for extra in [0, 6, 12] {
+            let mut groups = vec!["start", "dl_midtown"];
+            groups.resize(2 + extra, "maps/dl_midtown");
+            assert!(recorded_world(&json!(groups), Some(1)));
+            assert!(!recorded_world(&json!(groups), None));
+        }
+        for groups in [
+            json!(null),
+            json!([]),
+            json!(["start"]),
+            json!(["dl_midtown", "start"]),
+            json!(["start", "dl_midtown", "start"]),
+            json!(["start", "dl_midtown", "maps/other"]),
+        ] {
+            assert!(!recorded_world(&groups, Some(1)));
+            assert!(!recorded_world(&groups, None));
+        }
+    }
 
     #[test]
     fn practice_recordings_need_all_packets_and_all_samples_from_tick_256() {

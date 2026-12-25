@@ -39,6 +39,26 @@ class Instance:
     drawable: bool
 
 
+def actor_kind(name, label):
+    player = name == "C_CitadelPlayerPawn@@"
+    require(player == (label == b"player"), "Changed player class")
+    if player:
+        return "CCitadelPlayerPawn"
+    helper = name == "CNPC_FamiliarHelper@@"
+    require(
+        helper == (label == b"npc_familiar_helper"), "Changed Familiar Helper identity"
+    )
+    if helper:
+        return "CNPC_FamiliarHelper"
+    if name.startswith("C_NPC_") and name.endswith("@@"):
+        return name[0] + name[2:-2]
+    require(
+        not name.startswith("CNPC_") and not label.startswith(b"npc_"),
+        "Unrecognized NPC class",
+    )
+    return None
+
+
 def cast(p):
     members = current_members(p)
     result = []
@@ -46,13 +66,10 @@ def cast(p):
         if not (members >> i) & 1:
             continue
         obj, serial, label = entity(p, i)
-        kind = class_id(p.runtime.modules, obj)
-        player = kind == "C_CitadelPlayerPawn@@"
-        require(player == (label == b"player"), "Changed player class")
-        npc = kind.startswith("C_NPC_") and kind.endswith("@@")
-        require(npc or not label.startswith(b"npc_"), "Unrecognized NPC class")
-        if not player and not npc:
+        kind = actor_kind(class_id(p.runtime.modules, obj), label)
+        if kind is None:
             continue
+        player = kind == "CCitadelPlayerPawn"
         node = ptr(obj + 0x330)
         rc = ptr(obj + 0x338)
         require(
@@ -88,7 +105,7 @@ def cast(p):
             Instance(
                 i,
                 serial,
-                kind[0] + kind[2:-2],
+                kind,
                 C.c_ubyte.from_address(obj + 0x3EF).value,
                 integer(obj + 0x1640) if player else None,
                 None if player else C.c_uint32.from_address(obj + 0x388).value,

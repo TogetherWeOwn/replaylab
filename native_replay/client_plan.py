@@ -85,6 +85,19 @@ def confirm_pose(view, requested):
     )
 
 
+def confirm_world(groups, *, practice):
+    if practice:
+        require(groups == ["dl_midtown"], "Unexpected practice world")
+    else:
+        require(
+            isinstance(groups, list)
+            and 2 <= len(groups) <= 4096
+            and groups[:2] == ["start", "dl_midtown"]
+            and all(name == "maps/dl_midtown" for name in groups[2:]),
+            "Unexpected match world",
+        )
+
+
 def shot_for(
     plan: Path, index: int, game: Path, demo: Path, rewrite: Path | None = None
 ):
