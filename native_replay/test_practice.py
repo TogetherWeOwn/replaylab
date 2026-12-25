@@ -256,6 +256,38 @@ class PracticeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected view"):
             verify_views(root, opts, self.source, views)
 
+    def test_suggested_views_have_a_stable_order_and_valid_replay_subjects(self):
+        from practice_angles import select_views
+
+        shots = select_views(self.source, 4)
+        self.assertEqual(len({s.tick for s in shots}), 4)
+        self.assertEqual(select_views(self.source, 2), shots[:2])
+        for shot in shots:
+            players = [shot.hero.entity, shot.unit.entity]
+            self.assertEqual(
+                self.source.request(shot.tick, players, list(shot.pose[:5])), shot
+            )
+        for row in self.rows:
+            row["players"].reverse()
+        self.assertEqual(select_views(self.source, 4), shots)
+
+    def test_selection_rejects_recycled_slots_and_ineligible_players(self):
+        from practice_angles import select_views
+
+        for row in self.rows:
+            for player in row["players"]:
+                if player["entity"] not in (95, 96):
+                    player["model_loaded"] = False
+        picked = select_views(self.source, 1)
+        self.assertEqual(len(picked), 1)
+        self.assertEqual({picked[0].hero.entity, picked[0].unit.entity}, {95, 96})
+        for row in self.rows:
+            row["players"][5]["serial"] += row["tick"]
+        self.assertEqual(select_views(self.source, 3), [])
+        for row in self.rows:
+            row["players"][5]["alive"] = False
+        self.assertEqual(select_views(self.source, 3), [])
+
     def test_bad_camera_and_absent_subjects_are_not_silently_substituted(self):
         for tick, pair, camera in [
             (263, None, None),
