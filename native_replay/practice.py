@@ -141,7 +141,8 @@ def run(options):
             timeout=240,
         )
     source = load_practice(options.match, options.game)
-    shot = source.request(options.tick, options.players, options.camera)
+    views = source.views(options)
+    shot = next(iter(views.values()))
     recording_for(options.demo, source, shot)
     args += [
         "--match",
@@ -158,15 +159,36 @@ def run(options):
     if options.camera:
         args += ["--camera", *map(str, options.camera)]
 
+    for view in options.also_view:
+        args += ["--also-view", *view]
+
     def verify(path):
         current = load_practice(options.match, options.game)
         require(
             current.receipt_hash == source.receipt_hash,
             "Practice data changed while drawing",
         )
-        return verify_result(path, options, current)
+        if options.also_view:
+            require(
+                {d.name for d in path.iterdir()} == set(views),
+                "Unexpected view folders",
+            )
+        results = {}
+        for name, requested in views.items():
+            report = verify_result(path / name, options, current, requested)
+            results[name] = report
+        return results
 
-    result = publish(options.output, options.game, args, verify)
+    reports = publish(
+        options.output, options.game, args, verify, timeout=180 * len(views)
+    )
+    if options.also_view:
+        return {
+            "frames": [str(options.output / name / "frame.png") for name in reports],
+            "tick": shot.tick,
+            "use": "review_only",
+        }
+    result = reports["."]
     return {
         "frame": str(options.output / "frame.png"),
         "tick": result["frame"]["tick"],
@@ -228,6 +250,14 @@ def main():
         "--measure",
         action="store_true",
         help="Save separate scene-depth checks for client label review",
+    )
+    draw_parser.add_argument(
+        "--also-view",
+        action="append",
+        nargs=7,
+        default=[],
+        metavar=("A", "B", "X", "Y", "Z", "PITCH", "YAW"),
+        help="Add another measured free camera on this tick. Repeat for more views.",
     )
     draw_parser.add_argument("--width", type=int, choices=(640, 1280), default=640)
     options = parser.parse_args()

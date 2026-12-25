@@ -5,6 +5,7 @@ import re
 import struct
 from collections import Counter
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 from engine_host import F, I, P, S, require, rs
 
@@ -201,9 +202,13 @@ def simulate(world, interval, dispatch, event_data):
         and invoke(player, 11, B),
         "not playback",
     )
+    simulate_frame(interval, dispatch, event_data)
+    require(not B.from_address(ns + 0x6A).value, "Pending client change")
+
+
+def simulate_frame(interval, dispatch, event_data):
     evt = event_data(0x21D660, (Float, Float, B), (interval, 0.0, False))
     dispatch(0x5B8D80, evt, "EventClientFrameSimulate_t")
-    require(not B.from_address(ns + 0x6A).value, "Pending client change")
 
 
 REPLAY_FRAME_SYSTEMS = frozenset(
@@ -276,7 +281,21 @@ def end_frame(rt, interval):
     F(None, P, P)(rt.base + 0x1E62F0)(render, C.addressof(dt))
 
 
-def capture(world: World, shot: Shot, critical, endpoints, probes=None):
+@dataclass(frozen=True)
+class HeldView:
+    observer: tuple[int, int]
+    last_step: int
+    identity: str
+
+
+def capture(
+    world: World,
+    shot: Shot,
+    critical,
+    endpoints,
+    probes=None,
+    held: HeldView | None = None,
+):
     p = world.player
     rt = p.runtime
     client_api = rt.client
@@ -287,7 +306,8 @@ def capture(world: World, shot: Shot, critical, endpoints, probes=None):
     rend = host.interfaces["RenderService_001"]
     chain, hwnd = rt.surface.chain, rt.surface.hwnd
     local, session = p.local, world.session
-    observer = spectator(p, shot)
+    observer = held.observer if held else spectator(p, shot)
+    offset = held.last_step if held else 0
     dispatch, event_data, game_time = events(world)
     interval = Float.from_address(local + 0xE4).value
     require(0 < interval < 0.1, "invalid tick interval")
@@ -380,32 +400,43 @@ def capture(world: World, shot: Shot, critical, endpoints, probes=None):
         and ptr(ptr(scene) + 26 * 8) == scbase + 0x1018D0,
         "Unexpected render device",
     )
-    first_draw = WARMUP - 2
+    first_draw = WARMUP + 1 if held else WARMUP - 2
     steps = probes.steps() if probes else range(WARMUP + 1)
     for step in steps:
         endpoints.check()
+        if held and step == 0:
+            require(
+                p.relative == shot.tick
+                and p.tick == shot.engine_tick
+                and frame_identities(p)["identity_sha256"] == held.identity,
+                "Replay changed between cameras",
+            )
+            endpoints.check()
+            continue
         scene_enter()
         try:
             check_dev("enter")
             invoke(gpu, 171, None, (I, 6))
             host.invoke(rs, 14, None)
             host.invoke("VMaterialSystem2_001", 20, None)
-            if 0 < step <= WARMUP:
+            if not held and 0 < step <= WARMUP:
                 p.deliver(p.read())
-            advancing = min(step, WARMUP)
+            advancing = WARMUP if held else min(step, WARMUP)
             require(
                 p.relative == shot.tick - WARMUP + advancing
                 and p.tick == shot.engine_tick - WARMUP + advancing,
                 "Missing client tick",
             )
-            if step <= WARMUP:
+            if not held and step <= WARMUP:
                 simulate(world, interval, dispatch, event_data)
+            elif held and step in (4, 5):
+                simulate_frame(interval, dispatch, event_data)
             draw = step >= first_draw
             if draw:
                 require_view()
                 check_dev("preflight")
                 require(
-                    integer(gpu + 0x20) == step
+                    integer(gpu + 0x20) == offset + step
                     and (step == first_draw or B.from_address(session + 0x32C3).value),
                     "Graphics and loop clocks disagree",
                 )
@@ -417,7 +448,7 @@ def capture(world: World, shot: Shot, critical, endpoints, probes=None):
             if probes:
                 probes.begin(p, step)
             if step >= 3:
-                pre_output(step)
+                pre_output(offset + step)
             if step == 3:
                 free_camera(client_api, *observer, shot.pose)
             if draw:
@@ -498,4 +529,4 @@ def capture(world: World, shot: Shot, critical, endpoints, probes=None):
         final["tick"] == shot.tick and final["engine_tick"] == shot.engine_tick,
         "Mismatched final tick",
     )
-    return data, final
+    return data, final, HeldView(observer, offset + step, final["identity_sha256"])

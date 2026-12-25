@@ -137,6 +137,18 @@ class Practice:
         )
         return self.samples[tick - BEGIN]
 
+    def views(self, options):
+        first = self.request(options.tick, options.players, options.camera)
+        if not options.also_view:
+            return {".": first}
+        require(options.measure, "Additional views require --measure")
+        shots = {"view-000": first}
+        for n, args in enumerate(options.also_view, 1):
+            players = list(map(int, args[:2]))
+            camera = list(map(float, args[2:]))
+            shots[f"view-{n:03}"] = self.request(options.tick, players, camera)
+        return shots
+
     def request(self, tick, players, pose):
         require(
             natural(tick) and BEGIN + WARMUP <= tick < self.last,

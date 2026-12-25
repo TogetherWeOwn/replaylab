@@ -1,4 +1,4 @@
-"""Capture one review image through the installed client, in a separate process."""
+"""Capture review images through the installed client in a separate process."""
 
 import argparse
 import ctypes as C
@@ -115,10 +115,12 @@ def capture_worker(options, practice=None):
             shot = shot_for(
                 options.plan, options.view, game, options.demo, options.rewrite
             )
+            views = {".": shot}
         else:
             from practice_plan import audit_summary, check_players, recording_for
 
-            shot = practice.request(options.tick, options.players, options.camera)
+            views = practice.views(options)
+            shot = next(iter(views.values()))
         require(steam_build(game) == shot.build, "Study needs the matching Steam build")
         require(
             shot.version
@@ -141,11 +143,9 @@ def capture_worker(options, practice=None):
         )
         width = options.width
         height = width * 9 // 16
-        probes = None
-        if options.measure:
-            from client_probes import Measurements
-
-            probes = Measurements(game, result)
+        pending = []
+        held = None
+        inventory = None
         with (
             open_client(game, width, height) as rt,
             observe_renderer(rt.modules["tier0"]) as (critical, warnings, missing),
@@ -154,19 +154,58 @@ def capture_worker(options, practice=None):
             endpoints.check()
             if practice is not None:
                 check_players(world.player, practice)
-            pixels, frame = capture(world, shot, critical, endpoints, probes)
+            for name, view in views.items():
+                folder = result / name
+                if folder != result:
+                    folder.mkdir()
+                probes = None
+                if options.measure:
+                    from client_probes import Measurements
+
+                    probes = Measurements(game, folder)
+                start = endpoints.checks
+                pixels, frame, held = capture(
+                    world, view, critical, endpoints, probes, held
+                )
+                checks = endpoints.checks - start
+                require(not critical, "Renderer reported an error")
+                meta = dict(world.player.metadata)
+                meta.update(
+                    groups=world.groups,
+                    signon_packets=recording.signon,
+                    last_tick=recording.last_tick,
+                )
+                if practice is not None:
+                    meta["practice"] = audit_summary(practice, view, frame)
+                image = folder / "frame.png"
+                write_capture(image, width, height, pixels)
+                evidence = {}
+                if probes:
+                    if inventory is None:
+                        inventory = probes.inventory
+                    require(
+                        probes.inventory == inventory,
+                        "Actor state changed between cameras",
+                    )
+                    proof = folder / "visibility.json"
+                    write_json(proof, probes.report())
+                    evidence["visibility_sha256"] = sha(proof)
+                pending.append(
+                    (
+                        folder,
+                        {
+                            "source": asdict(view),
+                            "frame": frame,
+                            "index": meta,
+                            "endpoint_checks": checks,
+                            "rgba_sha256": hashlib.sha256(pixels).hexdigest(),
+                            "png_sha256": sha(image),
+                            **evidence,
+                        },
+                    )
+                )
             loaded = loaded_modules(game, rt.modules)
-            meta = world.player.metadata
-            meta.update(
-                {
-                    "groups": world.groups,
-                    "signon_packets": recording.signon,
-                    "last_tick": recording.last_tick,
-                }
-            )
             endpoints.check()
-            if practice is not None:
-                meta["practice"] = audit_summary(practice, shot, frame)
         endpoints.check()
         require(not critical, "Renderer reported an error")
         game_closed()
@@ -175,39 +214,32 @@ def capture_worker(options, practice=None):
             and sha(demo) == sha(options.demo) == shot.recording,
             "Replay or Steam build changed during capture",
         )
-        image = result / "frame.png"
-        write_capture(image, width, height, pixels)
-        evidence = {}
-        if probes:
-            proof = result / "visibility.json"
-            write_json(proof, probes.report())
-            evidence["visibility_sha256"] = sha(proof)
-        write_json(
-            result / "frame.json",
-            {
-                "schema": 1,
-                "use": "review_only",
-                "endpoint_checks": endpoints.checks,
-                "loaded_modules": loaded,
-                **evidence,
-                "labels_produced": False,
-                "source": asdict(shot),
-                "frame": frame,
-                "index": meta,
-                "width": width,
-                "height": height,
-                "rgba_sha256": hashlib.sha256(pixels).hexdigest(),
-                "png_sha256": sha(image),
-                "pipeline": "Citadel",
-                "warnings": dict(warnings),
-                "missing_resources": sorted(missing),
-                "client_profile": sha(Path(__file__).with_name("client_modules.json")),
-                "render_profile": sha(Path(__file__).with_name("profile.json")),
-            },
-        )
+        shared = endpoints.checks - sum(row["endpoint_checks"] for _, row in pending)
+        require(shared == 4, "Missing shared offline checks")
+        for folder, row in pending:
+            row["endpoint_checks"] += shared
+            write_json(
+                folder / "frame.json",
+                {
+                    "schema": 1,
+                    "use": "review_only",
+                    "loaded_modules": loaded,
+                    **row,
+                    "labels_produced": False,
+                    "width": width,
+                    "height": height,
+                    "pipeline": "Citadel",
+                    "warnings": dict(warnings),
+                    "missing_resources": sorted(missing),
+                    "client_profile": sha(
+                        Path(__file__).with_name("client_modules.json")
+                    ),
+                    "render_profile": sha(Path(__file__).with_name("profile.json")),
+                },
+            )
 
 
-def verify_result(output, options, practice=None):
+def verify_result(output, options, practice=None, requested=None):
     receipt = read_document(output / "frame.json")
     confirm_loaded(options.game, receipt.get("loaded_modules"))
     frame = receipt["frame"]
@@ -232,7 +264,6 @@ def verify_result(output, options, practice=None):
     else:
         from practice_plan import audit_summary
 
-        requested = practice.request(options.tick, options.players, options.camera)
         require(
             receipt["index"]["practice"] == audit_summary(practice, requested, frame)
             and receipt["index"]["groups"] == ["dl_midtown"]
