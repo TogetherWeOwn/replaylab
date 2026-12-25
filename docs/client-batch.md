@@ -13,6 +13,7 @@ $lab = ".\target\release\replaylab.exe"
 $work = "D:\ReplayLabReview"
 
 & $lab client-batch "$work\first" --plan "$work\study" --limit 2 --no-spectator-glow
+& $lab client-batch "$work\varied" --plan "$work\study" --varied --limit 3 --no-spectator-glow
 & $lab client-batch "$work\chosen" --plan "$work\study" --views 7,68 --no-spectator-glow
 & $lab client-batch "$work\local" --matches 160591075 --encounters neutrals --limit 2 --no-spectator-glow
 & $lab client-batch "$work\download" --download 1 --max-lookups 2 --budget-gib 12 --encounters neutrals --no-spectator-glow
@@ -23,6 +24,14 @@ $work = "D:\ReplayLabReview"
 * Only `--download` looks for new public recordings. Both the match count and the lookups are upper limits. A public feed may have no compatible recordings. Some downloads use HTTP. A local digest detects later edits but cannot authenticate an unsigned source.
 * By default ReplayLab takes the first three cameras in each verified plan queue, or fewer if the queue is shorter. `--limit` accepts 1 through 32 and counts attempts, including held views. `--per-zone` controls how many entries to plan per screen region for a fresh study.
 * `--no-spectator-glow` asks the client to turn off its spectator highlights for players and troopers. ReplayLab checks those settings during measurement on supported builds. Inspect other effects in the original color image.
+
+## Try different subjects
+
+Use `--varied` with a plan, local matches or a download when the first few queue entries repeat the same fight. ReplayLab ranks every eligible camera in each study. A choice can fall outside the short list in `queue.json`. The queue stays intact, and the same spacing and screen region limits apply.
+
+ReplayLab first favors cameras where resting Drain Creatures are well behind the lens or absent. It then favors unit classes attempted fewer times in this match. Among comparable views it prefers clearer subjects and different heroes and screen regions. These are estimates. A clipped subject can still be selected, and the client still measures every chosen frame.
+
+The order starts over for each match. Held attempts count toward the limit. Use `--views` instead to select specific cameras. On restart use only `--resume`. ReplayLab checks the saved selection mode and camera order before reusing captures.
 
 ## Resume
 
