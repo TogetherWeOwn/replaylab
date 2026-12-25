@@ -2,20 +2,21 @@ import hashlib
 import zlib
 from dataclasses import asdict
 
-from engine_host import require, sha
-
 import client_glass
 from client_color import color_patches
 from client_demo import WARMUP
 from client_depth import read_depth
-from client_instances import cast, measurement_layout, show
+from client_instances import cast, measurement_layout, rear_camp, show
 from client_plan import read_document
+from engine_host import require, sha
 from practice_config import GLOW_SETTINGS
 
 STRIDE = 8
 FIRST = WARMUP + 4 * STRIDE
+PUBLIC_FIRST = WARMUP + 8 * STRIDE
 SCHEMA = 4
 NO_GLOW_SCHEMA = 5
+PUBLIC_SCHEMA = 7
 
 
 def omissions(count):
@@ -38,8 +39,10 @@ def delta(a, b):
 
 
 class Measurements:
-    def __init__(self, game, destination, check_display=None):
+    def __init__(self, game, destination, check_display=None, *, public_camera=None):
         self.layout = measurement_layout(game)
+        self.public_camera = public_camera
+        self.first = PUBLIC_FIRST if public_camera is not None else FIRST
         self.check_display = check_display
         self.directory = destination / "depth"
         self.directory.mkdir()
@@ -50,14 +53,13 @@ class Measurements:
         self.primary = None
 
     def steps(self):
-        yield from range(FIRST + 1)
+        yield from range(self.first + 1)
         require(len(self.passes) == 1, "Primary depth not captured")
-        yield from range(FIRST + 1, FIRST + 1 + STRIDE * (len(self.plan) - 1))
+        yield from range(self.first + 1, self.first + 1 + STRIDE * (len(self.plan) - 1))
         require(len(self.plan) == len(self.passes), "Incomplete visibility sequence")
 
-    @staticmethod
-    def sampled(step):
-        return step >= FIRST and (step - FIRST) % STRIDE == 0
+    def sampled(self, step):
+        return step >= self.first and (step - self.first) % STRIDE == 0
 
     def begin(self, p, step):
         require(not self.hidden, "Unrestored render components")
@@ -65,8 +67,8 @@ class Measurements:
             return
         if self.check_display:
             self.check_display()
-        actors = cast(p)
-        if step == FIRST:
+        actors = cast(p, self.public_camera)
+        if step == self.first:
             self.inventory = actors
             self.enabled = [a for a in actors if a.drawable]
             self.plan = list(omissions(len(self.enabled)))
@@ -83,15 +85,15 @@ class Measurements:
     def measure(self, p, step, frame, rgba):
         require(
             self.sampled(step)
-            and step == FIRST + len(self.passes) * STRIDE
+            and step == self.first + len(self.passes) * STRIDE
             and not self.hidden
-            and cast(p) == self.inventory,
+            and cast(p, self.public_camera) == self.inventory,
             "Probe identity changed",
         )
         raw = read_depth(p.runtime)
         if self.check_display:
             self.check_display()
-        if step == FIRST:
+        if step == self.first:
             self.primary = frame
             self.depth = raw
             data = raw
@@ -137,6 +139,8 @@ class Measurements:
             )
         if build == client_glass.BUILD:
             client_glass.save(self.directory.parent, record, width, self.colors)
+        if self.public_camera is not None:
+            record["schema"] = PUBLIC_SCHEMA
         return record
 
 
@@ -145,8 +149,36 @@ def verify_probe(directory, receipt, *, no_glow=False):
     require(receipt["visibility_sha256"] == sha(proof), "Changed depth evidence")
     record = read_document(proof)
     actors = record["actors"]
+    rear = [a for a in actors if not a["drawable"] and a.get("model") is not None]
+    schema = NO_GLOW_SCHEMA if no_glow else SCHEMA
+    if "glass" in record:
+        schema = client_glass.SCHEMA
+    start_step = FIRST
+    if rear or record["schema"] == PUBLIC_SCHEMA:
+        source = receipt.get("source", {})
+        require(
+            not no_glow
+            and source.get("match") is not None
+            and source["version"] == 6961
+            and source["build"] == 27669078
+            and source["original"] == source["recording"]
+            and all(
+                rear_camp(
+                    a["kind"],
+                    a["token"],
+                    a["team"],
+                    a["model"],
+                    a["origin"],
+                    receipt["frame"]["camera"],
+                )
+                for a in rear
+            ),
+            "Unverified public recording or off-camera group",
+        )
+        schema = PUBLIC_SCHEMA
+        start_step = PUBLIC_FIRST
     require(
-        record["schema"] in (NO_GLOW_SCHEMA if no_glow else SCHEMA, client_glass.SCHEMA)
+        record["schema"] == schema
         and 0 < len(actors) <= 1024
         and all(type(a["drawable"]) is bool for a in actors),
         "Unexpected client inventory",
@@ -162,7 +194,7 @@ def verify_probe(directory, receipt, *, no_glow=False):
     else:
         require("display" not in record, "Unexpected replay display settings")
     require(isinstance(record.get("color_patches"), list), "Missing color check")
-    if record["schema"] == client_glass.SCHEMA:
+    if "glass" in record:
         client_glass.verify(directory, record, receipt)
     else:
         require(
@@ -176,14 +208,14 @@ def verify_probe(directory, receipt, *, no_glow=False):
         len(plan) == len(record["passes"])
         and {f.name for f in files.iterdir()} == {f"{n}.z" for n in range(len(plan))}
         and receipt["endpoint_checks"]
-        == 4 + 2 * (FIRST + 1 + STRIDE * (len(plan) - 1)),
+        == 4 + 2 * (start_step + 1 + STRIDE * (len(plan) - 1)),
         "Mismatched measurement files or offline checks",
     )
     size = receipt["width"] * receipt["height"] * 4
     for n, (removed, data) in enumerate(zip(plan, record["passes"], strict=True)):
         file = files / f"{n}.z"
         require(
-            data["step"] == FIRST + n * STRIDE
+            data["step"] == start_step + n * STRIDE
             and removed == data["removed"]
             and file.is_file()
             and not file.is_symlink()

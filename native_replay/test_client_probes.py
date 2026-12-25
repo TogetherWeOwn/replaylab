@@ -6,10 +6,9 @@ import zlib
 from pathlib import Path
 from unittest.mock import patch
 
-from engine_host import sha
-
-from client_instances import Instance, actor_kind, measurement_layout
+from client_instances import Instance, actor_kind, measurement_layout, rear_camp
 from client_probes import FIRST, STRIDE, Measurements, delta, omissions, verify_probe
+from engine_host import sha
 
 
 def digest(data):
@@ -17,6 +16,27 @@ def digest(data):
 
 
 class Groups(unittest.TestCase):
+    def test_only_a_measured_drain_creature_well_behind_the_camera_can_be_checked(self):
+        hero = "CCitadelPlayerPawn"
+        neutral = "CNPC_TrooperNeutral"
+        token = 2433738403
+        path = "models/npc/neutral_drain_creature/neutral_drain_creature.vmdl"
+        camera = (100, 0, 0, 0, 0, 0)
+        rear = (-2000, 0, 0)
+        self.assertTrue(rear_camp(neutral, token, 4, path, rear, camera))
+        for args in [
+            (hero, token, 4, path, rear, camera),
+            (neutral, 1599666197, 4, path, rear, camera),
+            (neutral, token, 2, path, rear, camera),
+            (neutral, token, 4, "other.vmdl", rear, camera),
+            (neutral, token, 4, path, rear, None),
+            (neutral, token, 4, path, (-1948, 0, 0), camera),
+            (neutral, token, 4, path, rear, (100, 0, 0, 0, 180, 0)),
+            (neutral, token, 4, path, rear, (100, 0, 0, 45, 0, 0)),
+        ]:
+            with self.subTest(args=args):
+                self.assertFalse(rear_camp(*args))
+
     def test_inventory_accepts_the_recorded_familiar_class_and_label_together(self):
         self.assertEqual(
             actor_kind("CNPC_FamiliarHelper@@", b"npc_familiar_helper"),
@@ -140,7 +160,13 @@ class Evidence(unittest.TestCase):
             )
 
     def verify(
-        self, checks=198, schema=4, with_color=True, display=None, no_glow=False
+        self,
+        checks=198,
+        schema=4,
+        with_color=True,
+        display=None,
+        no_glow=False,
+        source=None,
     ):
         proof = self.directory / "visibility.json"
         proof.write_text(
@@ -158,12 +184,40 @@ class Evidence(unittest.TestCase):
             self.directory,
             {
                 "visibility_sha256": sha(proof),
+                "source": source or {},
                 "endpoint_checks": checks,
                 "width": 2,
                 "height": 1,
             },
             no_glow=no_glow,
         )
+
+    def test_extended_public_schedule_is_bound_to_the_original_recording(self):
+        source = {
+            "match": 123,
+            "version": 6961,
+            "build": 27669078,
+            "original": "a",
+            "recording": "a",
+        }
+        with self.assertRaises(ValueError):
+            self.verify(schema=7, source=source)
+        for sample in self.rows:
+            sample["step"] += 32
+        self.verify(schema=7, checks=262, source=source)
+        for wrong in [
+            {"match": None},
+            {"recording": "b"},
+            {"version": 6960},
+            {"build": 1},
+        ]:
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                self.verify(schema=7, checks=262, source=source | wrong)
+        with self.assertRaises(ValueError):
+            self.verify(schema=7, checks=261, source=source)
+        self.rows[2]["step"] += 1
+        with self.assertRaises(ValueError):
+            self.verify(schema=7, checks=262, source=source)
 
     def test_spectator_glow_requires_both_settings_and_the_requested_mode(self):
         display = {
