@@ -14,7 +14,13 @@ from engine_host import sha
 
 from client_plan import header, inspect_recording, module_catalog
 from play import publish
-from practice_config import CAPTURE, PROFILES, UNAVAILABLE
+from practice_config import (
+    CAPTURE,
+    GLOW_SETTINGS,
+    PROFILES,
+    UNAVAILABLE,
+    without_spectator_glow,
+)
 from practice_plan import (
     Practice,
     load_practice,
@@ -23,6 +29,46 @@ from practice_plan import (
     validate_audit,
     validate_sample,
 )
+
+
+class ReplayDisplay(unittest.TestCase):
+    def setUp(self):
+        variables = self.enterContext(patch("practice_config._Variables")).return_value
+        self.state = dict.fromkeys(GLOW_SETTINGS, False)
+        variables.current.side_effect = self.state.get
+        variables.set_value.side_effect = lambda name, v: self.state.update(
+            {name: bool(v)}
+        )
+        self.variables = variables
+
+    def test_normal_exit_and_capture_errors_restore_the_previous_switches(self):
+        for previous in (False, True):
+            self.state[GLOW_SETTINGS[0]] = previous
+            before = self.state.copy()
+            with without_spectator_glow(None) as check:
+                check()
+                self.assertTrue(all(self.state.values()))
+            self.assertEqual(self.state, before)
+            with self.assertRaises(RuntimeError), without_spectator_glow(None):
+                raise RuntimeError("interrupted")
+            self.assertEqual(self.state, before)
+
+    def test_missing_or_changed_second_switch_restores_the_first(self):
+        for bad in (None, 0, 1):
+            self.state[GLOW_SETTINGS[1]] = bad
+            with self.assertRaises(ValueError), without_spectator_glow(None):
+                self.fail("unsupported setting reached capture")
+            self.assertIs(self.state[GLOW_SETTINGS[0]], False)
+
+    def test_engine_reset_and_ignored_setting_stop_capture(self):
+        with self.assertRaises(ValueError), without_spectator_glow(None) as check:
+            self.state[GLOW_SETTINGS[0]] = False
+            check()
+            self.fail("reset went unnoticed")
+        self.assertFalse(any(self.state.values()))
+        self.variables.set_value.side_effect = None
+        with self.assertRaises(ValueError), without_spectator_glow(None):
+            self.fail("rejected setting reached capture")
 
 
 def u32(v):
@@ -302,6 +348,7 @@ class PracticeTests(unittest.TestCase):
             width=1280,
             tick=None,
             pick=2,
+            no_spectator_glow=False,
             players=None,
             camera=None,
             also_view=[],
@@ -332,9 +379,11 @@ class PracticeTests(unittest.TestCase):
                 tuple(map(float, args[start : start + 5])), expected.pose[:5]
             )
             self.assertIn("--measure", args)
+            self.assertNotIn("--no-spectator-glow", args)
             for conflict in (
                 {"pick": 0},
                 {"pick": 9999},
+                {"no_spectator_glow": True},
                 {"camera": [1, 2, 3, 4, 5]},
                 {"players": [90, 91]},
                 {"also_view": [["90", "91", "1", "2", "3", "4", "5"]]},
@@ -342,6 +391,14 @@ class PracticeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     run(SimpleNamespace(**(vars(opts) | conflict)))
             publish.assert_called_once()
+            self.source.build.update(version=6961, build=27669078)
+            opts.no_spectator_glow = True
+            with patch("practice.recording_for"):
+                run(opts)
+                self.assertIn("--no-spectator-glow", publish.call_args.args[2])
+                opts.measure = False
+                with self.assertRaises(ValueError):
+                    run(opts)
 
     def test_bad_camera_and_absent_subjects_are_not_silently_substituted(self):
         for tick, pair, camera in [

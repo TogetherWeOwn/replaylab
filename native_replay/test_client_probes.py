@@ -117,7 +117,9 @@ class Evidence(unittest.TestCase):
                 }
             )
 
-    def verify(self, checks=198, schema=4, with_color=True):
+    def verify(
+        self, checks=198, schema=4, with_color=True, display=None, no_glow=False
+    ):
         proof = self.directory / "visibility.json"
         proof.write_text(
             json.dumps(
@@ -125,6 +127,7 @@ class Evidence(unittest.TestCase):
                     "schema": schema,
                     "actors": [{"drawable": True}] * 2,
                     "passes": self.rows,
+                    **({"display": display} if display is not None else {}),
                     **({"color_patches": []} if with_color else {}),
                 }
             )
@@ -137,7 +140,31 @@ class Evidence(unittest.TestCase):
                 "width": 2,
                 "height": 1,
             },
+            no_glow=no_glow,
         )
+
+    def test_spectator_glow_requires_both_settings_and_the_requested_mode(self):
+        display = {
+            "citadel_player_glow_disabled": True,
+            "citadel_trooper_glow_disabled": True,
+        }
+        self.verify(schema=5, display=display, no_glow=True)
+        for bad in [
+            None,
+            {},
+            {"citadel_player_glow_disabled": True},
+            display | {"citadel_player_glow_disabled": False},
+            display | {"citadel_trooper_glow_disabled": 1},
+            display | {"other": True},
+        ]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.verify(schema=5, display=bad, no_glow=True)
+        with self.assertRaises(ValueError):
+            self.verify(schema=5, display=display)
+        with self.assertRaises(ValueError):
+            self.verify(schema=4, display=display)
+        with self.assertRaises(ValueError):
+            self.verify(schema=5, display=display, no_glow=True, with_color=False)
 
     def test_new_measurements_cannot_omit_the_color_check(self):
         self.verify()
@@ -217,6 +244,32 @@ class Evidence(unittest.TestCase):
 
 
 class Draw(unittest.TestCase):
+    @patch("client_probes.measurement_layout", return_value=object())
+    @patch("client_probes.read_depth", return_value=bytes(640 * 4))
+    @patch("client_probes.show")
+    @patch("client_probes.cast")
+    def test_settings_must_still_hold_after_each_sample(self, cast, *_):
+        cast.return_value = [
+            Instance(42, 123, "CNPC_Trooper", 2, None, 45, "m", (1.0, 2.0, 3.0), True)
+        ]
+        player = type("Player", (), {"runtime": None})()
+        disabled = True
+
+        def verify_display():
+            if not disabled:
+                raise ValueError("the viewer reset its display")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            measure = Measurements(None, Path(tmp), verify_display)
+            measure.begin(player, FIRST)
+            measure.restore(player)
+            disabled = False
+            with self.assertRaisesRegex(ValueError, "viewer reset"):
+                measure.measure(player, FIRST, {"tick": 100}, bytes(640 * 4))
+            self.assertFalse(any((Path(tmp) / "depth").iterdir()))
+            with self.assertRaisesRegex(ValueError, "viewer reset"):
+                measure.begin(player, FIRST)
+
     @patch("client_probes.measurement_layout", return_value=object())
     @patch("client_probes.read_depth", return_value=bytes(640 * 4))
     @patch("client_probes.show")

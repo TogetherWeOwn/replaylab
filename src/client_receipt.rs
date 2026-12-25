@@ -32,10 +32,17 @@ pub(crate) struct ColorPatch {
     pub bbox: [u32; 4],
 }
 
-pub(super) fn present_patches<'de, D: serde::Deserializer<'de>>(
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     input: D,
-) -> Result<Option<Vec<ColorPatch>>, D::Error> {
-    Vec::deserialize(input).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Display {
+    citadel_player_glow_disabled: bool,
+    citadel_trooper_glow_disabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -44,16 +51,24 @@ pub(crate) struct Proof {
     pub schema: u32,
     pub actors: Vec<Actor>,
     pub passes: Vec<Pass>,
-    #[serde(default, deserialize_with = "present_patches")]
+    #[serde(default, deserialize_with = "present")]
     pub color_patches: Option<Vec<ColorPatch>>,
+    #[serde(default, deserialize_with = "present")]
+    display: Option<Display>,
 }
 
 impl Proof {
     fn check_color_patches(&self, width: u32, height: u32) -> Result<()> {
-        let patches = match (self.schema, &self.color_patches) {
-            (1 | 2, None) => return Ok(()),
-            (3 | 4, Some(patches)) => patches,
-            _ => anyhow::bail!("Color evidence does not match the visibility version"),
+        let patches = match (self.schema, &self.color_patches, &self.display) {
+            (1 | 2, None, None) => return Ok(()),
+            (3 | 4, Some(patches), None) => patches,
+            (5, Some(patches), Some(display))
+                if display.citadel_player_glow_disabled
+                    && display.citadel_trooper_glow_disabled =>
+            {
+                patches
+            }
+            _ => anyhow::bail!("Color or display evidence does not match the visibility version"),
         };
         let mut previous = 0;
         for patch in patches {
@@ -306,6 +321,12 @@ impl Receipt {
             "Incomplete demo index"
         );
         check_timeline(proof.schema, &proof.passes, self.endpoint_checks)?;
+        if proof.schema == 5 {
+            ensure!(
+                s.match_id.is_none() && s.version == 6961 && s.build == 27669078,
+                "The spectator display check requires a verified 6961 practice recording"
+            );
+        }
         ensure!(
             s.tick >= 9
                 && f.tick == s.tick
@@ -630,6 +651,42 @@ mod tests {
             check(&input)?;
             input.as_object_mut().unwrap().remove("color_patches");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn practice_display_checks_do_not_relax_legacy_color_evidence() -> Result<()> {
+        let display = json!({
+            "citadel_player_glow_disabled":true,"citadel_trooper_glow_disabled":true
+        });
+        let mut input =
+            json!({"schema":5,"passes":[],"actors":[],"color_patches":[],"display":display});
+        let check = |value: &Value| -> Result<()> {
+            let proof: Proof = serde_json::from_value(value.clone())?;
+            proof.check_color_patches(1280, 720)
+        };
+        check(&input)?;
+        input["schema"] = json!(4);
+        assert!(check(&input).is_err());
+        input["display"] = Value::Null;
+        assert!(check(&input).is_err());
+        input["schema"] = json!(5);
+        for bad in [
+            Value::Null,
+            json!({}),
+            json!({"citadel_player_glow_disabled":true}),
+            json!({"citadel_player_glow_disabled":false,"citadel_trooper_glow_disabled":true}),
+            json!({"citadel_player_glow_disabled":true,"citadel_trooper_glow_disabled":1}),
+            json!({"citadel_player_glow_disabled":true,"citadel_trooper_glow_disabled":true,"other":true}),
+        ] {
+            input["display"] = bad;
+            assert!(check(&input).is_err());
+        }
+        input.as_object_mut().unwrap().remove("display");
+        assert!(check(&input).is_err());
+        input["display"] = display;
+        input.as_object_mut().unwrap().remove("color_patches");
+        assert!(check(&input).is_err());
         Ok(())
     }
 

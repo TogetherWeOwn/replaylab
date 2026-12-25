@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
@@ -100,6 +100,7 @@ def capture_worker(options, practice=None):
     from client_demo import playback
     from client_frames import capture, observe_renderer
     from client_start import Endpoints, open_client
+    from practice_config import without_spectator_glow
 
     result = Path("result")
     require(
@@ -146,10 +147,12 @@ def capture_worker(options, practice=None):
         pending = []
         held = None
         inventory = None
+        no_glow = practice is not None and options.no_spectator_glow
         with (
             open_client(game, width, height) as rt,
             observe_renderer(rt.modules["tier0"]) as (critical, warnings, missing),
             playback(rt, demo, recording, shot) as world,
+            without_spectator_glow(rt) if no_glow else nullcontext() as check_display,
         ):
             endpoints.check()
             if practice is not None:
@@ -162,7 +165,7 @@ def capture_worker(options, practice=None):
                 if options.measure:
                     from client_probes import Measurements
 
-                    probes = Measurements(game, folder)
+                    probes = Measurements(game, folder, check_display)
                 start = endpoints.checks
                 pixels, frame, held = capture(
                     world, view, critical, endpoints, probes, held
@@ -316,7 +319,9 @@ def verify_result(output, options, practice=None, requested=None):
     if options.measure:
         from client_probes import verify_probe
 
-        receipt["color_patches"] = verify_probe(output, receipt)
+        receipt["color_patches"] = verify_probe(
+            output, receipt, no_glow=practice is not None and options.no_spectator_glow
+        )
         expected.update({"visibility.json", "depth"})
     else:
         require("visibility_sha256" not in receipt, "Unexpected depth reference")

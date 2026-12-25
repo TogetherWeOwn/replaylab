@@ -1,7 +1,7 @@
 use crate::{
     client_depth::{self, Mask},
     client_labels::{LabelId, LabelSet},
-    client_receipt::{ColorPatch, Proof, Receipt, present_patches},
+    client_receipt::{ColorPatch, Proof, Receipt, present},
     dataset::{self, Item, Sample, SourceRef},
     engine_pairs,
     install::{self, sha},
@@ -34,7 +34,7 @@ struct Study {
     ivy: Vec<[u32; 2]>,
     #[serde(
         default,
-        deserialize_with = "present_patches",
+        deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
     color_patches: Option<Vec<ColorPatch>>,
@@ -58,7 +58,7 @@ impl ColorReview<'_> {
 impl Study {
     fn color_review(&self, visibility_schema: u32) -> ColorReview<'_> {
         let patches = self.color_patches.as_deref().unwrap_or_default();
-        if !patches.is_empty() && visibility_schema != 4 {
+        if !patches.is_empty() && !matches!(visibility_schema, 4 | 5) {
             return ColorReview::Held;
         }
         for patch in patches {
@@ -434,6 +434,7 @@ pub fn prepare(
     let study = &report.study;
     let mut summary = json!({
         "status": study.color_review(scene.visibility_schema).status(),
+        "visibility_schema":scene.visibility_schema,
         "selection": out.join("client.json"),
         "saved_labels": assets.saved_labels(),
         "sha256": sha(&file)?,
@@ -707,6 +708,7 @@ fn effects_need_exact_confirmation_and_must_fit_their_own_label() -> Result<()> 
     assert_eq!(report.color_review(3).status(), "held_color_only");
     assert!(report.check_selection(&row, 3).is_err());
     report.check_selection(&row, 4)?;
+    report.check_selection(&row, 5)?;
     for bbox in [
         [270, 382, 275, 387],
         [293, 325, 298, 330],
@@ -718,10 +720,12 @@ fn effects_need_exact_confirmation_and_must_fit_their_own_label() -> Result<()> 
         let held: Study = serde_json::from_value(study.clone())?;
         assert_eq!(held.color_review(4).status(), "held_color_only");
         assert!(held.check_selection(&row, 4).is_err());
+        assert!(held.check_selection(&row, 5).is_err());
     }
     for ids in [vec![], vec![2825], vec![2834, 2825], vec![2825, 2825, 2834]] {
         row.confirmed_effects = ids;
         assert!(report.check_selection(&row, 4).is_err());
+        assert!(report.check_selection(&row, 5).is_err());
     }
     Ok(())
 }

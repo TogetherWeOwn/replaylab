@@ -138,6 +138,18 @@ def verify_views(path, options, current, views):
     return results
 
 
+def render_source(options):
+    source = load_practice(options.match, options.game)
+    if options.no_spectator_glow:
+        require(
+            options.measure
+            and source.build["version"] == 6961
+            and source.build["build"] == 27669078,
+            "--no-spectator-glow requires --measure and practice build 6961 (27669078)",
+        )
+    return source
+
+
 def run(options):
     args = [
         sys.executable,
@@ -160,7 +172,7 @@ def run(options):
             lambda path: verify_match(path, options),
             timeout=240,
         )
-    source = load_practice(options.match, options.game)
+    source = render_source(options)
     if options.pick is None:
         views = source.views(options)
     else:
@@ -186,6 +198,8 @@ def run(options):
     ]
     if options.measure:
         args.append("--measure")
+    if options.no_spectator_glow:
+        args.append("--no-spectator-glow")
     args += [
         "--players",
         str(shot.hero.entity),
@@ -198,7 +212,7 @@ def run(options):
         args += ["--also-view", *view]
 
     def verify(path):
-        current = load_practice(options.match, options.game)
+        current = render_source(options)
         require(
             current.receipt_hash == source.receipt_hash,
             "Practice data changed while drawing",
@@ -285,6 +299,11 @@ def main():
         help="Save separate scene-depth checks for client label review",
     )
     draw_parser.add_argument(
+        "--no-spectator-glow",
+        action="store_true",
+        help="Disable the replay viewer's player and trooper glow during measured practice captures (6961 only)",
+    )
+    draw_parser.add_argument(
         "--also-view",
         action="append",
         nargs=7,
@@ -324,7 +343,7 @@ def main():
             if options.command == "record":
                 record(options)
             else:
-                capture_worker(options, load_practice(options.match, options.game))
+                capture_worker(options, render_source(options))
         except (
             ValueError,
             OSError,
