@@ -81,6 +81,23 @@ class ClientLayouts(unittest.TestCase):
                     addresses, {k: handle + int(rva, 16) for k, rva in expected.items()}
                 )
 
+    def test_6961_requires_both_updated_libraries(self):
+        by_client = {v["hashes"]["client"]: v["hashes"] for v in self.variants}
+        before = by_client[
+            "1774b659d9eca955395770ab286a9af784d01a45c6264a2844721d414504f137"
+        ]
+        after = before | {
+            "client": "e65c0eff8c5073b398b28fa44546c80e49bc3df38b9a3b67ac5af250cc3fe571",
+            "server": "3f2673571a877880e2f6c11c1e8bca47f155aedca72162603555d455fba0ef47",
+        }
+        for module in ("client", "server"):
+            with self.subTest(module=module), self.assertRaises(ValueError):
+                select_layout(self.variants, before | {module: after[module]})
+        layout = select_layout(self.variants, after)
+        self.assertEqual(layout["client"].observer_pawn_type, 0x28D6B38)
+        self.assertEqual(layout["server"].update_jobs, 0x1D47370)
+        self.assertEqual(layout["server"].pending_jobs, 0x4820A20)
+
     def test_incomplete_or_unknown_build_never_selects_the_closest_layout(self):
         variants = self.variants
         for version in variants:
