@@ -26,6 +26,7 @@ from client_plan import (
     natural,
     read_document,
     shot_for,
+    steam_build,
     vector,
 )
 
@@ -95,7 +96,7 @@ def write_json(path, doc):
 def capture_worker(options, practice=None):
     from client_demo import playback
     from client_frames import capture, observe_renderer
-    from client_start import open_client
+    from client_start import Endpoints, open_client
 
     result = Path("result")
     require(
@@ -105,17 +106,17 @@ def capture_worker(options, practice=None):
     game = options.game
     with worker_slot():
         game_closed()
+        endpoints = Endpoints()
+        endpoints.check()
         if practice is None:
             shot = shot_for(
                 options.plan, options.view, game, options.demo, options.rewrite
             )
         else:
-            from practice_config import Endpoints
             from practice_plan import audit_summary, check_players, recording_for
 
-            endpoints = Endpoints()
-            endpoints.check()
             shot = practice.request(options.tick, options.players, options.camera)
+        require(steam_build(game) == shot.build, "Study needs the matching Steam build")
         require(
             shot.version
             == int(
@@ -142,8 +143,8 @@ def capture_worker(options, practice=None):
             observe_renderer(rt.modules["tier0"]) as (critical, warnings, missing),
             playback(rt, demo, recording, shot) as world,
         ):
+            endpoints.check()
             if practice is not None:
-                endpoints.check()
                 check_players(world.player, practice)
             pixels, frame = capture(world, shot, critical)
             meta = world.player.metadata
@@ -154,16 +155,16 @@ def capture_worker(options, practice=None):
                     "last_tick": recording.last_tick,
                 }
             )
-            if practice is not None:
-                endpoints.check()
-                meta["practice"] = audit_summary(practice, shot, frame)
-        if practice is not None:
             endpoints.check()
+            if practice is not None:
+                meta["practice"] = audit_summary(practice, shot, frame)
+        endpoints.check()
         require(not critical, "Renderer reported an error")
         game_closed()
         require(
-            sha(demo) == sha(options.demo) == shot.recording,
-            "Replay changed during capture",
+            steam_build(game) == shot.build
+            and sha(demo) == sha(options.demo) == shot.recording,
+            "Replay or Steam build changed during capture",
         )
         image = result / "frame.png"
         write_capture(image, width, height, pixels)
@@ -172,6 +173,7 @@ def capture_worker(options, practice=None):
             {
                 "schema": 1,
                 "use": "review_only",
+                "endpoint_checks": endpoints.checks,
                 "labels_produced": False,
                 "source": asdict(shot),
                 "frame": frame,
@@ -200,6 +202,8 @@ def verify_result(output, options, practice=None):
         and receipt["client_profile"]
         == sha(Path(__file__).with_name("client_modules.json"))
         and receipt["render_profile"] == sha(Path(__file__).with_name("profile.json"))
+        and natural(receipt["endpoint_checks"])
+        and receipt["endpoint_checks"] >= 4
         and receipt["use"] == "review_only"
         and receipt["labels_produced"] is False,
         "Unrecognized capture type",

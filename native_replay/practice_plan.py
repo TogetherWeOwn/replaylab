@@ -3,14 +3,21 @@
 import ctypes as C
 import itertools
 import math
-import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from engine_host import require, sha
 
 from client_demo import WARMUP
-from client_plan import Shot, Subject, inspect_recording, natural, read_document, vector
+from client_plan import (
+    Shot,
+    Subject,
+    inspect_recording,
+    natural,
+    read_document,
+    steam_build,
+    vector,
+)
 from practice_config import CAPTURE, PROFILES, UNAVAILABLE, practice_options
 
 SOURCE = "valve_local_practice"
@@ -21,9 +28,7 @@ MAX_SECONDS = 64
 
 
 def build_identity(game: Path):
-    manifest = (game.parents[2] / "appmanifest_1422450.acf").read_text(encoding="utf-8")
-    keys = re.findall(r'(?im)^\s*"buildid"\s+"([0-9]+)"\s*$', manifest)
-    require(len(keys) == 1 and int(keys[0]) > 0, "Steam build unavailable")
+    build = steam_build(game)
     install = game / "citadel"
     info = dict(
         v.split("=", 1)
@@ -45,7 +50,7 @@ def build_identity(game: Path):
         "maps/dl_midtown.vpk",
     )
     return {
-        "build": int(keys[0]),
+        "build": build,
         "version": version,
         "packages": {v: sha(install / v) for v in packages},
         "profiles": {

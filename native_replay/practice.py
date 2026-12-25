@@ -20,7 +20,7 @@ from play import (
     worker_slot,
     write_json,
 )
-from practice_config import CAPTURE, PROFILES, UNAVAILABLE, Endpoints, practice_options
+from practice_config import CAPTURE, PROFILES, UNAVAILABLE, practice_options
 from practice_plan import (
     RATE,
     SOURCE,
@@ -32,7 +32,7 @@ from practice_plan import (
 
 
 def record(options):
-    from client_start import open_client
+    from client_start import Endpoints, open_client
     from practice_server import simulate
 
     game, seconds = options.game, seconds_ok(options.seconds)

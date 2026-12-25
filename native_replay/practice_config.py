@@ -2,8 +2,6 @@
 
 import ctypes as C
 import hashlib
-import os
-import struct
 from pathlib import Path
 
 from engine_host import F, I, P, S, require
@@ -55,36 +53,6 @@ def practice_options(game: Path):
         "Practice profile is not local six-on-six",
     )
     return options
-
-
-class Endpoints:
-    def __init__(self):
-        self.checks = 0
-        self.buffer = C.create_string_buffer(1 << 20)
-
-    def check(self):
-        for proto, af, kind, width, pidoff in [
-            ("Udp", 2, 1, 12, 8),
-            ("Udp", 23, 1, 28, 24),
-            ("Tcp", 2, 5, 24, 20),
-            ("Tcp", 23, 5, 56, 52),
-        ]:
-            fn = getattr(C.windll.iphlpapi, "GetExtended" + proto + "Table")
-            length = C.c_ulong(len(self.buffer))
-            rv = fn(self.buffer, C.byref(length), 0, af, kind, 0)
-            require(
-                rv == 0 and 4 <= length.value <= len(self.buffer),
-                "Cannot check local server endpoints",
-            )
-            n = struct.unpack_from("<I", self.buffer, 0)[0]
-            require(n * width + 4 <= length.value, "Invalid endpoint report")
-            if any(
-                struct.unpack_from("<I", self.buffer, 4 + i * width + pidoff)[0]
-                == os.getpid()
-                for i in range(n)
-            ):
-                os._exit(51)
-        self.checks += 1
 
 
 class PracticeSettings:

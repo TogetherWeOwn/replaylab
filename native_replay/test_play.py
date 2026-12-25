@@ -3,6 +3,8 @@
 import hashlib
 import json
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -11,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from client_plan import header, inspect_recording, sha, shot_for
+from client_plan import header, inspect_recording, sha, shot_for, steam_build
 from play import run, verify_result, write_capture
 
 PREFIX = b"\x0a\x08PBDEMS2\0\x2a\x05start"
@@ -22,6 +24,57 @@ SETUP = b"\xff\xff\xff\xff\x0f"
 
 def save(path, payload):
     path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows worker")
+class WorkerEndpoints(unittest.TestCase):
+    def test_isolated_worker_rejects_an_own_loopback_endpoint(self):
+        check = """
+import socket, sys
+sys.path.insert(0,sys.argv[1])
+from client_start import Endpoints
+worker = Endpoints()
+worker.check()
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as own:
+    own.bind(('127.0.0.1', 0))
+    worker.check()
+"""
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                check,
+                str(Path(__file__).parent.resolve()),
+            ],
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 51)
+
+
+class SteamCheck(unittest.TestCase):
+    def test_require_the_installed_completed_release_in_the_selected_library(self):
+        manifest = '"AppState"\n{\n"appid" "1422450"\n"installdir" "Deadlock"\n"StateFlags" "4"\n"buildid" "1"\n"TargetBuildID" "1"\n}'
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            game = root / "common" / "Deadlock" / "game"
+            file = root / "appmanifest_1422450.acf"
+            file.write_text(manifest, encoding="utf-8-sig")
+            self.assertEqual(steam_build(game), 1)
+            for before, after in [
+                ('"4"', '"6"'),
+                ('ID" "1"', 'ID" "2"'),
+                ("Deadlock", "another"),
+                ("appid", "product"),
+                ("1422450", "12"),
+                ("buildid", "ignored"),
+                ("}", '"StateFlags" "4"\n}'),
+            ]:
+                file.write_text(manifest.replace(before, after))
+                with self.assertRaises(ValueError):
+                    steam_build(game)
 
 
 def sample():
@@ -252,6 +305,7 @@ class PlaybackTests(unittest.TestCase):
         receipt = {
             "schema": 1,
             "use": "review_only",
+            "endpoint_checks": 4,
             "labels_produced": False,
             "pipeline": "Citadel",
             "frame": frame,
@@ -267,6 +321,8 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(verify_result(p, o)["frame"]["tick"], 12)
         for key, value in (
             ("labels_produced", True),
+            ("endpoint_checks", 3),
+            ("endpoint_checks", True),
             ("client_profile", None),
             ("width", 320),
             ("png_sha256", "f" * 64),

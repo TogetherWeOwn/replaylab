@@ -187,7 +187,36 @@ def shot_for(
     )
 
 
+def steam_build(game: Path):
+    require(len(game.parents) >= 3, "Missing Steam library")
+    library = game.parents[2]
+    text = (library / "appmanifest_1422450.acf").read_text(encoding="utf-8-sig")
+
+    def field(name):
+        values = re.findall(
+            r'(?im)^[ \t]*"' + name + r'"[ \t]+"([^"\r\n]*)"[ \t]*$', text
+        )
+        require(len(values) == 1, "Missing or ambiguous Steam field " + name)
+        return values[0]
+
+    build = field("buildid")
+    require(
+        field("appid") == "1422450"
+        and field("StateFlags") == "4"
+        and re.fullmatch(r"[1-9][0-9]{0,18}", build)
+        and build == field("TargetBuildID"),
+        "Steam update incomplete. Finish updating Deadlock before using the client.",
+    )
+    folder = field("installdir")
+    require(
+        folder == game.parent.name and game == library / "common" / folder / "game",
+        "Wrong Steam installation",
+    )
+    return int(build)
+
+
 def game_files(game: Path, *, practice=False):
+    stamp = steam_build(game)
     profile = validate_game(game)
     files = {}
     for name, digest in read_document(
@@ -199,6 +228,7 @@ def game_files(game: Path, *, practice=False):
         p = root / "bin" / "win64" / (name + ".dll")
         require(sha(p) == digest, "Client ABI needs verification for " + name)
         files[name] = p
+    require(steam_build(game) == stamp, "Steam build changed during file verification")
     return profile, files
 
 

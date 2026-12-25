@@ -9,10 +9,9 @@ from pathlib import Path
 
 from engine_host import F, I, P, S, require, rs
 
-from client_start import B, Runtime, integer, invoke, ptr
+from client_start import B, Endpoints, Runtime, integer, invoke, ptr
 from practice_config import (
     CAPTURE,
-    Endpoints,
     PracticeSettings,
     check_local,
     local_session,
