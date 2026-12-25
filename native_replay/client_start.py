@@ -176,6 +176,16 @@ def bind_services(host, files):
     require(ptr(ns) - modules["engine2"]._handle == 0x521DE8, "network layout")
     for mod, key in needs(client) + needs(ns):
         request(mod, key)
+    if "navsystem" in files:
+        server = request("server", "Source2Server001")
+        for mod, key in needs(server) + [
+            ("engine2", "INETSUPPORT_001"),
+            ("host", "SaveRestoreDataVersion001"),
+            ("client", "LocalServerClientAccess001"),
+            ("server", "ClientLocalServerAccess001"),
+        ]:
+            if key not in host.interfaces:
+                request(mod, key)
     config = request("client", "Source2ClientConfig001")
     require(
         ptr(config) - modules["client"]._handle == 0x2927E40, "configuration layout"
@@ -206,10 +216,25 @@ def bind_services(host, files):
         "localize": "Localize_001",
         "scenesystem": "SceneUtils_001",
     }
+    if "navsystem" in files:
+        startup_services["server"] = (
+            "Source2ServerConfig001 Source2GameClients001 Source2GameEntities001"
+        )
     for name, keys in startup_services.items():
         for key in keys.split():
             if key not in host.interfaces:
                 request(name, key)
+    if "navsystem" in files:
+        cfg = host.interfaces["Source2ServerConfig001"]
+        owner = invoke(cfg, 2, P, (S, b"GameConfigServerV001"))
+        require(
+            owner
+            and owner + 8 == cfg
+            and ptr(owner) == modules["server"]._handle + 0x2D19AA0,
+            "GameConfigServerV001",
+        )
+        host.interfaces["GameConfigServerV001"] = owner
+        host.roots["GameConfigServerV001"] = "server"
     return modules
 
 
@@ -223,6 +248,7 @@ def configure(host, modules, files, registered_configs, init):
         "host",
         "client",
         "server",
+        *(["navsystem"] if "navsystem" in modules else []),
         "pulse_system",
         "particles",
     ):
@@ -539,6 +565,7 @@ def client_session(host, game, files, sdl, tier, width, height):
     startup = []
     surface = None
     loop = None
+    practice = "navsystem" in files
     sv_active = False
     native_ui_started = False
     modules = bind_services(host, files)
@@ -568,6 +595,27 @@ def client_session(host, game, files, sdl, tier, width, height):
                 (I, 2),
                 (I, 0),
             )
+        if practice:
+            host.invoke(
+                "VFileSystem017",
+                31,
+                None,
+                (S, str(game / "citadel/pak01.vpk").encode()),
+                (S, b"MOD"),
+                (I, 1),
+                (I, 2),
+                (I, 0),
+            )
+            file = host.invoke(
+                "VFileSystem017",
+                13,
+                P,
+                (S, b"scripts/items/items_game.txt"),
+                (S, b"rb"),
+                (S, b"MOD"),
+            )
+            require(file, "mounted item definitions missing")
+            host.invoke("VFileSystem017", 14, None, (P, file))
         connect("SoundSystem001")
         connect("SoundOpSystem001")
         connect("Source2ClientConfig001")
@@ -582,7 +630,11 @@ def client_session(host, game, files, sdl, tier, width, height):
             "PanoramaUIEngine001",
             "IPulseSystem_001",
             "ParticleSystemMgr003",
-            "ServerToolsInfo_001",
+            *(
+                ["NavSystem001", "Source2ServerConfig001"]
+                if practice
+                else ["ServerToolsInfo_001"]
+            ),
             "EntitySubclassUtilsV001",
             "NetworkSystemVersion001",
         ]:
@@ -602,20 +654,25 @@ def client_session(host, game, files, sdl, tier, width, height):
         configure(host, modules, files, registered_configs, init)
         init("IPulseSystem_001")
         init("ParticleSystemMgr003")
-        init("ServerToolsInfo_001")
-        init("EntitySubclassUtilsV001")
-        sv = modules["server"]._handle
-        svfactory = sv + 0x391B528
-        require(
-            ptr(svfactory + 0x18) == sv + 0x391B3F0
-            and ptr(sv + 0x391B3F0) == sv + 0x2DFBCB8,
-            "subclass owner mismatch",
-        )
-        require(not ptr(sv + 0x391B410), "subclasses double-start")
-        invoke(svfactory, 6, None)
-        require(invoke(svfactory, 0, B), "server entity subclasses")
-        sv_active = True
-        require(ptr(sv + 0x391B410), "subclass registry failed")
+        if practice:
+            init("EntitySubclassUtilsV001")
+            init("Source2ServerConfig001")
+            init("NavSystem001")
+        else:
+            init("ServerToolsInfo_001")
+            init("EntitySubclassUtilsV001")
+            sv = modules["server"]._handle
+            svfactory = sv + 0x391B528
+            require(
+                ptr(svfactory + 0x18) == sv + 0x391B3F0
+                and ptr(sv + 0x391B3F0) == sv + 0x2DFBCB8,
+                "subclass owner mismatch",
+            )
+            require(not ptr(sv + 0x391B410), "subclasses double-start")
+            invoke(svfactory, 6, None)
+            require(invoke(svfactory, 0, B), "server entity subclasses")
+            sv_active = True
+            require(ptr(sv + 0x391B410), "subclass registry failed")
         init("NetworkService_001")
         init("NetworkServerService_001")
         init("NetworkClientService_001")
@@ -634,6 +691,30 @@ def client_session(host, game, files, sdl, tier, width, height):
         surface = open_surface(host, sdl, tier, base, width, height)
         init("RenderService_001")
         connect_steam(host, dll, modinfo, modules, files, connect)
+        if practice:
+            sv = modules["server"]._handle
+            require(
+                not ptr(sv + 0x4723890) and not integer(sv + 0x4723898),
+                "Previous server entity system",
+            )
+            connect("Source2Server001")
+            require(
+                ptr(sv + 0x4557D58) == host.interfaces["GameConfigServerV001"],
+                "Server config registration failed",
+            )
+            init("Source2Server001")
+            require(
+                ptr(sv + 0x4559388) and ptr(sv + 0x391B410),
+                "Server initialization failed",
+            )
+            for slot, key in [
+                (0x62F818, "Source2GameClients001"),
+                (0x62F820, "Source2GameEntities001"),
+            ]:
+                require(
+                    ptr(base + slot) == host.interfaces[key],
+                    "Server components not registered",
+                )
         primary = bind_pipeline(host, modules, base, surface, ui_engine, init)
         loop_factory, loop = start_loop(host, modules, startup, ui_engine, surface)
         yield Runtime(host, modules, surface, loop, primary)
@@ -666,8 +747,8 @@ def client_session(host, game, files, sdl, tier, width, height):
 
 
 @contextmanager
-def open_client(game: Path, width: int, height: int):
-    profile, files = game_files(game)
+def open_client(game: Path, width: int, height: int, *, practice=False):
+    profile, files = game_files(game, practice=practice)
     C.windll.kernel32.SetErrorMode(0x8003)
     with os.add_dll_directory(str(files["engine2"].parent)):
         sdl = C.CDLL(str(files["SDL3"]))

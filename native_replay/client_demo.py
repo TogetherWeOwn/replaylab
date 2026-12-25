@@ -217,7 +217,7 @@ def start_player(rt: Runtime, path: Path, recording: Recording):
     return p
 
 
-def load_world(p: Player):
+def load_world(p: Player, level):
     rt = p.runtime
     host, jobs, local, clientbase = rt.host, p.jobs, p.local, rt.client
     resource = host.interfaces["GameResourceServiceClientV001"]
@@ -244,7 +244,9 @@ def load_world(p: Player):
     code = invoke(task, 3, I, (I, 0))
     groups = jobs[3]
     require(
-        code == 1 and 2 <= integer(groups + 0x18) <= 4096 and ptr(groups + 0x20),
+        code == 1
+        and (1 if level == "dl_midtown" else 2) <= integer(groups + 0x18) <= 4096
+        and ptr(groups + 0x20),
         "Unexpected map group count",
     )
     ids = [integer(ptr(groups + 0x20) + 4 * k) for k in range(integer(groups + 0x18))]
@@ -266,7 +268,13 @@ def load_world(p: Player):
             finally:
                 invoke(ref, 1, None)
         group_names.append(name.decode("ascii"))
-    require("start" in group_names and "dl_midtown" in group_names, "Unexpected world")
+    if level == "dl_midtown":
+        require(group_names == ["dl_midtown"], "Unexpected practice world")
+    else:
+        require(
+            level == "start" and "start" in group_names and "dl_midtown" in group_names,
+            "Unexpected world",
+        )
     require(
         invoke(groups, 3, I, (I, 0)) == 1 and invoke(jobs[4], 3, I, (I, 0)) == 1,
         "World or shaders are not ready",
@@ -399,7 +407,7 @@ def playback(rt: Runtime, path: Path, recording: Recording, shot: Shot):
             not pkt and B.from_address(p.jobs[2] + 0x68).value,
             "Missing startup resources",
         )
-        groups = load_world(p)
+        groups = load_world(p, recording.level)
         with activate(p, groups) as world:
             for j in range(i, recording.signon + 1):
                 pkt = p.read()

@@ -1,0 +1,295 @@
+"""Practice recording integrity. The fixtures never reach the native client."""
+
+import copy
+import json
+import struct
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from engine_host import sha
+
+from client_plan import header, inspect_recording
+from play import publish
+from practice_config import CAPTURE, PROFILES, UNAVAILABLE
+from practice_plan import (
+    Practice,
+    load_practice,
+    recording_for,
+    subject,
+    validate_audit,
+    validate_sample,
+)
+
+
+def u32(v):
+    encoded = bytearray()
+    while v > 127:
+        encoded.append((v & 127) | 128)
+        v >>= 7
+    return bytes(encoded) + bytes([v])
+
+
+def record(tag, tick, payload):
+    return u32(tag) + u32(tick & 0xFFFFFFFF) + u32(len(payload)) + payload
+
+
+HEADER = (
+    b"\x0a\x08PBDEMS2\0\x10"
+    + b"\xff" * 9
+    + b"\x01\x2a\x0adl_midtown\x32\x0aD:\\citadel\x48\x01\x5a\x0cvalve_demo_2\x78\x42"
+)
+
+
+def practice_file(count=512, groups=2):
+    data = bytearray(b"PBDEMS2\0" + bytes(8))
+    data += record(1, -1, HEADER)
+    data += record(8, -1, b"F") * 10
+    data += record(18, -1, b"G") * groups
+    data += record(3, -1, b"")
+    for t in range(1, count + 1):
+        data += record(7, t, b"P")
+        if t == 1:
+            data += record(13, t, b"S")
+    data += record(0, count, b"")
+    spawn = len(data)
+    data += record(15, count, b"G")
+    struct.pack_into("<II", data, 8, len(data), spawn)
+    data += record(2, count, b"I")
+    return data
+
+
+def roster(t):
+    return {
+        "tick": t,
+        "server_tick": 66 + t,
+        "players": [
+            {
+                "entity": 90 + i,
+                "serial": 0x5C00 + i,
+                "hero_id": i + 1,
+                "team": 2 + i // 6,
+                "origin": [t * i, 13.0 * i, 47.0],
+                "alive": True,
+                "model_loaded": True,
+            }
+            for i in range(12)
+        ],
+    }
+
+
+class PracticeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.demo = self.root / "practice.dem"
+        self.demo.write_bytes(practice_file())
+        self.rows = [roster(t) for t in range(256, 513)]
+        self.doc = {
+            "tick_zero": 66,
+            "replay_sha256": sha(self.demo),
+            "samples": self.rows,
+        }
+        self.build = {"version": 6957, "build": 27653490}
+        self.source = Practice(self.build, sha(self.demo), 66, 512, self.rows, "a", "b")
+
+    def test_practice_header_cannot_claim_a_downloaded_match_or_wrong_clock(self):
+        self.assertEqual(header(HEADER, 6957, local_tick=66), "dl_midtown")
+        with self.assertRaises(ValueError):
+            header(HEADER, 6957)
+        with self.assertRaises(ValueError):
+            header(HEADER, 6957, local_tick=67)
+        for bad in (
+            HEADER[:-1],
+            HEADER + b"\x78\x42",
+            HEADER.replace(b"dl_midtown", b"dl_XXXXXXX"),
+            HEADER.replace(b"valve_demo_2", b"valve_demo_3"),
+        ):
+            with self.assertRaises(ValueError):
+                header(bad, 6957, local_tick=66)
+
+    def test_only_complete_local_packet_sequences_are_accepted(self):
+        shot = self.source.request(280, None, None)
+        self.assertEqual(recording_for(self.demo, self.source, shot).last_tick, 512)
+        with self.assertRaises(ValueError):
+            inspect_recording(self.demo, shot)
+        with self.assertRaises(ValueError):
+            recording_for(self.demo, self.source, replace(shot, match=1))
+        for bad in [
+            practice_file(511),
+            practice_file(groups=1),
+            practice_file(groups=3),
+            practice_file() + b"\x01",
+        ]:
+            self.demo.write_bytes(bad)
+            source = replace(self.source, digest=sha(self.demo))
+            with self.assertRaises(ValueError):
+                recording_for(self.demo, source, source.request(280, None, None))
+
+    def test_server_ticks_own_the_roster_and_identity(self):
+        self.assertEqual(validate_audit(self.doc, 8), (66, 512))
+        sample = self.rows[0]
+        self.assertEqual(subject(sample["players"][5]).serial, 5)
+        for bad in [
+            {"tick": 257},
+            {"server_tick": 67},
+            {"players": sample["players"][:-1]},
+        ]:
+            with self.assertRaises(ValueError):
+                validate_sample(sample | bad, 66, 256)
+        for bad in [
+            {"entity": 91},
+            {"entity": 16384},
+            {"serial": -1},
+            {"serial": 1 << 17},
+            {"team": 3},
+            {"hero_id": 0},
+            {"alive": 1},
+            {"model_loaded": "false"},
+            {"origin": [1, 2, float("nan")]},
+        ]:
+            copy_row = copy.deepcopy(sample)
+            copy_row["players"][0].update(bad)
+            with self.assertRaises(ValueError):
+                validate_sample(copy_row, 66, 256)
+        with self.assertRaises(ValueError):
+            validate_audit(self.doc, 9)
+        self.rows[23] = self.rows[22]
+        with self.assertRaises(ValueError):
+            validate_audit(self.doc, 8)
+
+    def test_reuse_with_the_same_low_ten_bits_still_fails(self):
+        want = self.source.request(264, [90, 91], [4, 2, 7, -46, 179])
+        self.assertIsNone(want.view)
+        self.assertEqual(want.unit.origin, (264, 13, 47))
+        self.assertEqual(want.hero.serial, 0)
+        self.rows[8]["players"][0]["serial"] += 1024
+        with self.assertRaises(ValueError):
+            self.source.request(264, [90, 91], None)
+
+    def test_changing_and_fixed_positions_report_all_matching_ticks(self):
+        from practice_plan import audit_summary
+
+        shot = self.source.request(264, [90, 91], None)
+        frame = {
+            "subjects": [
+                {"scene_origin": [0.0, 0.0, 47.0]},
+                {"scene_origin": [258.0, 13.0, 47.0]},
+            ]
+        }
+        report = audit_summary(self.source, shot, frame)
+        a, b = report["scene_position_checks"]
+        self.assertEqual(a["matching_origin_ticks"], list(range(256, 265)))
+        self.assertEqual(b["matching_origin_ticks"], [258])
+        frame["subjects"][1]["scene_origin"][0] = 258.125
+        self.assertEqual(
+            audit_summary(self.source, shot, frame)["scene_position_checks"][1][
+                "matching_origin_ticks"
+            ],
+            [],
+        )
+
+    def test_bad_camera_and_absent_subjects_are_not_silently_substituted(self):
+        for tick, pair, camera in [
+            (263, None, None),
+            (512, None, None),
+            (264, [90, 90], None),
+            (264, [0, 91], None),
+            (264, None, [1, 2, 3, float("nan"), 0]),
+            (264, None, [0, 0, 0, 5, 0]),
+        ]:
+            with self.assertRaises(ValueError):
+                self.source.request(tick, pair, camera)
+        self.rows[0]["players"][1]["model_loaded"] = False
+        with self.assertRaises(ValueError):
+            self.source.request(264, [90, 91], None)
+        self.assertNotIn(
+            91,
+            [
+                self.source.request(264, None, None).hero.entity,
+                self.source.request(264, None, None).unit.entity,
+            ],
+        )
+
+    def test_receipt_rechecks_the_replay_inputs_and_audit(self):
+        audit = self.root / "audit.json"
+        audit.write_text(json.dumps(self.doc))
+        receipt = self.root / "match.json"
+        match = {
+            "schema": 1,
+            "source": "valve_local_practice",
+            "seconds": 8,
+            "tick_rate": 64,
+            "packets": 512,
+            "tick_zero": 66,
+            "engine": self.build,
+            "settings": {},
+            "profiles": PROFILES,
+            "unavailable": sorted(UNAVAILABLE),
+            "recording_options": CAPTURE,
+            "endpoint_checks": 29,
+            "labels_produced": False,
+            "map": "dl_midtown",
+            "replay_sha256": sha(self.demo),
+            "audit_sha256": sha(audit),
+        }
+        with (
+            patch("practice_plan.build_identity", return_value=self.build),
+            patch("practice_plan.practice_options", return_value={}),
+        ):
+            receipt.write_text(json.dumps(match))
+            self.assertEqual(load_practice(self.root, self.root).digest, sha(self.demo))
+            for bad in [
+                {"schema": 9},
+                {"source": "match"},
+                {"packets": 511},
+                {"labels_produced": True},
+                {"engine": {}},
+                {"audit_sha256": ""},
+                {"tick_zero": 65},
+                {"tick_rate": 32},
+                {"endpoint_checks": 0},
+                {"unavailable": []},
+                {"replay_sha256": ""},
+                {"settings": {"tv_enable": 1}},
+            ]:
+                receipt.write_text(json.dumps(match | bad))
+                with self.assertRaises(ValueError):
+                    load_practice(self.root, self.root)
+            receipt.write_text(json.dumps(match))
+            self.demo.write_bytes(self.demo.read_bytes()[:-1])
+            with self.assertRaises(ValueError):
+                load_practice(self.root, self.root)
+            self.demo.write_bytes(practice_file())
+            audit.write_text("{}")
+            with self.assertRaises(ValueError):
+                load_practice(self.root, self.root)
+
+    def test_rejects_bad_recording_length_even_if_the_hash_matches(self):
+        for seconds in (True, 7, 65, 8.0):
+            with self.assertRaises(ValueError):
+                validate_audit(self.doc, seconds)
+
+    def test_network_stop_and_verifier_failure_publish_nothing(self):
+        out = self.root / "new"
+        with (
+            patch("play.subprocess.run", return_value=SimpleNamespace(returncode=51)),
+            self.assertRaisesRegex(ValueError, "Offline check"),
+        ):
+            publish(out, self.root / "game", [], lambda p: None)
+        self.assertFalse(out.exists())
+
+        def invalid(stage):
+            (stage / "practice.dem").write_bytes(b"partial")
+            raise ValueError("bad replay")
+
+        with (
+            patch("play.subprocess.run", return_value=SimpleNamespace(returncode=0)),
+            self.assertRaisesRegex(ValueError, "bad replay"),
+        ):
+            publish(out, self.root / "game", [], invalid)
+        self.assertFalse(out.exists())

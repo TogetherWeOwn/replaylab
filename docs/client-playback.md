@@ -4,6 +4,8 @@ Use `native_replay/play.py` to review one spectator frame from a trusted local D
 
 For this path the only visual input from a study is the requested camera pose. The match, clocks and two entity identities in the study are checks. Valve supplies the scene, actual camera, animation and effects. The earlier [scene assembly experiment](native-replay.md) remains separate. It has different acceptance criteria. Its label export must never ingest these review images.
 
+To create a new replay with Valve's local practice server and watch it without a downloaded match, follow [Record and watch a local bot match](local-practice.md).
+
 ## Before running
 
 * Use 64-bit Windows, Python 3.11 or later, a D3D11 desktop and a running Steam client with access to Deadlock. The supported build at introduction is client 6957. Leave the game closed and finish any Steam update first. Steam may show the client as active during playback.

@@ -46,3 +46,4 @@
 !/examples/replay_roundtrip.rs
 !/native_replay/client_modules.json
 !/docs/client-playback.md
+!/docs/local-practice.md

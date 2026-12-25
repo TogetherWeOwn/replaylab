@@ -29,8 +29,8 @@ class Subject:
 
 @dataclass(frozen=True)
 class Shot:
-    match: int
-    view: int
+    match: int | None
+    view: int | None
     tick: int
     engine_tick: int
     pose: tuple[float, ...]
@@ -187,12 +187,14 @@ def shot_for(
     )
 
 
-def game_files(game: Path):
+def game_files(game: Path, *, practice=False):
     profile = validate_game(game)
     files = {}
     for name, digest in read_document(
         Path(__file__).with_name("client_modules.json")
     ).items():
+        if name == "navsystem" and not practice:
+            continue
         root = game / "citadel" if name in {"host", "client", "server"} else game
         p = root / "bin" / "win64" / (name + ".dll")
         require(sha(p) == digest, "Client ABI needs verification for " + name)
@@ -213,33 +215,51 @@ def uint(data, pos, end):
     raise ValueError("Invalid varint")
 
 
-def header(data, version):
+def header(data, version, *, local_tick=None):
     fields = {}
     pos = 0
     while pos < len(data):
         tag, pos = uint(data, pos, len(data))
         field, wire = tag >> 3, tag & 7
         require(field > 0 and wire in (0, 1, 2, 5), "Unsupported demo header")
-        if field in (1, 5, 6):
+        if field in (1, 5, 6) or (local_tick is not None and field == 11):
             require(wire == 2 and field not in fields, "Ambiguous header")
+        if local_tick is not None and field in (2, 9, 15):
+            require(wire == 0 and field not in fields, "Ambiguous practice header")
         if wire == 0:
+            value = 0
             for n in range(10):
                 require(
                     pos < len(data) and (n < 9 or data[pos] <= 1),
                     "Invalid header integer",
                 )
+                value |= (data[pos] & 127) << (7 * n)
                 pos += 1
                 if data[pos - 1] < 128:
                     break
+            if local_tick is not None and field in (2, 9, 15):
+                fields[field] = value
         else:
             if wire == 2:
                 size, pos = uint(data, pos, len(data))
             else:
                 size = 8 if wire == 1 else 4
-            if field in (1, 5, 6):
+            if field in (1, 5, 6, 11):
                 fields[field] = data[pos : pos + size]
             pos += size
         require(pos <= len(data), "Incomplete demo header")
+    if local_tick is not None:
+        require(
+            fields.get(1) == b"PBDEMS2\0"
+            and fields.get(5) == b"dl_midtown"
+            and fields.get(2) == (1 << 64) - 1
+            and fields.get(9) == 1
+            and fields.get(11) == b"valve_demo_2"
+            and fields.get(15) == local_tick
+            and fields.get(6, b"").endswith(b"\\citadel"),
+            "Unexpected local recording header",
+        )
+        return "dl_midtown"
     require(
         fields.get(1) == b"PBDEMS2\0" and fields.get(5) == b"start",
         "Only stock Midtown is supported",
@@ -254,7 +274,14 @@ def header(data, version):
     return fields[5].decode("ascii")
 
 
-def inspect_recording(path: Path, shot: Shot, rewrite: Path | None = None):
+def inspect_recording(
+    path: Path, shot: Shot, rewrite: Path | None = None, *, local_tick=None
+):
+    require(
+        local_tick is None
+        or (shot.match is None and shot.view is None and rewrite is None),
+        "Mixed practice and match inputs",
+    )
     with (
         path.open("rb") as f,
         mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data,
@@ -278,6 +305,7 @@ def inspect_recording(path: Path, shot: Shot, rewrite: Path | None = None):
         ended = False
         trailer = []
         sync = False
+        local_groups = 0
         while pos < len(data):
             offset = pos
             tag, pos = uint(data, pos, len(data))
@@ -307,12 +335,17 @@ def inspect_recording(path: Path, shot: Shot, rewrite: Path | None = None):
                     tag == 1 and t == 0xFFFFFFFF and size <= 65536,
                     "Missing demo header",
                 )
-                level = header(data[pos:end], shot.version)
+                level = header(data[pos:end], shot.version, local_tick=local_tick)
             elif not sync:
                 require(
-                    t == 0xFFFFFFFF and kind in (3, 4, 5, 6, 8),
+                    t == 0xFFFFFFFF
+                    and (
+                        kind in (3, 4, 5, 6, 8)
+                        or (local_tick is not None and kind == 18 and size > 0)
+                    ),
                     "Unexpected sign-on command",
                 )
+                local_groups += kind == 18
                 signon += kind == 8
                 sync = kind == 3
             elif kind == 7:
@@ -336,6 +369,7 @@ def inspect_recording(path: Path, shot: Shot, rewrite: Path | None = None):
         require(
             signon
             and sync
+            and (local_tick is None or (local_groups == 2 and signon == 10))
             and snapshots
             and shot.tick <= tick
             and trailer == [(15, groups, tick), (2, info, tick)],

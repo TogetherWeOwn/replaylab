@@ -92,7 +92,7 @@ def write_json(path, doc):
         out.write("\n")
 
 
-def capture_worker(options):
+def capture_worker(options, practice=None):
     from client_demo import playback
     from client_frames import capture, observe_renderer
     from client_start import open_client
@@ -105,7 +105,17 @@ def capture_worker(options):
     game = options.game
     with worker_slot():
         game_closed()
-        shot = shot_for(options.plan, options.view, game, options.demo, options.rewrite)
+        if practice is None:
+            shot = shot_for(
+                options.plan, options.view, game, options.demo, options.rewrite
+            )
+        else:
+            from practice_config import Endpoints
+            from practice_plan import audit_summary, check_players, recording_for
+
+            endpoints = Endpoints()
+            endpoints.check()
+            shot = practice.request(options.tick, options.players, options.camera)
         require(
             shot.version
             == int(
@@ -120,7 +130,11 @@ def capture_worker(options):
         demo = Path("playback.dem").resolve()
         with options.demo.open("rb") as source, demo.open("xb") as dst:
             shutil.copyfileobj(source, dst, 1 << 20)
-        recording = inspect_recording(demo, shot, options.rewrite)
+        recording = (
+            inspect_recording(demo, shot, options.rewrite)
+            if practice is None
+            else recording_for(demo, practice, shot)
+        )
         width = options.width
         height = width * 9 // 16
         with (
@@ -128,6 +142,9 @@ def capture_worker(options):
             observe_renderer(rt.modules["tier0"]) as (critical, warnings, missing),
             playback(rt, demo, recording, shot) as world,
         ):
+            if practice is not None:
+                endpoints.check()
+                check_players(world.player, practice)
             pixels, frame = capture(world, shot, critical)
             meta = world.player.metadata
             meta.update(
@@ -137,6 +154,11 @@ def capture_worker(options):
                     "last_tick": recording.last_tick,
                 }
             )
+            if practice is not None:
+                endpoints.check()
+                meta["practice"] = audit_summary(practice, shot, frame)
+        if practice is not None:
+            endpoints.check()
         require(not critical, "Renderer reported an error")
         game_closed()
         require(
@@ -167,7 +189,7 @@ def capture_worker(options):
         )
 
 
-def verify_result(output, options):
+def verify_result(output, options, practice=None):
     receipt = read_document(output / "frame.json")
     frame = receipt["frame"]
     shot = receipt["source"]
@@ -182,9 +204,21 @@ def verify_result(output, options):
         and receipt["labels_produced"] is False,
         "Unrecognized capture type",
     )
-    requested = shot_for(
-        options.plan, options.view, options.game, options.demo, options.rewrite
-    )
+    if practice is None:
+        requested = shot_for(
+            options.plan, options.view, options.game, options.demo, options.rewrite
+        )
+    else:
+        from practice_plan import audit_summary
+
+        requested = practice.request(options.tick, options.players, options.camera)
+        require(
+            receipt["index"]["practice"] == audit_summary(practice, requested, frame)
+            and receipt["index"]["groups"] == ["dl_midtown"]
+            and receipt["index"]["last_tick"] == practice.last
+            and all(s["type"] == "player" for s in frame["subjects"]),
+            "Mismatched practice capture",
+        )
     require(
         json.dumps(shot, sort_keys=True)
         == json.dumps(asdict(requested), sort_keys=True),
@@ -233,6 +267,42 @@ def verify_result(output, options):
     return receipt
 
 
+def publish(out, game, args, verify, timeout=180):
+    require(not out.exists() and not out.is_symlink(), "Output already exists")
+    require(
+        out.parent.is_dir() and not out.is_relative_to(game),
+        "Output must have an existing parent outside the game",
+    )
+    with tempfile.TemporaryDirectory(prefix=".client-", dir=out.parent) as tmp:
+        stage = Path(tmp) / "result"
+        stage.mkdir()
+        proc = subprocess.run(
+            args,
+            cwd=tmp,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        if proc.returncode:
+            if proc.returncode == 51:
+                raise ValueError(
+                    "Offline check stopped the worker after a network endpoint was observed"
+                )
+            error = Path(tmp) / "failure.json"
+            reason = (
+                read_document(error)["reason"]
+                if error.is_file()
+                else f"Worker stopped ({proc.returncode})"
+            )
+            raise ValueError(reason)
+        report = verify(stage)
+        require(not out.exists(), "Destination taken during capture")
+        stage.rename(out)
+    return report
+
+
 def run(options):
     out = options.output
     require(not out.exists() and not out.is_symlink(), "Output already exists")
@@ -243,55 +313,31 @@ def run(options):
     require(
         options.game.is_dir() and options.plan.is_dir(), "Missing game or camera plan"
     )
-    require(
-        out.parent.is_dir() and not out.is_relative_to(options.game),
-        "Output must have an existing parent outside the game",
-    )
     program = Path(__file__).resolve()
-    with tempfile.TemporaryDirectory(prefix=".client-", dir=out.parent) as tmp:
-        stage = Path(tmp) / "result"
-        stage.mkdir()
-        args = [
-            sys.executable,
-            "-I",
-            "-B",
-            program,
-            "--worker",
-            "--game",
-            options.game,
-            "--plan",
-            options.plan,
-            "--view",
-            str(options.view),
-            "--demo",
-            options.demo,
-            "--output",
-            out,
-            "--width",
-            str(options.width),
-        ]
-        if options.rewrite:
-            args += ["--rewrite", options.rewrite]
-        proc = subprocess.run(
-            args,
-            cwd=tmp,
-            check=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=180,
-        )
-        if proc.returncode:
-            error = Path(tmp) / "failure.json"
-            reason = (
-                read_document(error)["reason"]
-                if error.is_file()
-                else f"Worker stopped ({proc.returncode})"
-            )
-            raise ValueError(reason)
-        report = verify_result(stage, options)
-        require(not out.exists(), "Destination taken during capture")
-        stage.rename(out)
+    args = [
+        sys.executable,
+        "-I",
+        "-B",
+        program,
+        "--worker",
+        "--game",
+        options.game,
+        "--plan",
+        options.plan,
+        "--view",
+        str(options.view),
+        "--demo",
+        options.demo,
+        "--output",
+        out,
+        "--width",
+        str(options.width),
+    ]
+    if options.rewrite:
+        args += ["--rewrite", options.rewrite]
+    report = publish(
+        out, options.game, args, lambda stage: verify_result(stage, options)
+    )
     print(
         json.dumps(
             {

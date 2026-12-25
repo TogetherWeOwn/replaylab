@@ -3,3 +3,4 @@ native_replay/profile.json text eol=lf
 native_replay/client_modules.json text eol=lf
 examples/replay_roundtrip.rs text eol=lf
 docs/client-playback.md text eol=lf
+docs/local-practice.md text eol=lf

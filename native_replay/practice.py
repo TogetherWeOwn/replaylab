@@ -1,0 +1,282 @@
+"""Record local six-versus-six practice and open the resulting replay for review."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from engine_host import require, sha
+
+from play import (
+    capture_worker,
+    game_closed,
+    publish,
+    verify_result,
+    worker_slot,
+    write_json,
+)
+from practice_config import CAPTURE, PROFILES, UNAVAILABLE, Endpoints, practice_options
+from practice_plan import (
+    RATE,
+    SOURCE,
+    build_identity,
+    load_practice,
+    recording_for,
+    seconds_ok,
+)
+
+
+def record(options):
+    from client_start import open_client
+    from practice_server import simulate
+
+    game, seconds = options.game, seconds_ok(options.seconds)
+    out = Path.cwd() / "result"
+    work = Path.cwd() / "observer"
+    require(out.is_dir() and not any(out.iterdir()), "Missing empty working directory")
+    work.mkdir()
+    with worker_slot():
+        game_closed()
+        build = build_identity(game)
+        settings = practice_options(game)
+        endpoints = Endpoints()
+        endpoints.check()
+        with open_client(game, 640, 360, practice=True) as rt:
+            try:
+                first, samples = simulate(rt, settings, work, seconds, endpoints)
+            except (
+                ValueError,
+                OSError,
+                RuntimeError,
+                LookupError,
+                TypeError,
+                ArithmeticError,
+                MemoryError,
+            ) as exc:
+                write_json(Path("failure.json"), {"reason": str(exc)[:240]})
+                os._exit(38)
+        endpoints.check()
+        game_closed()
+        require(
+            build == build_identity(game) and practice_options(game) == settings,
+            "Game changed while recording",
+        )
+        demo = out / "practice.dem"
+        (work / demo.name).rename(demo)
+        digest = sha(demo)
+        audit = out / "audit.json"
+        with audit.open("x", encoding="utf-8") as f:
+            json.dump(
+                {"replay_sha256": digest, "tick_zero": first, "samples": samples},
+                f,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+        write_json(
+            out / "match.json",
+            {
+                "schema": 1,
+                "source": SOURCE,
+                "map": "dl_midtown",
+                "engine": build,
+                "seconds": seconds,
+                "packets": seconds * RATE,
+                "tick_rate": RATE,
+                "tick_zero": first,
+                "settings": settings,
+                "profiles": PROFILES,
+                "recording_options": CAPTURE,
+                "unavailable": sorted(UNAVAILABLE),
+                "endpoint_checks": endpoints.checks,
+                "replay_sha256": digest,
+                "audit_sha256": sha(audit),
+                "labels_produced": False,
+            },
+        )
+
+
+def verify_match(out, options):
+    source = load_practice(out, options.game, options.seconds)
+    shot = source.request(source.last - 64, None, None)
+    index = recording_for(out / "practice.dem", source, shot)
+    return {
+        "recording": str(options.output / "practice.dem"),
+        "engine": source.build["version"],
+        "sha256": source.digest,
+        "packets": index.last_tick,
+        "server_samples": len(source.samples),
+        "example_tick": shot.tick,
+        "players": [shot.hero.entity, shot.unit.entity],
+    }
+
+
+def run(options):
+    args = [
+        sys.executable,
+        "-I",
+        "-B",
+        Path(__file__).resolve(),
+        options.command,
+        "--worker",
+        "--game",
+        options.game,
+        "--output",
+        options.output,
+    ]
+    if options.command == "record":
+        args += ["--seconds", str(seconds_ok(options.seconds))]
+        return publish(
+            options.output,
+            options.game,
+            args,
+            lambda path: verify_match(path, options),
+            timeout=240,
+        )
+    source = load_practice(options.match, options.game)
+    shot = source.request(options.tick, options.players, options.camera)
+    recording_for(options.demo, source, shot)
+    args += [
+        "--match",
+        options.match,
+        "--tick",
+        str(options.tick),
+        "--width",
+        str(options.width),
+    ]
+    if options.players:
+        args += ["--players", *map(str, options.players)]
+    if options.camera:
+        args += ["--camera", *map(str, options.camera)]
+
+    def verify(path):
+        current = load_practice(options.match, options.game)
+        require(
+            current.receipt_hash == source.receipt_hash,
+            "Practice data changed while drawing",
+        )
+        return verify_result(path, options, current)
+
+    result = publish(options.output, options.game, args, verify)
+    return {
+        "frame": str(options.output / "frame.png"),
+        "tick": result["frame"]["tick"],
+        "use": result["use"],
+        "check": result["index"]["practice"],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    record_parser = commands.add_parser(
+        "record", help="Simulate a local match and save the built-in recorder output"
+    )
+    draw_parser = commands.add_parser(
+        "render", help="Read a practice recording using the installed game client"
+    )
+    for sub in (record_parser, draw_parser):
+        sub.add_argument(
+            "--game", type=Path, required=True, help="Installed Deadlock game directory"
+        )
+        sub.add_argument(
+            "--output",
+            type=Path,
+            required=True,
+            help="New local folder outside the game",
+        )
+        sub.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    record_parser.add_argument(
+        "--seconds",
+        type=int,
+        default=24,
+        help="Simulation length in whole seconds (8 to 64)",
+    )
+    draw_parser.add_argument(
+        "--match", type=Path, required=True, help="Folder produced by record"
+    )
+    draw_parser.add_argument(
+        "--tick",
+        type=int,
+        required=True,
+        help="Replay tick at 64 Hz, from 264 through the penultimate packet",
+    )
+    draw_parser.add_argument(
+        "--players",
+        type=int,
+        nargs=2,
+        metavar=("A", "B"),
+        help="Two player entity slots from audit.json",
+    )
+    draw_parser.add_argument(
+        "--camera",
+        type=float,
+        nargs=5,
+        metavar=("X", "Y", "Z", "PITCH", "YAW"),
+        help="World position and angles in degrees. Default frames a pair side-on",
+    )
+    draw_parser.add_argument("--width", type=int, choices=(640, 1280), default=640)
+    options = parser.parse_args()
+    require(
+        os.name == "nt" and sys.version_info >= (3, 11) and sys.maxsize > 2**32,
+        "64-bit Windows with Python 3.11+ required",
+    )
+    require(not options.output.is_symlink(), "Output cannot be a symbolic link")
+    options.game = options.game.resolve(strict=True)
+    options.output = options.output.resolve()
+    require(
+        len(options.output.drive) == 2 and len(options.game.drive) == 2,
+        "Use a local game and output folder",
+    )
+    if options.command == "render":
+        options.match = options.match.resolve(strict=True)
+        require(
+            len(options.match.drive) == 2
+            and not options.output.is_relative_to(options.match),
+            "Keep the practice recording separate",
+        )
+        options.demo = options.match / "practice.dem"
+    if options.worker:
+        require(
+            Path.cwd().name.startswith(".client-")
+            and Path.cwd().parent == options.output.parent
+            and not Path.cwd().is_relative_to(options.game),
+            "Invalid worker directory",
+        )
+        try:
+            if options.command == "record":
+                record(options)
+            else:
+                capture_worker(options, load_practice(options.match, options.game))
+        except (
+            ValueError,
+            OSError,
+            RuntimeError,
+            LookupError,
+            TypeError,
+            subprocess.SubprocessError,
+        ) as exc:
+            write_json(Path("failure.json"), {"reason": str(exc)[:240]})
+            return 1
+    else:
+        print(json.dumps(run(options)))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (
+        ValueError,
+        OSError,
+        RuntimeError,
+        LookupError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        print(str(exc)[:240], file=sys.stderr)
+        sys.exit(1)
