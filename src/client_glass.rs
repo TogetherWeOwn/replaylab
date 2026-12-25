@@ -254,6 +254,82 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_hidden_specimen_holds_only_a_view_with_intact_samples() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut photo = RgbaImage::new(320, 180);
+        let mut ids = Mask::new(320, 180);
+        for y in 21..30 {
+            ids[(40, y)] = Luma([43]);
+            ids[(41, y)] = Luma([43]);
+        }
+        let omitted = [
+            vec![],
+            vec![1, 2],
+            vec![1],
+            vec![2],
+            vec![2],
+            vec![1],
+            vec![1, 2],
+            vec![],
+        ];
+        let mut passes = vec![];
+        for (i, removed) in omitted.iter().enumerate() {
+            passes.push(json!({"step":72+i*8,"removed":removed,"z_sha256":"a","d24s8_sha256":"b"}));
+        }
+        let mut actors = vec![];
+        let mut patches = vec![];
+        let mut samples = vec![];
+        for (i, x) in [20, 40].into_iter().enumerate() {
+            let entity = 42 + i;
+            actors.push(json!({"entity":entity,"kind":"CNPC_TrooperNeutral",
+                "team":4,"serial":7,"token":377425891,"origin":[0.,0.,0.],"drawable":true,
+                "model":"models/npc_units/neutral_specimens/neutral_specimen_01.vmdl"}));
+            patches.push(json!({"entity":entity,"pixels":4,"bbox":[x,19,x+2,21]}));
+            for y in 19..21 {
+                for u in x..x + 2 {
+                    photo[(u, y)] = Rgba([80, 20, 0, 255]);
+                }
+            }
+            let mut colors = vec![];
+            for removed in &omitted {
+                for y in 18..22 {
+                    for u in x - 1..x + 3 {
+                        colors.extend(if removed.contains(&(i + 1)) {
+                            [0; 4]
+                        } else {
+                            photo[(u, y)].0
+                        });
+                    }
+                }
+            }
+            fs::write(temp.path().join(format!("glass-{entity}.rgba")), &colors)?;
+            samples.push(json!({"entity":entity,"sha256":format!("{:x}",Sha256::digest(&colors))}));
+        }
+        let mut record = json!({"schema":7,"passes":passes,"actors":actors,"color_patches":patches,"glass":samples});
+        let held = |input: &serde_json::Value| -> Result<bool> {
+            let proof: Proof = serde_json::from_value(input.clone())?;
+            let mut mask = ids.clone();
+            let err = restore(temp.path(), &proof, &photo, &mut mask)
+                .err()
+                .expect("view rejected");
+            assert_eq!(mask, ids);
+            Ok(err.is::<crate::client_pairs::UnusableView>())
+        };
+        assert!(held(&record)?);
+        let mut swapped = record.clone();
+        swapped["glass"][1]["entity"] = json!(42);
+        assert!(!held(&swapped)?);
+        let path = temp.path().join("glass-43.rgba");
+        let mut damaged = fs::read(&path)?;
+        damaged[0] ^= 1;
+        fs::write(path, &damaged)?;
+        assert!(!held(&record)?);
+        record["glass"][1]["sha256"] = json!(format!("{:x}", Sha256::digest(&damaged)));
+        assert!(!held(&record)?);
+        Ok(())
+    }
+
+    #[test]
     fn only_a_repeated_surface_attached_to_the_correct_body_extends_the_mask() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("glass-42.rgba");
