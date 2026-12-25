@@ -24,7 +24,7 @@ ReplayLab reads the actual camera, actor identities, models and positions. The s
 
 ## How visibility works
 
-The measurement takes additional draws in the same worker. Simulation stays at the requested tick. After the eight-tick lead-in, the client completes another eight draws before the primary measurement. Samples eight presentations apart use the same observed depth sampling phase on the tested build. Frames must retain the camera, cast, identities, actor positions and clocks.
+The measurement takes additional draws in the same worker. Simulation stays at the requested tick. After the eight-tick lead-in, the client completes 32 more draws before the primary measurement. On 6960 one camera still had three changing background pixels after eight draws. At 32 draws all controls repeated exactly. The client can still change shading. The reader checks the full schedule for both the original measurement format and version 2. Samples eight presentations apart use the same observed depth sampling phase on the tested build. Frames must retain the camera, cast, identities, actor positions and clocks.
 
 The primary draw supplies the 24-bit depth buffer. The client then omits player and NPC render components in diagnostic draws, restoring each group after submission. A repeated all-present draw must restore the original depth. A repeated all-omitted draw must also restore its own depth. ReplayLab assigns a temporary one-based index to each drawable actor. For each bit it omits one group of actors and then the complement. This takes 20 depth samples including controls for 130 actors.
 
@@ -60,7 +60,7 @@ if (Test-Path $plan) { throw 'Use a new selection path' }
 if ($LASTEXITCODE) { throw 'No dataset published' }
 ```
 
-Each side contains unmarked `images`, YOLO `labels` and a pinned `classes.json`. Only `previews` has boxes and captions. The audit rows use `client_mask`. They remain distinct from game window receipts and the earlier scene assembly studies. `paired.json` records the game, selection, counts and sizes. The client path creates no negative examples. Keep the two resolutions separate. Never count them as two independent observations.
+Each side contains unmarked `images`, YOLO `labels` and a pinned `classes.json`. Only `previews` has boxes and captions. The audit rows use `client_mask`. They remain distinct from game window receipts and the earlier scene assembly studies. `paired.json` records the game, selection, counts and sizes. Its `visibility_by_input` maps each original PNG hash to its measurement version. The report lists a single `visibility_schema` when all selected frames share one version. A mix reports `null` there. The client path creates no negative examples. Keep the two resolutions separate. Never count them as two independent observations.
 
 ## Preserve class numbers
 

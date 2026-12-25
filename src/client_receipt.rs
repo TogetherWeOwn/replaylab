@@ -1,5 +1,5 @@
 use crate::{
-    client_depth::Pass,
+    client_depth::{Pass, check_timeline},
     install::{self, sha},
     read, replay,
 };
@@ -27,7 +27,7 @@ pub(crate) struct Actor {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Proof {
-    schema: u32,
+    pub schema: u32,
     pub actors: Vec<Actor>,
     pub passes: Vec<Pass>,
 }
@@ -259,13 +259,7 @@ impl Receipt {
                     .is_some_and(valid_hash),
             "Incomplete demo index"
         );
-        ensure!(
-            !proof.passes.is_empty()
-                && proof.passes.len() <= 26
-                && proof.schema == 1
-                && self.endpoint_checks >= 4 + 2 * (17 + (proof.passes.len() - 1) * 8),
-            "Missing proof or offline checks"
-        );
+        check_timeline(proof.schema, &proof.passes, self.endpoint_checks)?;
         ensure!(
             s.tick >= 9
                 && f.tick == s.tick

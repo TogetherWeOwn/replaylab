@@ -117,11 +117,15 @@ class Evidence(unittest.TestCase):
                 }
             )
 
-    def verify(self, checks=500):
+    def verify(self, checks=500, schema=2):
         proof = self.directory / "visibility.json"
         proof.write_text(
             json.dumps(
-                {"schema": 1, "actors": [{"drawable": True}] * 2, "passes": self.rows}
+                {
+                    "schema": schema,
+                    "actors": [{"drawable": True}] * 2,
+                    "passes": self.rows,
+                }
             )
         )
         verify_probe(
@@ -133,6 +137,19 @@ class Evidence(unittest.TestCase):
                 "height": 1,
             },
         )
+
+    def test_primary_draw_waits_for_client_and_requires_the_entire_interval(self):
+        self.assertEqual(self.rows[0]["step"], 40)
+        minimum = 4 + 2 * (1 + self.rows[-1]["step"])
+        self.verify(minimum)
+        with self.assertRaises(ValueError):
+            self.verify(minimum - 1)
+        with self.assertRaises(ValueError):
+            self.verify(schema=1)
+        for row in self.rows:
+            row["step"] -= 24
+        with self.assertRaises(ValueError):
+            self.verify()
 
     def test_all_bytes_and_both_phases_are_checked(self):
         self.verify()

@@ -18,6 +18,24 @@ pub(super) struct Pass {
     d24s8_sha256: String,
 }
 
+pub(super) fn check_timeline(schema: u32, passes: &[Pass], checks: usize) -> Result<()> {
+    let first = match schema {
+        1 => 16,
+        2 => 40,
+        _ => anyhow::bail!("Unknown visibility schema"),
+    };
+    ensure!(
+        (6..=26).contains(&passes.len())
+            && passes
+                .iter()
+                .enumerate()
+                .all(|(i, p)| p.step == first + 8 * i)
+            && checks >= 4 + 2 * (first + 1 + (passes.len() - 1) * 8),
+        "Incomplete measurement timeline or offline checks"
+    );
+    Ok(())
+}
+
 fn sample(path: &Path, record: &Pass, size: usize, base: Option<&[u8]>) -> Result<Vec<u8>> {
     ensure!(
         path.symlink_metadata()?.is_file()
@@ -111,8 +129,8 @@ pub(super) fn restore(
     let read = |i: usize, removed: &[u16], base: Option<&[u8]>| -> Result<Vec<u8>> {
         let record = &passes[i];
         ensure!(
-            record.step == 16 + 8 * i && record.removed == removed,
-            "Unexpected omitted group or phase for pass {i}"
+            record.removed == removed,
+            "Unexpected omitted group for pass {i}"
         );
         sample(&folder.join(format!("{i}.z")), record, size, base)
             .with_context(|| format!("Probe {i}"))
@@ -239,7 +257,7 @@ mod tests {
         assert!(restore(dir.path(), &passes, &[181, 205], 3, 1).is_err());
         passes[2].removed = vec![1];
         passes[1].step += 1;
-        assert!(restore(dir.path(), &passes, &[181, 205], 3, 1).is_err());
+        assert!(check_timeline(1, &passes, 500).is_err());
         passes[1].step -= 1;
         let p = dir.path().join("3.z");
         let mut z = fs::read(&p)?;
@@ -248,6 +266,26 @@ mod tests {
         assert!(restore(dir.path(), &passes, &[181, 205], 3, 1).is_err());
         passes[3].z_sha256 = sha(&p)?;
         assert!(restore(dir.path(), &passes, &[181, 205], 3, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn current_and_archived_captures_require_their_own_draw_schedule() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut passes = fixture(dir.path(), None)?;
+        check_timeline(1, &passes, 150)?;
+        assert!(check_timeline(1, &passes, 149).is_err());
+        assert!(check_timeline(2, &passes, 500).is_err());
+        for p in &mut passes {
+            p.step += 24;
+        }
+        check_timeline(2, &passes, 198)?;
+        assert!(check_timeline(2, &passes, 197).is_err());
+        assert!(check_timeline(1, &passes, 500).is_err());
+        assert!(check_timeline(3, &passes, 500).is_err());
+        assert!(check_timeline(2, &[], 500).is_err());
+        passes[2].step += 1;
+        assert!(check_timeline(2, &passes, 500).is_err());
         Ok(())
     }
 

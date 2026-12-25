@@ -34,6 +34,7 @@ struct Study {
 }
 
 struct Scene {
+    visibility_schema: u32,
     study: Study,
     image: image::DynamicImage,
     ids: Mask,
@@ -256,6 +257,7 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
         "Take changed while checking"
     );
     Ok(Scene {
+        visibility_schema: proof.schema,
         study: Study {
             capture,
             practice,
@@ -353,11 +355,13 @@ struct Decision {
     ordinary_ivy: Vec<[u32; 2]>,
 }
 
-fn approved(
-    assets: &Assets<'_>,
-    path: &Path,
-    only: Option<&str>,
-) -> Result<(Vec<Sample>, Option<SourceRef>)> {
+struct Approved {
+    samples: Vec<Sample>,
+    preview: Option<SourceRef>,
+    visibility: BTreeMap<String, u32>,
+}
+
+fn approved(assets: &Assets<'_>, path: &Path, only: Option<&str>) -> Result<Approved> {
     let origin = SourceRef::from_file(path)?;
     let selection: Selection = read(path)?;
     ensure!(
@@ -367,6 +371,7 @@ fn approved(
         "Review both sizes before export"
     );
     let mut samples = Vec::new();
+    let mut visibility = BTreeMap::new();
     let mut unique = BTreeSet::new();
     for row in selection.frames {
         let file = origin
@@ -439,6 +444,12 @@ fn approved(
             sha(&file)? == row.sha256,
             "Client review changed while checking"
         );
+        ensure!(
+            visibility
+                .insert(sample.hash.clone(), scene.visibility_schema)
+                .is_none(),
+            "Repeated client image"
+        );
         samples.push(sample);
     }
     ensure!(
@@ -454,15 +465,19 @@ fn approved(
             .join(&source.file)
             .canonicalize()?;
     }
-    Ok((samples, preview))
+    Ok(Approved {
+        samples,
+        preview,
+        visibility,
+    })
 }
 pub(crate) fn verify(path: &Path, sample: &Sample) -> Result<()> {
     let home = crate::home()?;
     let assets = Assets::open(&home, None)?;
-    let (checked, _) = approved(&assets, path, Some(&sample.hash))?;
+    let checked = approved(&assets, path, Some(&sample.hash))?;
     assets.study.check()?;
     ensure!(
-        checked.as_slice() == std::slice::from_ref(sample),
+        checked.samples.as_slice() == std::slice::from_ref(sample),
         "Client sample differs from original selection"
     );
     Ok(())
@@ -481,9 +496,18 @@ pub fn export(
     );
     let digest = sha(review)?;
     let assets = Assets::open(home, prepared)?;
-    let (samples, names) = approved(&assets, review, None)?;
+    let Approved {
+        samples,
+        preview: names,
+        visibility,
+    } = approved(&assets, review, None)?;
     let roster = assets.roster(names.as_ref())?;
-    let evidence = json!({"schema":1,"evidence":"client_mask","visibility_schema":1,
+    let common = visibility
+        .values()
+        .next()
+        .filter(|v| visibility.values().all(|version| version == *v));
+    let evidence = json!({"schema":1,"evidence":"client_mask","visibility_schema":common,
+        "visibility_by_input":visibility,
         "clock_receipts":0,"game":assets.study.source, "notes":"Client replay measurements. Visual review at both sizes. No game-window capture."});
     let checked = Checked {
         assets,

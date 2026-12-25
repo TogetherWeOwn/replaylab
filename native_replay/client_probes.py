@@ -10,7 +10,8 @@ from client_instances import cast, measurement_layout, show
 from client_plan import read_document
 
 STRIDE = 8
-FIRST = WARMUP + STRIDE
+FIRST = WARMUP + 4 * STRIDE
+SCHEMA = 2
 
 
 def omissions(count):
@@ -109,7 +110,7 @@ class Measurements:
             "Visibility measurements unavailable",
         )
         return {
-            "schema": 1,
+            "schema": SCHEMA,
             "actors": list(map(asdict, self.inventory)),
             "passes": self.passes,
         }
@@ -121,7 +122,7 @@ def verify_probe(directory, receipt):
     record = read_document(proof)
     actors = record["actors"]
     require(
-        record["schema"] == 1
+        record["schema"] == SCHEMA
         and 0 < len(actors) <= 1024
         and all(type(a["drawable"]) is bool for a in actors),
         "Unexpected client inventory",
