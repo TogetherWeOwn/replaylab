@@ -284,20 +284,23 @@ impl Catalog {
         Self::prepare(home, &game, &source)
     }
 
-    fn load(dir: &Path, source: &install::Source) -> Result<Self> {
-        let path = dir.join("scripts/npc_units.vdata");
-        let digest = install::sha(&path)?;
-        ensure!(
-            &read::<install::Source>(&dir.join("game.json"))? == source
-                && read::<String>(&dir.join("definition-sha256.json"))? == digest,
-            "Unit cache changed"
-        );
-        let definitions = parse(&fs::read_to_string(path)?)?;
+    pub(crate) fn from_definitions(dir: &Path, source: &install::Source) -> Result<Self> {
+        let raw = fs::read_to_string(dir.join("scripts/npc_units.vdata"))?;
         Ok(Self {
-            definitions,
-            digest,
+            definitions: parse(&raw)?,
+            digest: format!("{:x}", Sha256::digest(raw.as_bytes())),
             source: source.clone(),
         })
+    }
+
+    fn load(dir: &Path, source: &install::Source) -> Result<Self> {
+        let catalog = Self::from_definitions(dir, source)?;
+        ensure!(
+            &read::<install::Source>(&dir.join("game.json"))? == source
+                && read::<String>(&dir.join("definition-sha256.json"))? == catalog.digest,
+            "Unit cache changed"
+        );
+        Ok(catalog)
     }
 
     fn cached(root: &Path, source: &install::Source) -> Result<PathBuf> {

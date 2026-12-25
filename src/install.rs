@@ -64,6 +64,14 @@ pub struct Source {
     pub hashes: BTreeMap<String, String>,
     pub revision: u32,
 }
+pub(crate) const PACKAGES: [&str; 5] = [
+    "maps/dl_midtown.vpk",
+    "steam.inf",
+    "pak01_dir.vpk",
+    "shaders_pc_dir.vpk",
+    "shaders_vulkan_dir.vpk",
+];
+
 pub fn identity() -> Result<(PathBuf, Source)> {
     let apps = locate()?;
     let text = fs::read_to_string(apps.join("appmanifest_1422450.acf"))?;
@@ -85,13 +93,7 @@ pub fn identity() -> Result<(PathBuf, Source)> {
         .context("Missing ClientVersion")?
         .parse()?;
     let mut hashes = BTreeMap::new();
-    for f in [
-        "maps/dl_midtown.vpk",
-        "steam.inf",
-        "pak01_dir.vpk",
-        "shaders_pc_dir.vpk",
-        "shaders_vulkan_dir.vpk",
-    ] {
+    for f in PACKAGES {
         hashes.insert(f.to_owned(), sha(&game.join(f))?);
     }
     hashes.insert("extractor".into(), sha(&vrf()?)?);
