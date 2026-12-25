@@ -335,11 +335,8 @@ class PracticeTests(unittest.TestCase):
             row["players"][5]["alive"] = False
         self.assertEqual(select_views(self.source, 3), [])
 
-    def test_ranked_render_passes_the_exact_selected_view_to_the_worker(self):
-        from practice import run
-        from practice_angles import select_views
-
-        opts = SimpleNamespace(
+    def render_options(self):
+        return SimpleNamespace(
             command="render",
             match=self.root,
             demo=self.demo,
@@ -348,24 +345,35 @@ class PracticeTests(unittest.TestCase):
             width=1280,
             tick=None,
             pick=2,
+            side="suggested",
+            tilt=0.0,
             no_spectator_glow=False,
             players=None,
             camera=None,
             also_view=[],
             measure=True,
         )
+
+    def single_report(self, tick):
+        return {
+            ".": {
+                "frame": {"tick": tick},
+                "index": {"practice": {}},
+                "use": "review_only",
+            }
+        }
+
+    def test_ranked_render_passes_the_exact_selected_view_to_the_worker(self):
+        from practice import run
+        from practice_angles import select_views
+
+        opts = self.render_options()
         expected = select_views(self.source, 2)[1]
         with (
             patch("practice.load_practice", return_value=self.source),
             patch("practice.publish") as publish,
         ):
-            publish.return_value = {
-                ".": {
-                    "frame": {"tick": expected.tick},
-                    "index": {"practice": {}},
-                    "use": "review_only",
-                }
-            }
+            publish.return_value = self.single_report(expected.tick)
             run(opts)
             args = publish.call_args.args[2]
             self.assertEqual(args[args.index("--tick") + 1], str(expected.tick))
@@ -383,6 +391,11 @@ class PracticeTests(unittest.TestCase):
             for conflict in (
                 {"pick": 0},
                 {"pick": 9999},
+                {"side": "both", "measure": False},
+                {"tilt": 180},
+                {"tilt": float("nan")},
+                {"pick": None, "tick": 264, "side": "reverse"},
+                {"pick": None, "tick": 264, "tilt": 5},
                 {"no_spectator_glow": True},
                 {"camera": [1, 2, 3, 4, 5]},
                 {"players": [90, 91]},
@@ -399,6 +412,76 @@ class PracticeTests(unittest.TestCase):
                 opts.measure = False
                 with self.assertRaises(ValueError):
                     run(opts)
+
+    def test_reversing_a_ranked_view_keeps_time_and_rotates_about_the_pair(self):
+        from practice import run
+        from practice_angles import select_views
+
+        opts = self.render_options()
+        expected = select_views(self.source, opts.pick)[-1]
+        with (
+            patch("practice.load_practice", return_value=self.source),
+            patch("practice.publish") as publish,
+        ):
+            publish.return_value = self.single_report(expected.tick)
+            opts.side, opts.tilt = "reverse", -12.0
+            run(opts)
+            reverse = publish.call_args.args[2]
+            start = reverse.index("--camera") + 1
+            alt = tuple(map(float, reverse[start : start + 5]))
+            self.assertEqual(reverse[reverse.index("--tick") + 1], str(expected.tick))
+            self.assertNotIn("--also-view", reverse)
+            players = self.source.sample(expected.tick - 8)["players"]
+            pair = {expected.hero.entity, expected.unit.entity}
+            for axis in (0, 1):
+                total = sum(p["origin"][axis] for p in players if p["entity"] in pair)
+                self.assertAlmostEqual(expected.pose[axis] + alt[axis], total)
+            self.assertEqual(alt[2:4], (expected.pose[2], expected.pose[3] - 12))
+            self.assertAlmostEqual((alt[4] - expected.pose[4]) % 360, 180)
+
+            opts.side = "both"
+            publish.return_value = {
+                name: {"color_patches": []} for name in ("view-000", "view-001")
+            }
+            batch = run(opts)
+            self.assertEqual(len(batch["frames"]), 2)
+            both = publish.call_args.args[2]
+            start = both.index("--also-view") + 1
+            self.assertEqual(
+                list(map(int, both[start : start + 2])),
+                [expected.hero.entity, expected.unit.entity],
+            )
+            self.assertEqual(tuple(map(float, both[start + 2 : start + 7])), alt)
+            front = both.index("--camera") + 1
+            self.assertEqual(
+                tuple(map(float, both[front : front + 5])),
+                (*expected.pose[:3], alt[3], expected.pose[4]),
+            )
+            self.assertEqual(opts.also_view, [])
+
+    def test_manual_views_reach_the_worker_in_the_requested_order(self):
+        from practice import run
+
+        opts = self.render_options()
+        opts.pick, opts.tick = None, 300
+        opts.players = [90, 91]
+        opts.camera = [13, 17, 200, -2, 6]
+        opts.also_view = [["92", "93", "8", "17.5", "70", "0", "180"]]
+        with (
+            patch("practice.load_practice", return_value=self.source),
+            patch("practice.publish") as publish,
+        ):
+            publish.return_value = {
+                name: {"color_patches": []} for name in ("view-000", "view-001")
+            }
+            batch = run(opts)
+            self.assertEqual(len(batch["frames"]), 2)
+            args = publish.call_args.args[2]
+            start = args.index("--camera") + 1
+            self.assertEqual(list(map(float, args[start : start + 5])), opts.camera)
+            start = args.index("--also-view") + 1
+            self.assertEqual(list(map(int, args[start : start + 2])), [92, 93])
+            self.assertEqual(list(map(float, args[start + 2 :])), [8, 17.5, 70, 0, 180])
 
     def test_bad_camera_and_absent_subjects_are_not_silently_substituted(self):
         for tick, pair, camera in [

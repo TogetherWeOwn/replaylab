@@ -119,7 +119,7 @@ def verify_match(out, options):
 
 
 def verify_views(path, options, current, views):
-    if options.also_view:
+    if len(views) > 1:
         require(
             {d.name for d in path.iterdir()} == set(views),
             "Unexpected view folders",
@@ -128,7 +128,7 @@ def verify_views(path, options, current, views):
     results = {}
     for name, requested in views.items():
         report = verify_result(path / name, options, current, requested)
-        if options.also_view:
+        if len(views) > 1:
             digest = report["visibility_sha256"]
             require(
                 seen.setdefault(requested.pose, digest) == digest,
@@ -139,6 +139,11 @@ def verify_views(path, options, current, views):
 
 
 def render_source(options):
+    require(
+        options.pick is not None or (options.side == "suggested" and not options.tilt),
+        "Use --pick with --side or --tilt",
+    )
+    require(options.side != "both" or options.measure, "Both sides require --measure")
     source = load_practice(options.match, options.game)
     if options.no_spectator_glow:
         require(
@@ -176,17 +181,14 @@ def run(options):
     if options.pick is None:
         views = source.views(options)
     else:
-        from practice_angles import select_views
+        from practice_angles import ranked_views
 
         require(
             not (options.players or options.camera or options.also_view),
             "Use --tick for manual players, cameras or additional views",
         )
-        require(1 <= options.pick < source.last, "Invalid one-based camera rank")
-        ranked = select_views(source, options.pick)
-        require(len(ranked) == options.pick, f"Only {len(ranked)} suggested views")
-        views = {".": ranked[-1]}
-    shot = next(iter(views.values()))
+        views = ranked_views(source, options.pick, options.side, options.tilt)
+    shot, *additional = views.values()
     recording_for(options.demo, source, shot)
     args += [
         "--match",
@@ -208,8 +210,13 @@ def run(options):
         *map(str, shot.pose[:5]),
     ]
 
-    for view in options.also_view:
-        args += ["--also-view", *view]
+    for view in additional:
+        args += [
+            "--also-view",
+            str(view.hero.entity),
+            str(view.unit.entity),
+            *map(str, view.pose[:5]),
+        ]
 
     def verify(path):
         current = render_source(options)
@@ -222,7 +229,7 @@ def run(options):
     reports = publish(
         options.output, options.game, args, verify, timeout=180 * len(views)
     )
-    if options.also_view:
+    if additional:
         return {
             "frames": [str(options.output / name / "frame.png") for name in reports],
             "color_patches": {name: r["color_patches"] for name, r in reports.items()},
@@ -278,6 +285,19 @@ def main():
         "--tick",
         type=int,
         help="Replay tick at 64 Hz, from 264 through the penultimate packet",
+    )
+    draw_parser.add_argument(
+        "--side",
+        choices=("suggested", "reverse", "both"),
+        default="suggested",
+        help="With --pick, use the suggested camera, its reverse, or both in that order",
+    )
+    draw_parser.add_argument(
+        "--tilt",
+        type=float,
+        default=0.0,
+        metavar="DEGREES",
+        help="Adjust pitch for a ranked camera. Negative looks up, positive looks down",
     )
     draw_parser.add_argument(
         "--players",
