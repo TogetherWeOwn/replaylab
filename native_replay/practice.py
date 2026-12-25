@@ -161,23 +161,38 @@ def run(options):
             timeout=240,
         )
     source = load_practice(options.match, options.game)
-    views = source.views(options)
+    if options.pick is None:
+        views = source.views(options)
+    else:
+        from practice_angles import select_views
+
+        require(
+            not (options.players or options.camera or options.also_view),
+            "Use --tick for manual players, cameras or additional views",
+        )
+        require(1 <= options.pick < source.last, "Invalid one-based camera rank")
+        ranked = select_views(source, options.pick)
+        require(len(ranked) == options.pick, f"Only {len(ranked)} suggested views")
+        views = {".": ranked[-1]}
     shot = next(iter(views.values()))
     recording_for(options.demo, source, shot)
     args += [
         "--match",
         options.match,
         "--tick",
-        str(options.tick),
+        str(shot.tick),
         "--width",
         str(options.width),
     ]
     if options.measure:
         args.append("--measure")
-    if options.players:
-        args += ["--players", *map(str, options.players)]
-    if options.camera:
-        args += ["--camera", *map(str, options.camera)]
+    args += [
+        "--players",
+        str(shot.hero.entity),
+        str(shot.unit.entity),
+        "--camera",
+        *map(str, shot.pose[:5]),
+    ]
 
     for view in options.also_view:
         args += ["--also-view", *view]
@@ -237,10 +252,15 @@ def main():
     draw_parser.add_argument(
         "--match", type=Path, required=True, help="Folder produced by record"
     )
-    draw_parser.add_argument(
+    selection = draw_parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument(
+        "--pick",
+        type=int,
+        help="Select a suggested tick, player pair and free camera by rank, starting at 1",
+    )
+    selection.add_argument(
         "--tick",
         type=int,
-        required=True,
         help="Replay tick at 64 Hz, from 264 through the penultimate packet",
     )
     draw_parser.add_argument(
