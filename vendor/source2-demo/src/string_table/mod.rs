@@ -129,14 +129,24 @@ pub struct StringTable {
     pub(crate) index: i32,
     pub(crate) name: String,
     pub(crate) items: Vec<StringTableRow>,
-    pub(crate) user_data_fixed_size: bool,
-    pub(crate) user_data_size: i32,
-    pub(crate) flags: u32,
-    pub(crate) var_int_bit_counts: bool,
+    pub(crate) format: PackedStringTableFormat,
     pub(crate) keys: RefCell<Vec<Vec<u8>>>,
 }
 
 impl StringTable {
+    pub(crate) fn from_create_message(
+        index: usize,
+        msg: &crate::proto::CSvcMsgCreateStringTable,
+    ) -> Result<Self, crate::error::ParserError> {
+        Ok(Self {
+            index: index as i32,
+            name: msg.name().into(),
+            items: vec![],
+            format: PackedStringTableFormat::from_create_message(msg)?,
+            keys: RefCell::new(vec![Vec::new(); 32]),
+        })
+    }
+
     /// Returns the table's numeric index.
     pub fn index(&self) -> i32 {
         self.index
@@ -248,13 +258,13 @@ impl StringTable {
 
             let value = reader.read_bool().then(|| {
                 let mut is_compressed = false;
-                let bit_size = if self.user_data_fixed_size {
-                    self.user_data_size as u32
+                let bit_size = if let Some(bits) = self.format.fixed_bits {
+                    bits
                 } else {
-                    if (self.flags & 0x1) != 0 {
+                    if (self.format.flags & 0x1) != 0 {
                         is_compressed = reader.read_bool();
                     }
-                    if self.var_int_bit_counts {
+                    if self.format.var_int_bit_counts {
                         reader.read_ubit_var() * 8
                     } else {
                         reader.read_bits(17) * 8
@@ -340,5 +350,90 @@ mod key_bytes_tests {
         assert_eq!(text, "abcd\u{e9}!");
         assert_eq!(keys[1], b"abcd\xc3\xa9!");
         assert_eq!(position, 2);
+    }
+}
+
+#[cfg(test)]
+mod fixed_width_tests {
+    use super::*;
+    use crate::proto::CSvcMsgCreateStringTable;
+
+    fn fixed(bytes: i32, bits: i32) -> CSvcMsgCreateStringTable {
+        CSvcMsgCreateStringTable {
+            user_data_fixed_size: Some(true),
+            user_data_size: Some(bytes),
+            user_data_size_bits: Some(bits),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn changing_one_two_bit_value_preserves_the_next_entry() {
+        let format = PackedStringTableFormat::from_create_message(&fixed(1, 2)).unwrap();
+        let mut state = PackedStringTableState::new(format);
+        let mut seen = Vec::new();
+        let data = state
+            .rewrite(&[0xb5, 0x03], 2, |entry| {
+                seen.push((entry.index(), entry.value().unwrap().to_vec()));
+                if entry.index() == 0 {
+                    entry.set_value([1]);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, [(0, vec![2]), (1, vec![3])]);
+        assert_eq!(data, Some(vec![0xad, 0x03]));
+        let mut table = StringTable::from_create_message(0, &fixed(1, 2)).unwrap();
+        table
+            .parse(&mut BaselineContainer::default(), &data.unwrap(), 2)
+            .unwrap();
+        assert_eq!(table.items[0].value(), Some([1].as_slice()));
+        assert_eq!(table.items[1].value(), Some([3].as_slice()));
+    }
+
+    #[test]
+    fn both_readers_preserve_two_unaligned_eight_byte_values() {
+        let packet = [
+            0x7d, 0x6f, 0x5e, 0x4d, 0x3c, 0x2b, 0x1a, 0x09, 0x28, 0x84, 0x0c, 0x95, 0x1d, 0xa6,
+            0x2e, 0xb7, 0x3f,
+        ];
+        let mut table = StringTable::from_create_message(0, &fixed(8, 64)).unwrap();
+        let changed = table
+            .parse(&mut BaselineContainer::default(), &packet, 2)
+            .unwrap();
+        assert_eq!(changed, [0, 1]);
+        let values = [0x0123456789abcdef_u64, 0xfedcba9876543210_u64];
+        for (row, value) in table.iter().zip(values) {
+            assert_eq!(row.value().unwrap(), value.to_le_bytes());
+        }
+        let mut state = PackedStringTableState::from_table(&table);
+        let encoded = state
+            .rewrite(&packet, 2, |entry| {
+                let bytes = values[entry.index() as usize].to_le_bytes();
+                assert_eq!(entry.value().unwrap(), bytes);
+                entry.set_value(bytes);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(encoded, packet);
+    }
+
+    #[test]
+    fn an_absent_bit_count_keeps_the_legacy_width() {
+        let mut msg = fixed(2, 0);
+        msg.user_data_size_bits = None;
+        let mut table = StringTable::from_create_message(0, &msg).unwrap();
+        table
+            .parse(&mut BaselineContainer::default(), &[0xb5, 0x03], 2)
+            .unwrap();
+        assert_eq!(table.items[1].value().unwrap(), [3]);
+    }
+
+    #[test]
+    fn impossible_fixed_widths_fail_before_parsing() {
+        for msg in [fixed(1, -1), fixed(-1, 2), fixed(1, 9)] {
+            assert!(StringTable::from_create_message(0, &msg).is_err());
+        }
     }
 }
