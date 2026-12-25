@@ -1,0 +1,481 @@
+use super::{Inputs, Planned, Product, Selection, number, persist};
+use crate::{
+    client_pairs,
+    install::{self, sha},
+    read, replay,
+};
+use anyhow::{Context, Result, bail, ensure};
+use clap::Args;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[derive(Args)]
+pub(crate) struct ClientBatch {
+    #[command(flatten)]
+    input: Inputs,
+    #[command(flatten)]
+    options: Options,
+}
+
+#[derive(Args, Serialize, Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Options {
+    /// Maximum queued cameras per match. Defaults to three.
+    #[arg(long, conflicts_with_all=["resume","views"],value_parser=clap::value_parser!(u8).range(1..=32))]
+    limit: Option<u8>,
+    /// Study view numbers from a single --plan, starting at zero. Overrides the queue.
+    #[arg(
+        long,
+        requires = "plan",
+        conflicts_with_all = ["matches", "download", "resume"],
+        value_delimiter = ','
+    )]
+    views: Vec<u32>,
+    /// Disable the spectator's player and trooper highlights in the measured worker.
+    #[arg(long, conflicts_with = "resume")]
+    no_spectator_glow: bool,
+}
+
+impl ClientBatch {
+    pub(crate) fn run(self, home: &Path) -> Result<()> {
+        self.options.validate(self.input.plan.len())?;
+        self.input.run(home, Product::Client(self.options))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq)]
+struct Camera {
+    tick: u32,
+    engine: u32,
+    pose: [f64; 6],
+    hero: [u32; 2],
+    unit: [u32; 2],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rejection {
+    status: String,
+    reason: String,
+}
+
+struct Worker {
+    scripts: tempfile::TempDir,
+    game: PathBuf,
+}
+
+macro_rules! scripts {
+    ($($name:literal),+ $(,)?) => {
+        &[$(($name, include_bytes!(concat!("../native_replay/", $name)) as &[u8])),+]
+    };
+}
+
+const FILES: &[(&str, &[u8])] = scripts!(
+    "play.py",
+    "client_color.py",
+    "client_demo.py",
+    "client_depth.py",
+    "client_frames.py",
+    "client_glass.py",
+    "client_instances.py",
+    "client_layout.py",
+    "client_plan.py",
+    "client_probes.py",
+    "client_start.py",
+    "client_view.py",
+    "engine_host.py",
+    "practice_config.py",
+    "practice_plan.py",
+    "profile.json",
+    "client_modules.json",
+);
+
+impl Worker {
+    fn new(game: &Path) -> Result<Self> {
+        let scripts = tempfile::tempdir()?;
+        for (name, data) in FILES {
+            fs::write(scripts.path().join(name), data)?;
+        }
+        Ok(Self {
+            scripts,
+            game: game.to_owned(),
+        })
+    }
+
+    fn draw(
+        &self,
+        job: &Planned,
+        view: u32,
+        capture: &Path,
+        no_glow: bool,
+    ) -> Result<Option<Rejection>> {
+        let mut cmd = Command::new("python");
+        cmd.args(["-I", "-B"])
+            .arg(self.scripts.path().join("play.py"))
+            .arg("--game")
+            .arg(&self.game)
+            .arg("--demo")
+            .arg(&job.demo.path)
+            .arg("--plan")
+            .arg(&job.plan)
+            .arg("--view")
+            .arg(view.to_string())
+            .args(["--width", "1280", "--measure", "--output"])
+            .arg(capture)
+            .stdin(Stdio::null());
+        if no_glow {
+            cmd.arg("--no-spectator-glow");
+        }
+        let result = cmd
+            .output()
+            .context("Start the replay client worker with Python 3.11 or newer")?;
+        if result.status.success() {
+            ensure!(capture.is_dir(), "Worker omitted its capture");
+            return Ok(None);
+        }
+        if result.status.code() == Some(3) && !capture.try_exists()? {
+            let rejection: Rejection =
+                serde_json::from_slice(&result.stdout).context("Missing camera rejection")?;
+            rejection.check()?;
+            return Ok(Some(rejection));
+        }
+        bail!(
+            "Client worker {}. {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        )
+    }
+}
+
+impl Rejection {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.status == "held" && (1..=240).contains(&self.reason.len()),
+            "Invalid view rejection"
+        );
+        Ok(())
+    }
+}
+
+impl Options {
+    fn validate(&self, plans: usize) -> Result<()> {
+        ensure!(
+            matches!(self.limit, None | Some(1..=32)),
+            "Expected a camera limit from 1 to 32"
+        );
+        if !self.views.is_empty() {
+            ensure!(
+                plans == 1 && self.limit.is_none(),
+                "Use --views with one --plan and no --limit"
+            );
+            ensure!(
+                self.views.len() <= 32
+                    && self.views.iter().collect::<BTreeSet<_>>().len() == self.views.len(),
+                "Expected up to 32 distinct study views"
+            );
+        }
+        Ok(())
+    }
+
+    fn cameras(&self, job: &Planned) -> Result<Vec<(u32, Camera)>> {
+        let study: Value = read(&job.plan.join("study.json"))?;
+        ensure!(
+            study["schema"] == 6
+                && study["viewport"]
+                    == json!({"offset":[0,0],"size":[2560,1440],"source":[2560,1440]}),
+            "Expected a native, HUD-free offline plan using the installed game"
+        );
+        let all: Vec<Camera> = read(&job.plan.join("views.json"))?;
+        let ids = if self.views.is_empty() {
+            job.queue["rows"]
+                .as_array()
+                .context("Missing camera queue")?
+                .iter()
+                .take(usize::from(self.limit.unwrap_or(3)))
+                .map(|r| number(&r["study_view"]))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            self.views.clone()
+        };
+        let mut views = Vec::new();
+        for index in ids {
+            let view = all
+                .get(index as usize)
+                .context("View outside the camera study")?;
+            ensure!(
+                !views.iter().any(|(_, v)| v == view),
+                "Repeated camera at one tick"
+            );
+            views.push((index, view.clone()));
+        }
+        Ok(views)
+    }
+
+    pub(super) fn capture(
+        &self,
+        home: &Path,
+        citadel: &Path,
+        out: &Path,
+        input: &Selection,
+        batch: &str,
+    ) -> Result<()> {
+        self.validate(
+            input
+                .recordings
+                .iter()
+                .filter(|r| r.existing.is_some())
+                .count(),
+        )?;
+        ensure!(
+            self.views.is_empty() || input.recordings.len() == 1,
+            "Explicit cameras require one recording"
+        );
+        let game = citadel.parent().context("Game root")?;
+        super::check_client_output(out, game)?;
+        let worker = Worker::new(game)?;
+        let mut matches = BTreeSet::new();
+        let mut results = Vec::new();
+        let mut counts = BTreeMap::<String, usize>::new();
+        for entry in &input.recordings {
+            let mid = entry.match_id;
+            ensure!(mid > 0 && matches.insert(mid), "Repeated or zero match");
+            let job = entry.plan(home, out, input)?;
+            let views = self.cameras(&job)?;
+            persist(&job.root.join("cameras.json"), &views)?;
+            let play = replay::play::scan(&job.demo.path, mid, input.source.client)?;
+            for (index, camera) in views {
+                play.check(camera.tick)?;
+                let result = camera
+                    .process(home, &job, &worker, index, self.no_spectator_glow)
+                    .with_context(|| {
+                        format!(
+                            "Match {mid}, study view {index}. Resolve the error and use --resume"
+                        )
+                    })?;
+                let status = result["status"].as_str().context("Review status")?;
+                *counts.entry(status.into()).or_default() += 1;
+                eprintln!("Match {mid}, view {index}, tick {}. {status}", camera.tick);
+                results.push(result);
+            }
+            job.demo.check()?;
+            ensure!(
+                sha(&job.plan.join("queue.json"))? == job.queue_hash,
+                "Camera queue changed"
+            );
+            super::review::verify_files(
+                &job.plan,
+                &read(&job.plan.join("study.json"))?,
+                job.queue["study_sha256"].as_str().context("Study digest")?,
+            )?;
+        }
+        ensure!(
+            install::identity()?.1 == input.source,
+            "Game changed during capture"
+        );
+        let summary = json!({
+            "schema":1,"status":"review_required","labels_produced":0,"batch_sha256":batch,
+            "source":input.source,"matches":matches,"counts":counts,"views":results,
+        });
+        persist(&out.join("summary.json"), &summary)?;
+        persist(
+            &out.join("review-template.json"),
+            &json!({"schema":1,"reviewed_sizes":[320,640],"frames":[]}),
+        )?;
+        println!(
+            "{}",
+            json!({"batch":out,"matches":matches.len(),"views":results.len(),"counts":counts,"labels_produced":0})
+        );
+        Ok(())
+    }
+}
+
+impl Camera {
+    fn check(
+        &self,
+        frame: &Value,
+        mid: u32,
+        demo: &str,
+        index: u32,
+        no_glow: bool,
+        schema: u32,
+    ) -> Result<()> {
+        let source = &frame["source"];
+        let identity = |name: &str| json!([source[name]["entity"], source[name]["serial"]]);
+        ensure!(
+            frame["width"] == 1280
+                && frame["height"] == 720
+                && source["match"] == mid
+                && source["view"] == index
+                && source["original"] == demo
+                && source["recording"] == demo
+                && source["tick"] == self.tick
+                && source["engine_tick"] == self.engine
+                && source["pose"] == json!(self.pose)
+                && identity("hero") == json!(self.hero)
+                && identity("unit") == json!(self.unit)
+                && (if no_glow {
+                    schema == 8
+                } else {
+                    matches!(schema, 4 | 6 | 7)
+                }),
+            "Wrong match, view, time, subjects or spectator settings"
+        );
+        Ok(())
+    }
+
+    fn process(
+        &self,
+        home: &Path,
+        job: &Planned,
+        worker: &Worker,
+        index: u32,
+        no_glow: bool,
+    ) -> Result<Value> {
+        let mid = job.demo.match_id();
+        let name = format!("view-{index:06}");
+        let dir = job.root.join(&name);
+        let done = dir.join("result.json");
+        let rejection = dir.join("rejection.json");
+        let capture = dir.join("capture");
+        let review = dir.join("review");
+        for path in [&dir, &done, &rejection, &capture, &review] {
+            ensure!(!path.is_symlink(), "Unexpected link in the batch");
+        }
+        fs::create_dir_all(&dir)?;
+        let complete = done.try_exists()?;
+        if !capture.try_exists()? && !rejection.try_exists()? {
+            ensure!(
+                !complete && !review.try_exists()?,
+                "Missing previously captured view"
+            );
+            if let Some(reason) = worker.draw(job, index, &capture, no_glow)? {
+                persist(&rejection, &reason)?;
+            }
+        }
+        let mut outcome = if rejection.try_exists()? {
+            ensure!(
+                !capture.try_exists()? && !review.try_exists()?,
+                "Declined camera also has output"
+            );
+            let saved: Rejection = read(&rejection)?;
+            saved.check()?;
+            json!(saved)
+        } else {
+            let original = capture.join("frame.json");
+            let frame: Value = read(&original)?;
+            let proof: Value = read(&capture.join("visibility.json"))?;
+            self.check(
+                &frame,
+                mid,
+                job.demo.digest(),
+                index,
+                no_glow,
+                number(&proof["schema"])?,
+            )?;
+            let mut item = prepare_review(home, &capture, &review, complete)?;
+            item["capture_sha256"] = json!(sha(&original)?);
+            if item.get("selection").is_some() {
+                item["selection"] = json!(format!("{mid}/{name}/review/client.json"));
+            }
+            item
+        };
+        outcome["match"] = json!(mid);
+        outcome["view"] = json!(index);
+        outcome["tick"] = json!(self.tick);
+        persist(&done, &outcome)?;
+        Ok(outcome)
+    }
+}
+
+fn prepare_review(home: &Path, capture: &Path, review: &Path, complete: bool) -> Result<Value> {
+    let prior = review.try_exists()?;
+    let temp = tempfile::tempdir_in(capture.parent().context("Capture directory")?)?;
+    let check = temp.path().join("review");
+    let dest = if prior || complete { &check } else { review };
+    let result = client_pairs::prepare(home, capture, dest, None, Default::default());
+    let summary = match result {
+        Err(err) if !prior && err.is::<client_pairs::UnusableView>() => {
+            return Ok(json!({"status":"held","reason":err.to_string()}));
+        }
+        other => other?,
+    };
+    if prior || complete {
+        for name in [
+            "frame.png",
+            "ids.png",
+            "frame.320.png",
+            "frame.640.png",
+            "client.json",
+        ] {
+            let saved = review.join(name);
+            ensure!(
+                fs::symlink_metadata(&saved)?.is_file() && sha(&saved)? == sha(&check.join(name))?,
+                "Changed review file {}",
+                saved.display()
+            );
+        }
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_choices_must_be_unique_and_unambiguous() {
+        let options = Options {
+            views: vec![0, 1],
+            ..Default::default()
+        };
+        assert!(options.validate(1).is_ok());
+        assert!(options.validate(2).is_err());
+        assert!(
+            Options {
+                views: vec![0, 0],
+                ..Default::default()
+            }
+            .validate(1)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_completed_view_must_belong_to_the_requested_camera() -> Result<()> {
+        let camera = Camera {
+            tick: 42,
+            engine: 55,
+            pose: [2., 1., 0., 0., 5., 0.],
+            hero: [1, 70],
+            unit: [4, 14],
+        };
+        let frame = json!({"width":1280,"height":720,"source":{"match":17,"view":2,
+            "original":"demo","recording":"demo","tick":42,"engine_tick":55,"pose":camera.pose,
+            "hero":{"entity":1,"serial":70},"unit":{"entity":4,"serial":14}}});
+        let check = |data: &Value, glow, schema| camera.check(data, 17, "demo", 2, glow, schema);
+        check(&frame, true, 8)?;
+        check(&frame, false, 7)?;
+        assert!(check(&frame, true, 7).is_err());
+        assert!(check(&frame, false, 8).is_err());
+        for key in [
+            "match",
+            "view",
+            "tick",
+            "engine_tick",
+            "pose",
+            "hero",
+            "unit",
+            "recording",
+            "original",
+        ] {
+            let mut other = frame.clone();
+            other["source"][key] = Value::Null;
+            assert!(check(&other, true, 8).is_err(), "{key}");
+        }
+        Ok(())
+    }
+}

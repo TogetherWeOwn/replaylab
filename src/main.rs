@@ -69,6 +69,8 @@ struct Args {
 enum Action {
     /// Plan verified recordings, render HUD-free encounters and prepare an empty review.
     EngineBatch(engine::batch::Batch),
+    /// Capture verified public recordings in the installed replay client for visual review.
+    ClientBatch(engine::batch::ClientBatch),
     /// Render selected HUD-free stills and depth masks with the installed engine components.
     EngineRender(engine::Options),
     /// Verify a measured client replay image and prepare both sizes for visual review.
@@ -840,13 +842,17 @@ fn main() -> Result<()> {
             plan::fights::review::audit::run(&motion, &out, study.as_deref())?
         }
         Action::EngineBatch(batch) => batch.run(&dir)?,
+        Action::ClientBatch(batch) => batch.run(&dir)?,
         Action::EngineRender(options) => options.run(&dir)?,
         Action::ClientReview {
             capture,
             out,
             practice,
             labels,
-        } => client_pairs::prepare(&dir, &capture, &out, practice.as_deref(), labels)?,
+        } => println!(
+            "{}",
+            client_pairs::prepare(&dir, &capture, &out, practice.as_deref(), labels)?
+        ),
         Action::ClientPairs {
             review,
             out,

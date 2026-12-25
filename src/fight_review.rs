@@ -527,7 +527,7 @@ pub(crate) fn run(dir: &Path, out: &Path) -> Result<()> {
     publish(dir, out, None)
 }
 
-fn verify_files(dir: &Path, study: &Value, digest: &str) -> Result<()> {
+pub(crate) fn verify_files(dir: &Path, study: &Value, digest: &str) -> Result<()> {
     ensure!(
         install::sha(&dir.join("study.json"))? == digest,
         "Study changed"

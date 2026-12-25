@@ -106,6 +106,17 @@ struct Scene {
     ids: Mask,
 }
 
+#[derive(Debug)]
+pub(crate) struct UnusableView(pub(crate) String);
+
+impl std::fmt::Display for UnusableView {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnusableView {}
+
 #[derive(Default, clap::Args)]
 pub(crate) struct LabelOptions {
     /// Verify the original build-<build>-<generation> in the ReplayLab home.
@@ -342,8 +353,7 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
         let [l, t, x, y] = bounds;
         ensure!(
             (x - l) * 320 >= r.width && (y - t) * 320 >= r.width,
-            "Actor {} smaller than one pixel at 320",
-            a.entity
+            UnusableView(format!("Actor {} smaller than one pixel at 320", a.entity))
         );
         objects.push(Item {
             id: a.entity,
@@ -361,8 +371,12 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
         "Glass measurement does not belong to a Specimen"
     );
     ensure!(
-        !objects.is_empty() && objects.len() + exclude.len() == by_id.len(),
-        "No complete positive view"
+        objects.len() + exclude.len() == by_id.len(),
+        "Unassigned actor"
+    );
+    ensure!(
+        !objects.is_empty(),
+        UnusableView("No complete positive view".into())
     );
     for id in ids.as_mut() {
         if exclude.contains(id) {
@@ -413,7 +427,7 @@ pub fn prepare(
     out: &Path,
     practice: Option<&Path>,
     labels: LabelOptions,
-) -> Result<()> {
+) -> Result<Value> {
     ensure!(
         !out.exists() && !out.is_symlink(),
         "Choose an unused review folder"
@@ -467,8 +481,7 @@ pub fn prepare(
     }
     assets.check()?;
     fs::rename(path, out)?;
-    println!("{summary}");
-    Ok(())
+    Ok(summary)
 }
 
 #[derive(Deserialize)]

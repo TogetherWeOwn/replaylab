@@ -20,6 +20,7 @@ if __name__ == "__main__":
 
 from client_demo import WARMUP
 from client_plan import (
+    ViewRejected,
     confirm_loaded,
     confirm_pose,
     confirm_world,
@@ -33,6 +34,8 @@ from client_plan import (
     vector,
 )
 from engine_host import require, sha
+
+REJECTED_VIEW = 3
 
 
 def write_capture(file, width, height, rgba):
@@ -378,6 +381,8 @@ def publish(out, game, args, verify, timeout=180):
                 if error.is_file()
                 else f"Worker stopped ({proc.returncode})"
             )
+            if proc.returncode == REJECTED_VIEW and error.is_file():
+                raise ViewRejected(reason)
             raise ValueError(reason)
         report = verify(stage)
         require(not out.exists(), "Destination taken during capture")
@@ -503,7 +508,7 @@ def main():
             subprocess.SubprocessError,
         ) as exc:
             write_json(Path("failure.json"), {"reason": str(exc)[:240]})
-            return 1
+            return REJECTED_VIEW if isinstance(exc, ViewRejected) else 1
     else:
         run(options)
     return 0
@@ -512,5 +517,9 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except ViewRejected as exc:
+        print(json.dumps({"status": "held", "reason": str(exc)}))
+        print(str(exc), file=sys.stderr)
+        sys.exit(REJECTED_VIEW)
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         sys.exit(str(exc))

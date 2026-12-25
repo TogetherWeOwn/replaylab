@@ -7,7 +7,7 @@ from client_color import color_patches
 from client_demo import WARMUP
 from client_depth import read_depth
 from client_instances import cast, measurement_layout, rear_camp, show
-from client_plan import extended_builds, read_document, supports_extended
+from client_plan import extended_builds, read_document, require_view, supports_extended
 from engine_host import require, sha
 from practice_config import GLOW_SETTINGS
 
@@ -242,7 +242,7 @@ def verify_probe(directory, receipt, *, no_glow=False):
             background = raw
         if n >= len(plan) - 2:
             reference = first if not removed else background
-            require(
+            require_view(
                 all(raw[c::4] == reference[c::4] for c in range(3)),
                 "Scene depth did not repeat",
             )
