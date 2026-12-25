@@ -1,4 +1,4 @@
-use super::{Inputs, Planned, Product, Selection, number, persist};
+use super::{Inputs, Planned, Product, Selection, number, persist, review};
 use crate::{
     client_pairs,
     install::{self, sha},
@@ -24,7 +24,7 @@ pub(crate) struct ClientBatch {
 #[derive(Args, Serialize, Deserialize, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Options {
-    /// Maximum queued cameras per match. Defaults to three.
+    /// Maximum camera attempts per match. Defaults to three.
     #[arg(long, conflicts_with_all=["resume","views"],value_parser=clap::value_parser!(u8).range(1..=32))]
     limit: Option<u8>,
     /// Study view numbers from a single --plan, starting at zero. Overrides the queue.
@@ -35,6 +35,10 @@ pub(super) struct Options {
         value_delimiter = ','
     )]
     views: Vec<u32>,
+    /// Pick from all eligible study views, favoring different classes and clear subjects.
+    #[arg(long, conflicts_with_all = ["resume", "views"])]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    varied: bool,
     /// Disable the spectator's player and trooper highlights in the measured worker.
     #[arg(long, conflicts_with = "resume")]
     no_spectator_glow: bool,
@@ -55,6 +59,8 @@ struct Camera {
     hero: [u32; 2],
     unit: [u32; 2],
 }
+
+type Cameras = Vec<(u32, Camera)>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,8 +193,8 @@ impl Options {
         );
         if !self.views.is_empty() {
             ensure!(
-                plans == 1 && self.limit.is_none(),
-                "Use --views with one --plan and no --limit"
+                plans == 1 && self.limit.is_none() && !self.varied,
+                "Use --views with one --plan and no --limit or --varied"
             );
             ensure!(
                 self.views.len() <= 32
@@ -199,7 +205,7 @@ impl Options {
         Ok(())
     }
 
-    fn cameras(&self, job: &Planned) -> Result<Vec<(u32, Camera)>> {
+    fn cameras(&self, job: &Planned) -> Result<(replay::play::Play, Cameras)> {
         let study: Value = read(&job.plan.join("study.json"))?;
         ensure!(
             study["schema"] == 6
@@ -208,16 +214,23 @@ impl Options {
             "Expected a native, HUD-free offline plan using the installed game"
         );
         let all: Vec<Camera> = read(&job.plan.join("views.json"))?;
-        let ids = if self.views.is_empty() {
-            job.queue["rows"]
+        let limit = self.limit.unwrap_or(3);
+        let (ids, play) = if self.varied {
+            let (play, positions) =
+                replay::play::with_camps(&job.demo, all.iter().map(|camera| camera.tick))?;
+            let ids = review::queue::varied_views(&job.plan, &job.queue, &positions, limit)?;
+            (ids, Some(play))
+        } else if self.views.is_empty() {
+            let ids = job.queue["rows"]
                 .as_array()
                 .context("Missing camera queue")?
                 .iter()
-                .take(usize::from(self.limit.unwrap_or(3)))
+                .take(usize::from(limit))
                 .map(|r| number(&r["study_view"]))
-                .collect::<Result<Vec<_>>>()?
+                .collect::<Result<Vec<_>>>()?;
+            (ids, None)
         } else {
-            self.views.clone()
+            (self.views.clone(), None)
         };
         let mut views = Vec::new();
         for index in ids {
@@ -230,7 +243,12 @@ impl Options {
             );
             views.push((index, view.clone()));
         }
-        Ok(views)
+        persist(&job.root.join("cameras.json"), &views)?;
+        let play = match play {
+            Some(play) => play,
+            None => replay::play::scan(&job.demo.path, job.demo.match_id(), job.demo.client())?,
+        };
+        Ok((play, views))
     }
 
     pub(super) fn capture(
@@ -273,9 +291,7 @@ impl Options {
                 );
             }
             let job = entry.plan(home, out, input)?;
-            let views = self.cameras(&job)?;
-            persist(&job.root.join("cameras.json"), &views)?;
-            let play = replay::play::scan(&job.demo.path, mid, input.source.client)?;
+            let (play, views) = self.cameras(&job)?;
             for (index, camera) in views {
                 play.check(camera.tick)?;
                 let result = camera
@@ -505,6 +521,35 @@ mod tests {
             assert_eq!(read::<Value>(&dir.join("result.json"))?["tick"], 42);
             assert!(!dir.join("capture").exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resume_preserves_the_original_selection_mode_and_rejects_mixed_inputs() -> Result<()> {
+        let original = json!({"limit":null,"views":[],"no_spectator_glow":false});
+        let old: Options = serde_json::from_value(original.clone())?;
+        old.validate(1)?;
+        assert!(!old.varied);
+        assert_eq!(json!(old), original);
+
+        let varied = Options {
+            varied: true,
+            limit: Some(4),
+            ..Default::default()
+        };
+        let saved = json!(varied);
+        let resumed: Options = serde_json::from_value(saved.clone())?;
+        resumed.validate(1)?;
+        assert!(resumed.varied);
+        assert_eq!(resumed.limit, Some(4));
+        let mut mixed = saved;
+        mixed["limit"] = Value::Null;
+        mixed["views"] = json!([0]);
+        assert!(
+            serde_json::from_value::<Options>(mixed)?
+                .validate(1)
+                .is_err()
+        );
         Ok(())
     }
 

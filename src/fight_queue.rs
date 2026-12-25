@@ -2,10 +2,17 @@
 use super::{BTreeMap, BTreeSet, FightView, Motion, Projection, Value, json};
 use crate::{
     readout::Reading,
+    replay::rear_camps::Positions,
     viewport::{StudyFrame, Viewport},
 };
 use anyhow::{Context, Result, ensure};
-use std::{cmp::Reverse, path::PathBuf};
+use std::{
+    cmp::Reverse,
+    path::{Path, PathBuf},
+};
+
+#[path = "client_selection.rs"]
+mod client_selection;
 
 #[derive(clap::Args)]
 pub(crate) struct Options {
@@ -159,6 +166,7 @@ struct Candidate<'a> {
     hero: Support,
     additional: usize,
     smallest_bystander: u64,
+    others: Vec<([u32; 2], Support)>,
 }
 impl Support {
     fn retained_area(&self) -> u64 {
@@ -301,14 +309,14 @@ impl Criteria {
         }
     }
 
-    pub(super) fn select(
+    fn eligible<'a>(
         &self,
         motion: &Motion,
-        views: &[FightView],
+        views: &'a [FightView],
         review: &Value,
         study: &Value,
-        digest: &str,
-    ) -> Result<Value> {
+        varied: bool,
+    ) -> Result<Vec<Candidate<'a>>> {
         ensure!(
             (1..=32).contains(&self.per_zone) && self.min_gap > 0 && self.pause_after <= 128,
             "Invalid camera selection"
@@ -403,6 +411,7 @@ impl Criteria {
                 continue;
             }
             let mut smallest_bystander = 1000;
+            let mut others = Vec::new();
             if motion.frame == StudyFrame::Native {
                 let t = v.camera.tick;
                 for ((_, key), s) in samples.range((t, [0; 2])..=(t, [u32::MAX; 2])) {
@@ -416,11 +425,15 @@ impl Criteria {
                         && let Some(other) = support(p, area)?
                     {
                         smallest_bystander = smallest_bystander.min(other.retained_area());
+                        if varied {
+                            others.push((*key, other));
+                        }
                     }
                 }
             }
             candidates.push(Candidate {
                 smallest_bystander,
+                others,
                 index,
                 view: v,
                 unit,
@@ -428,6 +441,20 @@ impl Criteria {
                 additional: additions.get(&index).copied().unwrap_or_default(),
             });
         }
+        Ok(candidates)
+    }
+
+    pub(super) fn select(
+        &self,
+        motion: &Motion,
+        views: &[FightView],
+        review: &Value,
+        study: &Value,
+        digest: &str,
+    ) -> Result<Value> {
+        let candidates = self.eligible(motion, views, review, study, false)?;
+        let area = motion.frame.viewport();
+        let excluded: BTreeSet<_> = self.exclude_ticks.iter().copied().collect();
         let chosen = choose(&candidates, self.per_zone, self.min_gap, motion.frame);
         ensure!(
             !chosen.is_empty(),
@@ -455,6 +482,45 @@ impl Criteria {
         }
         Ok(output)
     }
+}
+
+pub(crate) fn varied_views(
+    dir: &Path,
+    queue: &Value,
+    positions: &Positions,
+    limit: u8,
+) -> Result<Vec<u32>> {
+    let study = super::checked(dir)?;
+    ensure!(
+        study.motion.frame == StudyFrame::Native && queue["study_sha256"] == study.digest,
+        "Expected the original native camera study"
+    );
+    let criteria = Criteria::offline(serde_json::from_value(queue["per_zone"].clone())?);
+    let candidates = criteria.eligible(
+        &study.motion,
+        &study.views,
+        &study.review,
+        &study.study,
+        true,
+    )?;
+    ensure!(
+        queue["eligible_views"] == candidates.len() && !candidates.is_empty(),
+        "Camera eligibility changed"
+    );
+    let ranked: Vec<_> = candidates
+        .iter()
+        .map(|c| client_selection::Candidate::new(c, positions))
+        .collect();
+    client_selection::choose(&ranked, criteria.per_zone, criteria.min_gap, limit)
+        .into_iter()
+        .map(|index| {
+            let c = candidates
+                .binary_search_by_key(&index, |c| c.index)
+                .map_err(|_| anyhow::anyhow!("Selected an ineligible camera"))?;
+            candidates[c].row(criteria.pause_after)?;
+            Ok(u32::try_from(index)?)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -611,7 +677,104 @@ mod tests {
             unit: ready(),
             additional: 0,
             smallest_bystander: 1000,
+            others: Vec::new(),
         }
+    }
+
+    #[test]
+    fn varied_can_pick_a_verified_camera_outside_the_saved_queue() -> Result<()> {
+        use super::super::{Participants, engine_queue, request, selected_queue};
+        let mut views = [[35, 34], [0, 60], [35, 35]].map(|rays| FightView {
+            rays,
+            ..view(0, 2400, "neutral_plant")
+        });
+        views[1].camera.pose[0] += 1.;
+        views[2].camera.pose[0] += 2.;
+        let mut plan = request(12, &views, Participants::PairAndEligibleBystanders);
+        plan.frame = StudyFrame::Native;
+        plan.check_breakables = true;
+        plan.verify_repeats = true;
+        let projections: Vec<_> = plan
+            .cameras
+            .iter()
+            .map(|camera| {
+                let mut p = projection();
+                p["camera"] = json!(camera);
+                p["actor_sightlines"]["peer_count"] = json!(1);
+                p["breakable_sightlines"] = json!({
+                    "map_clear_samples":3,"intercepted_samples":0,"remaining_samples":3,
+                    "intercepted_front_samples":0,"remaining_front_samples":2,
+                    "remaining_front_centers_xyxy_in_source":[130,102,150,154],"first_hits":[]
+                });
+                p
+            })
+            .collect();
+        let snapshots = [views[0].hero, views[0].unit].map(|[entity,serial]| json!({
+            "tick":2400,"net":3400,"prefix_u32":3400,"net_minus_prefix":0,
+            "graph_update_enabled":true,"entity":entity,"serial":serial,"projections":projections
+        }));
+        let source = json!({"build":7,"client":3,"hashes":{},"revision":1});
+        let motion = json!({
+            "schema":12,"frame":"native","match_id":12,"demo":"test","source":source,
+            "measurements_requested":true,"verify_idle":true,"check_frustum":true,
+            "verify_repeats":true,"labels_produced":0,"cameras":plan.cameras,"snapshots":snapshots,
+            "breakables":{"frames":{"2400":{"engine":3400,"active":[]}}}
+        });
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut hashes = BTreeMap::new();
+        for (file, data) in [
+            ("views.json", json!(views)),
+            ("plan.json", json!(plan)),
+            ("motion.json", motion),
+            ("world.json", json!({})),
+            ("exchanges.json", json!([])),
+        ] {
+            crate::write(&root.join(file), &data)?;
+            hashes.insert(file, crate::install::sha(&root.join(file))?);
+        }
+        crate::write(
+            &root.join("study.json"),
+            &json!({
+                "schema":6,"match_id":12,"demo":"test","source":source,"sha256":hashes,
+                "viewport":StudyFrame::Native.viewport(),"selection":"pair_and_eligible_bystanders",
+                "verify_idle":true,"verify_repeats":true,"check_frustum":true,"check_breakables":true,
+                "labels_produced":0,"views":3,"cameras":3,"counts":{"snapshots":2}
+            }),
+        )?;
+        let saved = serde_json::to_vec(&selected_queue(root, 1)?)?;
+        std::fs::write(root.join("queue.json"), &saved)?;
+        let queue = engine_queue(root)?;
+        assert_eq!(queue["eligible_views"], 2);
+        assert_eq!(queue["rows"][0]["study_view"], 0);
+        assert_eq!(varied_views(root, &queue, &Positions::default(), 3)?, [2]);
+        assert_eq!(std::fs::read(root.join("queue.json"))?, saved);
+        std::fs::write(root.join("motion.json"), "{}")?;
+        assert!(varied_views(root, &queue, &Positions::default(), 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn varied_uses_the_bystanders_remaining_after_occlusion() {
+        let v = super::super::tests::view(0, [3, 7]);
+        let mut c = candidate(0, &v);
+        c.unit.front = [402, 402, 602, 602];
+        c.hero.front = [38, 38, 110, 110];
+        let positions = Positions::default();
+        let signals = |c: &Candidate<'_>| {
+            let r = client_selection::Candidate::new(c, &positions);
+            (r.missing, r.clipped, r.overlap, r.smallest)
+        };
+        assert_eq!(signals(&c), (true, false, false, 50));
+        let mut other = candidate(0, &v).unit;
+        other.samples = 2;
+        other.edges[0] = true;
+        other.front = [2, 2, 38, 38];
+        c.others.push(([3, 7], other));
+        assert_eq!(signals(&c), (false, true, true, 2));
+        c.others[0].1.front = [2, 2, 42, 38];
+        c.hero.front = [42, 38, 110, 110];
+        assert_eq!(signals(&c), (false, true, false, 2));
     }
 
     #[test]

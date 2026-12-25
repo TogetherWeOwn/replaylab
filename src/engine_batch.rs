@@ -599,6 +599,9 @@ mod tests {
             "--download 1 --max-lookups 2 --limit 3 --encounters neutrals",
             "--plan one --plan two --limit 1",
             "--plan one --views 0,10",
+            "--plan one --varied",
+            "--matches 45,46 --varied --limit 4 --no-spectator-glow",
+            "--download 1 --varied",
             "--resume",
         ] {
             assert!(parse(args).is_ok(), "{args}");
@@ -610,6 +613,8 @@ mod tests {
             "--resume --no-spectator-glow",
             "--resume --limit 3",
             "--resume --views 0",
+            "--resume --varied",
+            "--plan one --varied --views 0,10",
             "--plan one --limit 0",
             "--plan one --views 0,1 --limit 2",
             "--plan one --confirm",
@@ -651,6 +656,7 @@ mod tests {
             "--resume --download 1",
             "--resume --per-zone 2",
             "--resume --confirm",
+            "--matches 5 --varied",
             "--matches 5 --per-zone 33",
             "--plan foo --max-lookups 12",
             "--resume --hero 5",
