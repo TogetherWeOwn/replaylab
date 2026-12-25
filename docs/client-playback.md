@@ -28,6 +28,10 @@ if ($LASTEXITCODE) { throw 'Stopped before publication' }
 
 Widths of 640 and 1280 produce 16:9 images. These are native render sizes, separate from the square training inputs. No pixel corrections, drawn boxes or generated overlays are applied. A spectator effect, including an outline behind a wall, can still appear in the client output.
 
+### Turn off spectator highlights
+
+For an original public match on client 6961 (Steam 27669078), add `--measure --no-spectator-glow` to the capture command. Omit `--rewrite`. The client turns off the player and trooper outlines for this worker only. Review any remaining color changes under [client dataset checks](client-dataset.md#check-for-spectator-highlights). The option leaves the installation and camera plan unchanged.
+
 ## Frame processing
 
 The standalone host advances Valve's replay, simulation, scene and output events. At the end of each step it runs the registered script, body, physics, shadow, job and spawn callbacks in the order the client supplies, followed by the render service. It omits the general peer startup, coordinator and controller callbacks. An unrecognized frame listener or a changed table stops playback. A full desktop client can run additional systems.

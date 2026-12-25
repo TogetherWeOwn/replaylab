@@ -61,7 +61,7 @@ impl ColorReview<'_> {
 impl Study {
     fn color_review(&self, visibility_schema: u32) -> ColorReview<'_> {
         let patches = self.color_patches.as_deref().unwrap_or_default();
-        if !patches.is_empty() && !matches!(visibility_schema, 4..=7) {
+        if !patches.is_empty() && !matches!(visibility_schema, 4..=8) {
             return ColorReview::Held;
         }
         for patch in patches {
