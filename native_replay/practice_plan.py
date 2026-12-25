@@ -25,7 +25,7 @@ SOURCE = "valve_local_practice"
 RATE = 64
 BEGIN = 4 * RATE
 MIN_SECONDS = 8
-MAX_SECONDS = 64
+MAX_SECONDS = 300
 
 
 def build_identity(game: Path):
