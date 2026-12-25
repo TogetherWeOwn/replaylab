@@ -80,6 +80,8 @@ if ($LASTEXITCODE) { throw 'No dataset published' }
 
 Each side contains unmarked `images`, YOLO `labels` and a pinned `classes.json`. Only `previews` has boxes and captions. The audit rows use `client_mask`. They remain distinct from game window receipts and the earlier scene assembly studies. `paired.json` records the game, selection, counts and sizes. Its `visibility_by_input` maps each original PNG hash to its measurement version. The report lists a single `visibility_schema` when all selected frames share one version. A mix reports `null` there. The client path creates no negative examples. Keep the two resolutions separate. Never count them as two independent observations.
 
+Keep one view of a stationary camp. A selection cannot reuse the same native camera, image dimensions and exact visible pixels for each class and team. This also applies across recordings and across train and validation. Changing the lighting or an actor's entity number does not create a new example. Check separate exports and near duplicates yourself. A camera shift or a change to a single target pixel can make two views pass this check.
+
 ## Preserve class numbers
 
 A new data directory starts with the 63 target keys in `src/target_order_v1.json`. The list pins the order of the original training set. New targets append after that list. A client export refuses a conflicting or retired key. Keep a custom order with its existing dataset. To start a separate collection set `REPLAYLAB_HOME` to a new directory. Compare the full `classes.json` files before combining datasets.

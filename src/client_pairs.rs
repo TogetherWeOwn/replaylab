@@ -479,6 +479,37 @@ struct Approved {
     visibility: BTreeMap<String, u32>,
 }
 
+#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct TargetLayout {
+    camera: [u64; 7],
+    size: (u32, u32),
+    actors: Vec<(String, Option<u32>, [u8; 32])>,
+}
+
+fn target_layout(camera: [f64; 7], ids: &Mask, objects: &[Item]) -> Result<TargetLayout> {
+    let mut shapes = BTreeMap::<u16, Sha256>::new();
+    for (offset, &id) in ids.as_raw().iter().enumerate() {
+        if id != 0 {
+            shapes
+                .entry(id)
+                .or_default()
+                .update((offset as u64).to_le_bytes());
+        }
+    }
+    let mut actors = Vec::with_capacity(objects.len());
+    for item in objects {
+        let shape = shapes.remove(&item.id).context("No pixels for target")?;
+        actors.push((item.class.clone(), item.team, shape.finalize().into()));
+    }
+    ensure!(shapes.is_empty(), "Unassigned target pixels");
+    actors.sort_unstable();
+    Ok(TargetLayout {
+        camera: camera.map(|n| if n == 0. { 0 } else { n.to_bits() }),
+        size: ids.dimensions(),
+        actors,
+    })
+}
+
 fn approved(assets: &Assets<'_>, path: &Path, only: Option<&str>) -> Result<Approved> {
     let origin = SourceRef::from_file(path)?;
     let selection: Selection = read(path)?;
@@ -491,6 +522,7 @@ fn approved(assets: &Assets<'_>, path: &Path, only: Option<&str>) -> Result<Appr
     let mut samples = Vec::new();
     let mut visibility = BTreeMap::new();
     let mut unique = BTreeSet::new();
+    let mut layouts = BTreeMap::new();
     for row in selection.frames {
         let file = origin
             .file
@@ -523,6 +555,14 @@ fn approved(assets: &Assets<'_>, path: &Path, only: Option<&str>) -> Result<Appr
             "Review does not match the recorded frame"
         );
         scene.study.check_selection(&row, scene.visibility_schema)?;
+        let layout = target_layout(study.camera, &scene.ids, &study.objects)?;
+        if let Some(first) = layouts.insert(layout, row.review.clone()) {
+            anyhow::bail!(
+                "Repeated camera and target masks in {} and {}. Keep one view.",
+                first.display(),
+                row.review.display()
+            );
+        }
         let image = parent.join("frame.png");
         let mask = parent.join("ids.png");
         ensure!(
@@ -638,6 +678,35 @@ pub fn export(
         evidence,
         &digest,
     )
+}
+
+#[test]
+fn repeated_camps_match_across_actor_numbers_but_keep_different_silhouettes() -> Result<()> {
+    let target = |id, x| Item {
+        id,
+        class: "neutral_drain_creature".into(),
+        team: Some(4),
+        bbox: [x, 0, x + 2, 2],
+        pixels: 3,
+        relation: None,
+    };
+    let first = Mask::from_raw(5, 2, vec![19, 0, 0, 8, 8, 19, 19, 0, 8, 0]).unwrap();
+    let second = Mask::from_raw(5, 2, vec![1, 0, 0, 21, 21, 1, 1, 0, 21, 0]).unwrap();
+    let camera = [120., 0., 341., 10., 270., 0., 106.];
+    let key = target_layout(camera, &first, &[target(8, 3), target(19, 0)])?;
+    let mut actors = [target(1, 0), target(21, 3)];
+    let mut pose = camera;
+    pose[1] = -0.;
+    assert_eq!(key, target_layout(pose, &second, &actors)?);
+    pose[3] += 1.;
+    assert_ne!(key, target_layout(pose, &second, &actors)?);
+    let mut turned = second.clone();
+    turned.as_mut().swap(0, 1);
+    assert_ne!(key, target_layout(camera, &turned, &actors)?);
+    actors[0].class = "neutral_specimen".into();
+    assert_ne!(key, target_layout(camera, &second, &actors)?);
+    assert!(target_layout(camera, &second, &actors[..1]).is_err());
+    Ok(())
 }
 
 #[cfg(test)]
