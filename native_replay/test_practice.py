@@ -25,6 +25,7 @@ from practice_plan import (
     Practice,
     load_practice,
     recording_for,
+    seconds_ok,
     subject,
     validate_audit,
     validate_sample,
@@ -571,9 +572,38 @@ class PracticeTests(unittest.TestCase):
                 load_practice(self.root, self.root)
 
     def test_rejects_bad_recording_length_even_if_the_hash_matches(self):
-        for seconds in (True, 7, 65, 8.0):
+        for seconds in (True, 7, 301, 8.0):
+            with self.assertRaises(ValueError):
+                seconds_ok(seconds)
+        for seconds in (64, 65, 180, 300):
             with self.assertRaises(ValueError):
                 validate_audit(self.doc, seconds)
+
+    def test_long_practice_requires_a_sample_at_every_tick_after_warmup(self):
+        players = roster(256)["players"]
+        rows = [
+            {"players": players, "tick": t, "server_tick": 66 + t}
+            for t in range(256, 19201)
+        ]
+        doc = self.doc | {"samples": rows}
+        self.assertEqual(validate_audit(doc, 300), (66, 19200))
+        rows[8000]["server_tick"] += 1
+        with self.assertRaises(ValueError):
+            validate_audit(doc, 300)
+        rows[8000]["server_tick"] -= 1
+        rows.pop()
+        with self.assertRaises(ValueError):
+            validate_audit(doc, 300)
+
+    def test_recording_example_avoids_the_last_whole_second(self):
+        from practice import verify_match
+
+        opts = SimpleNamespace(game=self.root, seconds=8, output=self.root)
+        with patch("practice.load_practice", return_value=self.source):
+            report = verify_match(self.root, opts)
+        self.assertEqual(report["packets"], 512)
+        self.assertEqual(report["example_tick"], 464)
+        self.assertEqual(self.source.request(448, None, None).tick, 448)
 
     def test_worker_stop_message_survives_a_changed_exit_code(self):
         def stopped(*args, cwd, **kwargs):

@@ -23,6 +23,8 @@ from play import (
 )
 from practice_config import CAPTURE, PROFILES, UNAVAILABLE, practice_options
 from practice_plan import (
+    MAX_SECONDS,
+    MIN_SECONDS,
     RATE,
     SOURCE,
     build_identity,
@@ -105,7 +107,7 @@ def record(options):
 
 def verify_match(out, options):
     source = load_practice(out, options.game, options.seconds)
-    shot = source.request(source.last - 64, None, None)
+    shot = source.request(source.last - RATE + RATE // 4, None, None)
     index = recording_for(out / "practice.dem", source, shot)
     return {
         "recording": str(options.output / "practice.dem"),
@@ -169,13 +171,14 @@ def run(options):
         options.output,
     ]
     if options.command == "record":
-        args += ["--seconds", str(seconds_ok(options.seconds))]
+        seconds = seconds_ok(options.seconds)
+        args += ["--seconds", str(seconds)]
         return publish(
             options.output,
             options.game,
             args,
             lambda path: verify_match(path, options),
-            timeout=240,
+            timeout=max(240, 2 * seconds),
         )
     source = render_source(options)
     if options.pick is None:
@@ -270,7 +273,7 @@ def main():
         "--seconds",
         type=int,
         default=24,
-        help="Simulation length in whole seconds (8 to 64)",
+        help=f"Simulation length in whole seconds ({MIN_SECONDS} to {MAX_SECONDS})",
     )
     draw_parser.add_argument(
         "--match", type=Path, required=True, help="Folder produced by record"

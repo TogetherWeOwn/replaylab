@@ -510,9 +510,7 @@ impl Receipt {
                 && m["tick_zero"] == first
                 && first.checked_add(self.tick()) == Some(self.frame.engine_tick)
                 && record.replay_sha256 == self.recording()
-                && m["seconds"].as_u64().is_some_and(|s| (8..=64).contains(&s)
-                    && m["packets"] == s * 64
-                    && record.samples.len() == s as usize * 64 - 255),
+                && complete_practice_span(&m, record.samples.len()),
             "Wrong practice sample range"
         );
         let mut matches = BTreeSet::new();
@@ -599,6 +597,14 @@ impl Receipt {
     }
 }
 
+fn complete_practice_span(receipt: &Value, samples: usize) -> bool {
+    let Some(seconds @ 8..=300) = receipt["seconds"].as_u64() else {
+        return false;
+    };
+    let packets = seconds * 64;
+    receipt["packets"] == packets && samples == (packets - 4 * 64 + 1) as usize
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Audit {
@@ -628,6 +634,24 @@ struct Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn practice_recordings_need_all_packets_and_all_samples_from_tick_256() {
+        for (seconds, packets) in [(8, 512), (64, 4096), (180, 11520), (300, 19200)] {
+            let mut receipt = json!({"seconds":seconds, "packets":packets});
+            let samples = packets - 255;
+            assert!(complete_practice_span(&receipt, samples));
+            assert!(!complete_practice_span(&receipt, samples - 1));
+            assert!(!complete_practice_span(&receipt, samples + 1));
+            receipt["packets"] = json!(packets - 1);
+            assert!(!complete_practice_span(&receipt, samples));
+        }
+        for seconds in [7, 301] {
+            let packets = seconds * 64;
+            let receipt = json!({"seconds":seconds, "packets":packets});
+            assert!(!complete_practice_span(&receipt, packets - 255));
+        }
+    }
 
     #[test]
     fn only_color_measurements_have_patch_evidence_and_an_empty_check_is_explicit() -> Result<()> {
