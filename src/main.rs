@@ -10,6 +10,7 @@ mod assets;
 mod capture;
 mod chain;
 mod client_depth;
+mod client_labels;
 mod client_pairs;
 mod client_receipt;
 mod collect;
@@ -78,9 +79,8 @@ enum Action {
         /// Original match folder if the demo came from practice.py record.
         #[arg(long)]
         practice: Option<PathBuf>,
-        /// Verify saved data against an exact build-<build>-<generation> instead of the live game.
-        #[arg(long)]
-        prepared: Option<install::Generation>,
+        #[command(flatten)]
+        labels: client_pairs::LabelOptions,
     },
     /// Publish the approved client images and labels at 320 and 640.
     ClientPairs {
@@ -91,9 +91,8 @@ enum Action {
         /// Separate previews with boxes.
         #[arg(long)]
         preview: bool,
-        /// Verify saved data against an exact build-<build>-<generation> instead of the live game.
-        #[arg(long)]
-        prepared: Option<install::Generation>,
+        #[command(flatten)]
+        labels: client_pairs::LabelOptions,
     },
     /// Export verified, visually reviewed native stills at both training sizes.
     EnginePairs {
@@ -845,14 +844,14 @@ fn main() -> Result<()> {
             capture,
             out,
             practice,
-            prepared,
-        } => client_pairs::prepare(&dir, &capture, &out, practice.as_deref(), prepared)?,
+            labels,
+        } => client_pairs::prepare(&dir, &capture, &out, practice.as_deref(), labels)?,
         Action::ClientPairs {
             review,
             out,
             preview,
-            prepared,
-        } => client_pairs::export(&dir, &review, &out, preview, prepared)?,
+            labels,
+        } => client_pairs::export(&dir, &review, &out, preview, labels)?,
         Action::EnginePairs {
             review,
             out,

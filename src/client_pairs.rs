@@ -1,5 +1,6 @@
 use crate::{
     client_depth::{self, Mask},
+    client_labels::{LabelId, LabelSet},
     client_receipt::{ColorPatch, Proof, Receipt, present_patches},
     dataset::{self, Item, Sample, SourceRef},
     engine_pairs,
@@ -102,34 +103,50 @@ struct Scene {
     ids: Mask,
 }
 
+#[derive(Default, clap::Args)]
+pub(crate) struct LabelOptions {
+    /// Verify the original build-<build>-<generation> in the ReplayLab home.
+    #[arg(long)]
+    prepared: Option<install::Generation>,
+    /// Use the saved-labels SHA-256 from the original client review.
+    #[arg(long, conflicts_with = "prepared", value_name = "SHA256")]
+    saved_labels: Option<LabelId>,
+}
+
+enum Origin<'a> {
+    Installed(LabelSet),
+    Saved(LabelSet),
+    Prepared(install::Study<'a>),
+}
+
 struct Assets<'a> {
-    study: install::Study<'a>,
+    home: &'a Path,
+    origin: Origin<'a>,
     units: npc::Catalog,
     heroes: BTreeMap<String, BTreeSet<String>>,
     names: roster::Roster,
 }
 
 impl<'a> Assets<'a> {
-    fn open(home: &'a Path, prepared: Option<install::Generation>) -> Result<Self> {
-        let study = install::Study::open(home, prepared)?;
-        let (units, heroes, names) = match &study.origin {
-            install::Origin::Installed(game) => {
-                let units = npc::Catalog::prepare(home, game, &study.source)?.for_training()?;
-                let tmp = tempfile::tempdir_in(home)?;
-                install::extract(
-                    &install::vrf()?,
-                    game,
-                    "pak01_dir.vpk",
-                    "scripts/heroes.vdata_c",
-                    tmp.path(),
-                    false,
-                )?;
-                let definitions = tmp.path().join("scripts");
-                let heroes = roster::models(&definitions)?;
-                let names = roster::Roster::from_cache(game, &study.source, &definitions)?;
+    fn open(home: &'a Path, options: LabelOptions) -> Result<Self> {
+        let origin = match (options.prepared, options.saved_labels) {
+            (Some(generation), None) => {
+                Origin::Prepared(install::Study::open(home, Some(generation))?)
+            }
+            (None, Some(id)) => Origin::Saved(LabelSet::saved(home, id)),
+            (None, None) => Origin::Installed(LabelSet::capture(home)?),
+            (Some(_), Some(_)) => anyhow::bail!("Choose only one label source"),
+        };
+        let (units, heroes, names) = match &origin {
+            Origin::Installed(set) | Origin::Saved(set) => {
+                let source = set.check()?;
+                let units = npc::Catalog::from_definitions(&set.dir, &source)?.for_training()?;
+                let scripts = set.dir.join("scripts");
+                let heroes = roster::models(&scripts)?;
+                let names = roster::Roster::from_cache(&set.dir, &source, &scripts)?;
                 (units, heroes, names)
             }
-            install::Origin::Prepared(_) => {
+            Origin::Prepared(study) => {
                 let units = study.catalog()?;
                 let heroes = roster::models(&study.map()?)?;
                 let names = roster::Roster {
@@ -143,23 +160,46 @@ impl<'a> Assets<'a> {
             }
         };
         Ok(Self {
-            study,
+            home,
+            origin,
             units,
             heroes,
             names,
         })
     }
 
+    fn check(&self) -> Result<()> {
+        if matches!(self.origin, Origin::Installed(_)) {
+            ensure!(
+                install::identity()?.1 == self.units.source,
+                "Game changed during review"
+            );
+        }
+        match &self.origin {
+            Origin::Installed(set) | Origin::Saved(set) => {
+                ensure!(set.check()? == self.units.source, "Label source changed");
+                Ok(())
+            }
+            Origin::Prepared(study) => study.check(),
+        }
+    }
+
+    fn saved_labels(&self) -> Option<&str> {
+        match &self.origin {
+            Origin::Installed(set) | Origin::Saved(set) => Some(set.digest()),
+            Origin::Prepared(_) => None,
+        }
+    }
+
     fn roster(&self, preview: Option<&SourceRef>) -> Result<roster::Roster> {
-        let home = self.study.home;
+        let home = self.home;
         let mut names = self.names.clone();
         names.units(home, &self.units)?;
         names.pin_targets(home)?;
         names.check_target_ids()?;
         if let Some(source) = preview {
             ensure!(
-                matches!(self.study.origin, install::Origin::Prepared(_))
-                    && sha(&source.file)? == source.sha256,
+                matches!(self.origin, Origin::Prepared(_)) && sha(&source.file)? == source.sha256,
                 "Expected saved display names from this generation"
             );
             let prior: roster::Roster = read(&source.file)?;
@@ -196,7 +236,7 @@ impl Checked<'_> {
         &self.assets.units
     }
     pub fn check(&self) -> Result<()> {
-        self.assets.study.check()
+        self.assets.check()
     }
 }
 
@@ -214,7 +254,7 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
     let units = &assets.units;
     r.check(&proof, &units.source)?;
     r.recording_check(
-        assets.study.home,
+        assets.home,
         &units.source,
         practice.as_deref(),
         &proof.actors,
@@ -356,13 +396,13 @@ pub fn prepare(
     source: &Path,
     out: &Path,
     practice: Option<&Path>,
-    prepared: Option<install::Generation>,
+    labels: LabelOptions,
 ) -> Result<()> {
     ensure!(
         !out.exists() && !out.is_symlink(),
         "Choose an unused review folder"
     );
-    let assets = Assets::open(home, prepared)?;
+    let assets = Assets::open(home, labels)?;
     let scene = reconstruct(&assets, &source.join("frame.json"), practice)?;
     let parent = out
         .parent()
@@ -395,6 +435,7 @@ pub fn prepare(
     let mut summary = json!({
         "status": study.color_review(scene.visibility_schema).status(),
         "selection": out.join("client.json"),
+        "saved_labels": assets.saved_labels(),
         "sha256": sha(&file)?,
         "actors": study.actors,
         "visible_targets": study.objects.len(),
@@ -404,7 +445,7 @@ pub fn prepare(
     if let Some(patches) = &study.color_patches {
         summary["color_patches"] = json!(patches);
     }
-    assets.study.check()?;
+    assets.check()?;
     fs::rename(path, out)?;
     println!("{summary}");
     Ok(())
@@ -546,9 +587,9 @@ fn approved(assets: &Assets<'_>, path: &Path, only: Option<&str>) -> Result<Appr
 }
 pub(crate) fn verify(path: &Path, sample: &Sample) -> Result<()> {
     let home = crate::home()?;
-    let assets = Assets::open(&home, None)?;
+    let assets = Assets::open(&home, LabelOptions::default())?;
     let checked = approved(&assets, path, Some(&sample.hash))?;
-    assets.study.check()?;
+    assets.check()?;
     ensure!(
         checked.samples.as_slice() == std::slice::from_ref(sample),
         "Client sample differs from original selection"
@@ -561,14 +602,14 @@ pub fn export(
     review: &Path,
     out: &Path,
     preview: bool,
-    prepared: Option<install::Generation>,
+    labels: LabelOptions,
 ) -> Result<()> {
     ensure!(
         !out.exists() && !out.is_symlink(),
         "Choose a new paired dataset folder"
     );
     let digest = sha(review)?;
-    let assets = Assets::open(home, prepared)?;
+    let assets = Assets::open(home, labels)?;
     let Approved {
         samples,
         preview: names,
@@ -581,7 +622,7 @@ pub fn export(
         .filter(|v| visibility.values().all(|version| version == *v));
     let evidence = json!({"schema":1,"evidence":"client_mask","visibility_schema":common,
         "visibility_by_input":visibility,
-        "clock_receipts":0,"game":assets.study.source, "notes":"Client replay measurements. Visual review at both sizes. No game-window capture."});
+        "clock_receipts":0,"saved_labels":assets.saved_labels(),"game":assets.units.source, "notes":"Client replay measurements. Visual review at both sizes. No game-window capture."});
     let checked = Checked {
         assets,
         samples,

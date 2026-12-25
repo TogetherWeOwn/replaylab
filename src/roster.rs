@@ -1,6 +1,10 @@
 use crate::*;
 use anyhow::Context;
 use std::collections::{BTreeMap as Map, BTreeSet};
+
+pub(crate) const HERO_NAMES: &str =
+    "resource/localization/citadel_gc_hero_names/citadel_gc_hero_names_english.txt";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Roster {
     pub build: u64,
@@ -112,9 +116,7 @@ impl Roster {
     }
     pub(crate) fn from_cache(game: &Path, src: &install::Source, dir: &Path) -> Result<Self> {
         let raw = fs::read_to_string(dir.join("heroes.vdata"))?;
-        let local = fs::read_to_string(game.join(
-            "resource/localization/citadel_gc_hero_names/citadel_gc_hero_names_english.txt",
-        ))?;
+        let local = fs::read_to_string(game.join(HERO_NAMES))?;
         let published = released(&raw)?;
         let mut names = Map::new();
         for (id, hero) in published {
