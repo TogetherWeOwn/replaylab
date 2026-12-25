@@ -356,7 +356,7 @@ mod tests {
             }
         }
         for y in 45..55 {
-            for x in 123..129 {
+            for x in 123..if y == 54 { 126 } else { 129 } {
                 photo[(x, y)] = Rgba([80, 20, 0, 255]);
             }
         }
@@ -391,12 +391,18 @@ mod tests {
             let mut ids = base.clone();
             let parts = restore(temp.path(), &proof, &photo, &mut ids)?;
             assert_eq!(parts.len(), 1);
-            assert_eq!(parts[0].added_pixels, 60);
+            assert_eq!(parts[0].added_pixels, 57);
             Ok(ids)
         };
         let merged = run(&record, &opaque)?;
         assert_eq!(dataset::bounds(&merged)[&42].0, [120, 45, 132, 90]);
         assert_eq!(merged[(122, 45)][0], 0);
+        let mut sliver = Mask::new(640, 360);
+        sliver[(124, 55)] = Luma([42]);
+        assert!(run(&record, &sliver).unwrap_err().is::<UnusableView>());
+        let mut wrong_count = record.clone();
+        wrong_count["color_patches"][0]["pixels"] = json!(53);
+        assert!(!run(&wrong_count, &sliver).unwrap_err().is::<UnusableView>());
         let mut other = opaque.clone();
         other[(124, 55)] = Luma([54]);
         assert!(run(&record, &other).is_err());
@@ -404,7 +410,7 @@ mod tests {
         for x in 122..130 {
             detached[(x, 55)] = Luma([0]);
         }
-        assert!(run(&record, &detached).is_err());
+        assert!(!run(&record, &detached).unwrap_err().is::<UnusableView>());
         for (pointer, value) in [
             ("/actors/0/token", json!(77)),
             ("/color_patches/0/pixels", json!(53)),
@@ -418,6 +424,7 @@ mod tests {
         let stride = colors.len() / 6;
         colors.copy_within(0..stride, stride * 4);
         fs::write(path, &colors)?;
+        assert!(!run(&record, &sliver).unwrap_err().is::<UnusableView>());
         assert!(run(&record, &opaque).is_err());
         record["glass"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(&colors)));
         assert!(run(&record, &opaque).is_err());
