@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "fight_review.rs"]
 pub(crate) mod review;
+#[path = "study_part.rs"]
+mod study_part;
+pub(crate) use study_part::StudyPart;
 
 impl Handle {
     fn resolve<'a>(&self, f: &'a Frame) -> Option<&'a Actor> {
@@ -594,6 +597,7 @@ pub(crate) enum StudyMode {
     Offline {
         per_zone: u8,
         encounters: Encounters,
+        study_part: Option<StudyPart>,
     },
 }
 
@@ -638,9 +642,13 @@ pub(crate) fn study(
     let inputs = install::Study::open(home, prepared)?;
     let build = &inputs.source;
     let recording = replay::Recording::open(home, mid, build.client)?;
-    let encounters = match mode {
-        StudyMode::Offline { encounters, .. } => encounters,
-        StudyMode::Standard { .. } => Encounters::Neutrals,
+    let (encounters, study_part) = match mode {
+        StudyMode::Offline {
+            encounters,
+            study_part,
+            ..
+        } => (encounters, study_part),
+        StudyMode::Standard { .. } => (Encounters::Neutrals, None),
     };
     let (pairs, catalog) = combat::exchanges(encounters, &recording, inputs.catalog()?)?;
     inputs
@@ -657,7 +665,7 @@ pub(crate) fn study(
     );
     let area = frame.viewport();
     let mut holds = motion::Unsupported::new();
-    let (eligible, views, alignment) = {
+    let (eligible, mut views, alignment) = {
         let temp = tempfile::tempdir_in(parent)?;
         let src = temp.path().join("input");
         let unsupported = replay::index_study(
@@ -704,6 +712,10 @@ pub(crate) fn study(
         }
         (windows.len(), views, alignment)
     };
+    if let Some(part) = study_part {
+        let selected = part.select(views.iter().map(|view| view.camera.tick))?;
+        views.retain(|view| selected.contains(&view.camera.tick));
+    }
     let (schema, selection) = match clock {
         Clock::Fixed(_) => (1, None),
         Clock::Aligned(Participants::Pair) => (2, None),
@@ -765,6 +777,9 @@ pub(crate) fn study(
         }
         if offline {
             summary["schema"] = json!(6);
+            if let Some(part) = study_part {
+                summary["study_part"] = json!(part);
+            }
             if encounters != Encounters::Neutrals {
                 summary["encounters"] = json!(encounters);
             }
