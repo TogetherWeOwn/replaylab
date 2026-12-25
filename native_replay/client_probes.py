@@ -9,10 +9,12 @@ from client_demo import WARMUP
 from client_depth import read_depth
 from client_instances import cast, measurement_layout, show
 from client_plan import read_document
+from practice_config import GLOW_SETTINGS
 
 STRIDE = 8
 FIRST = WARMUP + 4 * STRIDE
 SCHEMA = 4
+NO_GLOW_SCHEMA = 5
 
 
 def omissions(count):
@@ -35,8 +37,9 @@ def delta(a, b):
 
 
 class Measurements:
-    def __init__(self, game, destination):
+    def __init__(self, game, destination, check_display=None):
         self.layout = measurement_layout(game)
+        self.check_display = check_display
         self.directory = destination / "depth"
         self.directory.mkdir()
         self.plan = []
@@ -59,6 +62,8 @@ class Measurements:
         require(not self.hidden, "Unrestored render components")
         if not self.sampled(step):
             return
+        if self.check_display:
+            self.check_display()
         actors = cast(p)
         if step == FIRST:
             self.inventory = actors
@@ -83,6 +88,8 @@ class Measurements:
             "Probe identity changed",
         )
         raw = read_depth(p.runtime)
+        if self.check_display:
+            self.check_display()
         if step == FIRST:
             self.primary = frame
             self.depth = raw
@@ -114,7 +121,7 @@ class Measurements:
             self.primary and not self.hidden and len(self.plan) == len(self.passes),
             "Visibility measurements unavailable",
         )
-        return {
+        record = {
             "schema": SCHEMA,
             "actors": list(map(asdict, self.inventory)),
             "passes": self.passes,
@@ -122,19 +129,35 @@ class Measurements:
                 width, self.colors, self.depth_delta, [a.entity for a in self.enabled]
             ),
         }
+        if self.check_display:
+            self.check_display()
+            record.update(
+                schema=NO_GLOW_SCHEMA, display=dict.fromkeys(GLOW_SETTINGS, True)
+            )
+        return record
 
 
-def verify_probe(directory, receipt):
+def verify_probe(directory, receipt, *, no_glow=False):
     proof = directory / "visibility.json"
     require(receipt["visibility_sha256"] == sha(proof), "Changed depth evidence")
     record = read_document(proof)
     actors = record["actors"]
     require(
-        record["schema"] == SCHEMA
+        record["schema"] == (NO_GLOW_SCHEMA if no_glow else SCHEMA)
         and 0 < len(actors) <= 1024
         and all(type(a["drawable"]) is bool for a in actors),
         "Unexpected client inventory",
     )
+    if no_glow:
+        display = record.get("display")
+        require(
+            isinstance(display, dict)
+            and display.keys() == set(GLOW_SETTINGS)
+            and all(value is True for value in display.values()),
+            "Missing or inconsistent spectator display settings",
+        )
+    else:
+        require("display" not in record, "Unexpected replay display settings")
     require(isinstance(record.get("color_patches"), list), "Missing color check")
     active = sum(a["drawable"] for a in actors)
     plan = list(omissions(active))

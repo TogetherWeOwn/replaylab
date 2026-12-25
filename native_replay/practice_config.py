@@ -2,6 +2,7 @@
 
 import ctypes as C
 import hashlib
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from engine_host import F, I, P, S, require
@@ -55,19 +56,15 @@ def practice_options(game: Path):
     return options
 
 
-class PracticeSettings:
-    def __init__(self, rt, settings):
-        self.cv = ptr(rt.modules.server.convars)
+class _Variables:
+    def __init__(self, rt):
         self.tier = rt.modules["tier0"]._handle
+        self.cv = ptr(self.tier + 0x3A1768)
         require(
-            self.cv
-            and ptr(self.cv) == self.tier + 0x313208
-            and ptr(self.tier + 0x3A1768) == self.cv,
+            self.cv and ptr(self.cv) == self.tier + 0x313208,
             "Unexpected variable service",
         )
-        self.values = {}
         self.refs = {}
-        self.apply(settings)
 
     def lookup(self, name):
         ref = C.c_uint64(0xFFFFFFFF)
@@ -94,15 +91,56 @@ class PracticeSettings:
         require(kind in (0, 5, 9), "Unexpected setting type")
         return {0: C.c_bool, 5: I, 9: C.c_float}[kind].from_address(ref[1] + 0x58).value
 
+    def set_value(self, name, value):
+        F(None, P, I, S)(self.tier + 0x210470)(
+            C.addressof(self.refs[name]), 0, str(value).encode("ascii")
+        )
+
+
+GLOW_SETTINGS = ("citadel_player_glow_disabled", "citadel_trooper_glow_disabled")
+
+
+@contextmanager
+def without_spectator_glow(rt):
+    variables = _Variables(rt)
+
+    def check():
+        for name in GLOW_SETTINGS:
+            require(variables.current(name) is True, "Replay glow changed: " + name)
+
+    def restore(name):
+        variables.set_value(name, 0)
+        require(variables.current(name) is False, "Could not restore " + name)
+
+    with ExitStack() as cleanup:
+        for name in GLOW_SETTINGS:
+            variables.refs[name] = variables.lookup(name)
+            value = variables.current(name)
+            require(type(value) is bool, "Expected a replay display switch: " + name)
+            if not value:
+                cleanup.callback(restore, name)
+                variables.set_value(name, 1)
+        check()
+        yield check
+        check()
+
+
+class PracticeSettings(_Variables):
+    def __init__(self, rt, settings):
+        super().__init__(rt)
+        require(
+            ptr(rt.modules.server.convars) == self.cv, "Unexpected server variables"
+        )
+        self.values = {}
+        self.apply(settings)
+
     def apply(self, settings):
         self.values.update(settings)
         for name, value in settings.items():
             ref = self.lookup(name)
             self.refs[name] = ref
             if ref and self.current(name) != value:
-                F(None, P, I, S)(self.tier + 0x210470)(
-                    C.addressof(ref), 0, str(value).encode("ascii")
-                )
+                self.set_value(name, value)
         self.verify()
 
     def verify(self):

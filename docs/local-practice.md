@@ -41,6 +41,20 @@ The client opens a private byte-identical copy through the [same playback path](
 
 `frame.png` contains the client output. `frame.json` includes the server comparison tick, camera, entity digest, four clocks, two subject positions, warnings and file hashes. A matching position does not guarantee visibility. Spectator outlines can show a hidden player. For [label review](client-dataset.md), inspect the measured image at both training sizes. Reject frames with visible wall silhouettes or unexplained objects. Never use a failed or blank capture as an empty example.
 
+## Turn off spectator glow for a measured practice view
+
+The replay viewer can show a player through a solid wall. On practice build 6961 (Steam 27669078), add `--no-spectator-glow` to a measured render to turn off player and trooper glow in the replay client. The default keeps the viewer's settings. The switch also works with `--tick` and `--also-view`.
+
+```powershell
+$out = Join-Path $env:LOCALAPPDATA 'practice-without-glow'
+python -I -B .\native_replay\practice.py render --game $game --match $match --pick 1 --width 1280 --measure --no-spectator-glow --output $out
+if ($LASTEXITCODE) { throw 'No verified measurement' }
+& .\target\release\replaylab.exe client-review $out "$out-review" --practice $match
+if ($LASTEXITCODE) { throw 'No review candidate' }
+```
+
+The worker sets the two switches after the replay loads because loading a map can reset them. It checks both before and after each sampled draw, then restores the settings it changed when it leaves the replay. If either switch fails, the worker withholds the capture. The game files and source recording stay unchanged. Review [color effects and visibility](client-dataset.md#check-for-spectator-highlights) as usual.
+
 ## Measure several cameras at one tick
 
 Add `--also-view A B X Y Z PITCH YAW` once for each extra camera. Use `--measure`. All views share the same practice recording, tick, and image size. Read the player entity numbers from your audit. Replace the sample positions and angles with values for your recording.
