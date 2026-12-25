@@ -429,6 +429,41 @@ mod tests {
     use super::*;
     use clap::Parser;
     #[test]
+    fn client_batch_requires_one_input_and_locks_options_on_resume() {
+        let parse = |args: &str| {
+            crate::Args::try_parse_from(
+                ["replaylab", "client-batch", "out"]
+                    .into_iter()
+                    .chain(args.split_whitespace()),
+            )
+        };
+        for args in [
+            "--matches 45,46 --no-spectator-glow",
+            "--download 1 --max-lookups 2 --limit 3 --encounters neutrals",
+            "--plan one --plan two --limit 1",
+            "--plan one --views 0,10",
+            "--resume",
+        ] {
+            assert!(parse(args).is_ok(), "{args}");
+        }
+        for args in [
+            "",
+            "--matches 45 --download 1",
+            "--resume --download 2",
+            "--resume --no-spectator-glow",
+            "--resume --limit 3",
+            "--resume --views 0",
+            "--plan one --limit 0",
+            "--plan one --views 0,1 --limit 2",
+            "--plan one --confirm",
+            "--matches 45 --views 0",
+            "--plan one --hero 25",
+        ] {
+            assert!(parse(args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
     fn only_a_fresh_download_can_contact_the_recording_service() {
         let parse = |args: &[&str]| {
             crate::Args::try_parse_from(
