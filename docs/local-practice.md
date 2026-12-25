@@ -59,3 +59,20 @@ The example returns to the first camera to check repeatability. ReplayLab advanc
 Open `view-000`, `view-001`, and `view-002` under the output folder. Each has a separate frame and depth evidence. ReplayLab publishes the folder only after all views pass. A repeated pose must reproduce the complete visibility file, including the actor list and depth hashes. Lighting may vary. A single view without `--also-view` keeps the original folder layout.
 
 Run [client-review](client-dataset.md) on each distinct view. Leave the repeat out of training. A successful capture can still fail review for a conflicting pixel or a spectator outline.
+
+## Let ReplayLab choose a moment and camera
+
+Use `--pick 1` in place of `--tick` for the first suggestion. Use a new folder for each rank. You can try another rank if an object blocks the camera or the client rejects the capture.
+
+```powershell
+$rank = 2
+$out = Join-Path $env:LOCALAPPDATA "practice-pick-$rank"
+python -I -B .\native_replay\practice.py render --game $game --match $match --pick $rank --width 1280 --measure --output $out
+if ($LASTEXITCODE) { throw 'No verified capture' }
+& .\target\release\replaylab.exe client-review $out "$out-review" --practice $match
+if ($LASTEXITCODE) { throw 'No review candidate' }
+```
+
+ReplayLab samples the recorded player positions four times per second. It looks for two living players near the same height and prefers opponents, new heroes and different seconds. It tries camera positions above places those players recently crossed. If neither trail gives enough separation, it tries a side view. Each suggestion uses a distinct tick. The ranking is deterministic for the same recording and selector version.
+
+The audit records player positions. A pillar can still hide a player, and other actors can enter the frame. Review the [two training sizes](client-dataset.md#decide-at-training-size) before selecting any image. A failed view never counts as a negative example. The rank starts at one and must exist in the recording. Keep `--players`, `--camera` and `--also-view` for manual renders with `--tick`.

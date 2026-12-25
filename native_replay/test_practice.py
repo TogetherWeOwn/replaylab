@@ -285,6 +285,7 @@ class PracticeTests(unittest.TestCase):
             row["players"][5]["serial"] += row["tick"]
         self.assertEqual(select_views(self.source, 3), [])
         for row in self.rows:
+            row["players"][5]["serial"] -= row["tick"]
             row["players"][5]["alive"] = False
         self.assertEqual(select_views(self.source, 3), [])
 
