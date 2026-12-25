@@ -117,7 +117,7 @@ class Evidence(unittest.TestCase):
                 }
             )
 
-    def verify(self, checks=500, schema=2):
+    def verify(self, checks=198, schema=2):
         proof = self.directory / "visibility.json"
         proof.write_text(
             json.dumps(
@@ -140,10 +140,11 @@ class Evidence(unittest.TestCase):
 
     def test_primary_draw_waits_for_client_and_requires_the_entire_interval(self):
         self.assertEqual(self.rows[0]["step"], 40)
-        minimum = 4 + 2 * (1 + self.rows[-1]["step"])
-        self.verify(minimum)
+        self.verify()
         with self.assertRaises(ValueError):
-            self.verify(minimum - 1)
+            self.verify(197)
+        with self.assertRaises(ValueError):
+            self.verify(199)
         with self.assertRaises(ValueError):
             self.verify(schema=1)
         for row in self.rows:

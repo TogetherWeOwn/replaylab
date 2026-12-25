@@ -257,7 +257,7 @@ mod tests {
         assert!(restore(dir.path(), &passes, &[181, 205], 3, 1).is_err());
         passes[2].removed = vec![1];
         passes[1].step += 1;
-        assert!(check_timeline(1, &passes, 500).is_err());
+        assert!(check_timeline(1, &passes, 150).is_err());
         passes[1].step -= 1;
         let p = dir.path().join("3.z");
         let mut z = fs::read(&p)?;
@@ -275,17 +275,19 @@ mod tests {
         let mut passes = fixture(dir.path(), None)?;
         check_timeline(1, &passes, 150)?;
         assert!(check_timeline(1, &passes, 149).is_err());
-        assert!(check_timeline(2, &passes, 500).is_err());
+        assert!(check_timeline(1, &passes, 151).is_err());
+        assert!(check_timeline(2, &passes, 198).is_err());
         for p in &mut passes {
             p.step += 24;
         }
         check_timeline(2, &passes, 198)?;
         assert!(check_timeline(2, &passes, 197).is_err());
-        assert!(check_timeline(1, &passes, 500).is_err());
-        assert!(check_timeline(3, &passes, 500).is_err());
-        assert!(check_timeline(2, &[], 500).is_err());
+        assert!(check_timeline(2, &passes, 199).is_err());
+        assert!(check_timeline(1, &passes, 150).is_err());
+        assert!(check_timeline(3, &passes, 198).is_err());
+        assert!(check_timeline(2, &[], 198).is_err());
         passes[2].step += 1;
-        assert!(check_timeline(2, &passes, 500).is_err());
+        assert!(check_timeline(2, &passes, 198).is_err());
         Ok(())
     }
 
