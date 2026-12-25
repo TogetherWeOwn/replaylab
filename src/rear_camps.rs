@@ -1,10 +1,11 @@
 use super::{Recording, flag, integer, origin, time, uint};
-use crate::client_receipt::Actor;
+use crate::{client_receipt::Actor, install::sha};
 use anyhow::{Context as _, Result, ensure};
 use source2_demo::prelude::*;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
+use std::path::PathBuf;
 
 const LEAD: u32 = 8;
 
@@ -194,8 +195,13 @@ impl Observer for History {
     }
 }
 
+pub(crate) enum Demo<'a> {
+    Public(Recording),
+    Practice { path: PathBuf, digest: &'a str },
+}
+
 pub(crate) fn verify(
-    rec: &Recording,
+    demo: Demo<'_>,
     actors: &[Actor],
     camera: [f64; 7],
     tick: u32,
@@ -207,7 +213,11 @@ pub(crate) fn verify(
         .map(|a| Camp::new(a, camera))
         .collect::<Result<Vec<_>>>()?;
     let lead = if camps.is_empty() { 0 } else { LEAD };
-    let mut parser = Parser::from_reader(BufReader::new(File::open(&rec.path)?))?;
+    let (path, expected_build) = match &demo {
+        Demo::Public(rec) => (&rec.path, rec.client()),
+        Demo::Practice { path, .. } => (path, 0),
+    };
+    let mut parser = Parser::from_reader(BufReader::new(File::open(path)?))?;
     let history = parser.add_observer(History {
         actors: actors.to_vec(),
         camps,
@@ -221,10 +231,19 @@ pub(crate) fn verify(
     }))
     .map_err(|_| anyhow::anyhow!("Unrecognized actor replay encoding"))??;
     ensure!(
-        parser.context().game_build() == rec.client() && history.borrow().checked == lead + 1,
+        parser.context().game_build() == expected_build && history.borrow().checked == lead + 1,
         "Incomplete recorded actor history"
     );
-    rec.check()
+    match demo {
+        Demo::Public(rec) => rec.check(),
+        Demo::Practice { path, digest } => {
+            ensure!(
+                sha(&path)? == digest,
+                "Practice recording changed during replay study"
+            );
+            Ok(())
+        }
+    }
 }
 
 #[test]

@@ -42,7 +42,9 @@ A pixel may move farther away when the visible actor disappears. It must change 
 
 `visibility.json` lists actors and omissions. `depth\0.z` holds compressed little-endian D24S8 words. Each later file contains the compressed bytewise XOR with the first sample. Playback and review check the file and unpacked data hashes. The Rust reader derives ownership from the low 24 bits. Boxes use the outermost owned pixels with exclusive right and bottom edges. A shadow, effect, translucent layer or an actor without a depth-writing component may be visible in color alone. A complete depth partition cannot guarantee the entire visible scene has labels.
 
-For public matches, review and export compare the complete player and NPC list with the original recording at the capture tick. Each actor must match its entity number, serial, class, team and hero or NPC ID. This also distinguishes weak and normal Specimens that use the same model. A missing actor, a different ID or a mismatched replay clock stops the check. The client still supplies the visible positions and pixels.
+Review and export compare every player and NPC with the original recording at the capture tick, including actors outside the frame. The entity number, serial, class, team and hero or NPC ID must agree. A missing actor, a different ID or a mismatched replay clock stops the check. The client still supplies the visible positions and pixels.
+
+Keep the complete practice folder. ReplayLab reads `practice.dem` to check the actors, `match.json` to verify the build and `audit.json` to check the positions of all 12 players. This catches a ranged trooper mislabeled as a medic even when the 12 players match. A public match uses the original recording in the library. Re-exporting an older selection repeats these checks.
 
 ## Check for spectator highlights
 
