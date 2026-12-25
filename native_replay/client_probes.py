@@ -17,6 +17,7 @@ PUBLIC_FIRST = WARMUP + 8 * STRIDE
 SCHEMA = 4
 NO_GLOW_SCHEMA = 5
 PUBLIC_SCHEMA = 7
+PUBLIC_NO_GLOW_SCHEMA = 8
 
 
 def omissions(count):
@@ -140,7 +141,9 @@ class Measurements:
         if build == client_glass.BUILD:
             client_glass.save(self.directory.parent, record, width, self.colors)
         if self.public_camera is not None:
-            record["schema"] = PUBLIC_SCHEMA
+            record["schema"] = (
+                PUBLIC_NO_GLOW_SCHEMA if self.check_display else PUBLIC_SCHEMA
+            )
         return record
 
 
@@ -154,11 +157,10 @@ def verify_probe(directory, receipt, *, no_glow=False):
     if "glass" in record:
         schema = client_glass.SCHEMA
     start_step = FIRST
-    if rear or record["schema"] == PUBLIC_SCHEMA:
+    if rear or record["schema"] in (PUBLIC_SCHEMA, PUBLIC_NO_GLOW_SCHEMA):
         source = receipt.get("source", {})
         require(
-            not no_glow
-            and source.get("match") is not None
+            source.get("match") is not None
             and source["version"] == 6961
             and source["build"] == 27669078
             and source["original"] == source["recording"]
@@ -175,7 +177,7 @@ def verify_probe(directory, receipt, *, no_glow=False):
             ),
             "Unverified public recording or off-camera group",
         )
-        schema = PUBLIC_SCHEMA
+        schema = PUBLIC_NO_GLOW_SCHEMA if no_glow else PUBLIC_SCHEMA
         start_step = PUBLIC_FIRST
     require(
         record["schema"] == schema

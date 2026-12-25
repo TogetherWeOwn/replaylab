@@ -63,7 +63,7 @@ impl Proof {
     fn check_color_patches(&self, width: u32, height: u32) -> Result<()> {
         ensure!(
             match &self.glass {
-                Some(clips) => matches!(self.schema, 6 | 7) && !clips.is_empty(),
+                Some(clips) => matches!(self.schema, 6..=8) && !clips.is_empty(),
                 None => self.schema != 6,
             },
             "Glass evidence does not match the visibility version"
@@ -71,7 +71,7 @@ impl Proof {
         let patches = match (self.schema, &self.color_patches, &self.display) {
             (1 | 2, None, None) => return Ok(()),
             (3 | 4 | 6 | 7, Some(patches), None) => patches,
-            (5 | 6, Some(patches), Some(display))
+            (5 | 6 | 8, Some(patches), Some(display))
                 if display.citadel_player_glow_disabled
                     && display.citadel_trooper_glow_disabled =>
             {
@@ -349,11 +349,12 @@ impl Receipt {
             .actors
             .iter()
             .any(|a| !a.drawable && a.model.is_some());
+        let public = matches!(proof.schema, 7 | 8);
         ensure!(
-            (!rear || proof.schema == 7) && (proof.schema != 7 || s.match_id.is_some()),
+            (!rear || public) && (!public || s.match_id.is_some()),
             "Off-camera evidence requires a measured public recording"
         );
-        if proof.glass.is_some() || proof.schema == 7 {
+        if proof.glass.is_some() || public {
             ensure!(
                 s.version == 6961 && s.build == 27669078,
                 "Unverified client build for extended visibility evidence"
@@ -361,8 +362,10 @@ impl Receipt {
         }
         if proof.display.is_some() {
             ensure!(
-                s.match_id.is_none() && s.version == 6961 && s.build == 27669078,
-                "The spectator display check requires a verified 6961 practice recording"
+                s.match_id.is_some() == (proof.schema == 8)
+                    && s.version == 6961
+                    && s.build == 27669078,
+                "The spectator display check requires a matching 6961 recording"
             );
         }
         ensure!(
@@ -747,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn practice_display_checks_do_not_relax_legacy_color_evidence() -> Result<()> {
+    fn spectator_display_checks_do_not_relax_legacy_color_evidence() -> Result<()> {
         let display = json!({
             "citadel_player_glow_disabled":true,"citadel_trooper_glow_disabled":true
         });
@@ -758,6 +761,10 @@ mod tests {
             proof.check_color_patches(1280, 720)
         };
         check(&input)?;
+        input["schema"] = json!(8);
+        check(&input)?;
+        input["schema"] = json!(7);
+        assert!(check(&input).is_err());
         input["schema"] = json!(4);
         assert!(check(&input).is_err());
         input["display"] = Value::Null;
@@ -773,9 +780,15 @@ mod tests {
         ] {
             input["display"] = bad;
             assert!(check(&input).is_err());
+            input["schema"] = json!(8);
+            assert!(check(&input).is_err());
+            input["schema"] = json!(5);
         }
         input.as_object_mut().unwrap().remove("display");
         assert!(check(&input).is_err());
+        input["schema"] = json!(8);
+        assert!(check(&input).is_err());
+        input["schema"] = json!(5);
         input["display"] = display;
         input.as_object_mut().unwrap().remove("color_patches");
         assert!(check(&input).is_err());

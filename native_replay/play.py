@@ -147,7 +147,19 @@ def capture_worker(options, practice=None):
         pending = []
         held = None
         inventory = None
-        no_glow = practice is not None and options.no_spectator_glow
+        public = (
+            practice is None
+            and shot.version == 6961
+            and shot.build == 27669078
+            and shot.original == shot.recording
+            and options.rewrite is None
+        )
+        no_glow = options.no_spectator_glow
+        if no_glow:
+            require(
+                options.measure and (practice is not None or public),
+                "--no-spectator-glow requires --measure and an original 6961 recording",
+            )
         with (
             open_client(game, width, height) as rt,
             observe_renderer(rt.modules["tier0"]) as (critical, warnings, missing),
@@ -165,12 +177,6 @@ def capture_worker(options, practice=None):
                 if options.measure:
                     from client_probes import Measurements
 
-                    public = (
-                        practice is None
-                        and view.version == 6961
-                        and view.build == 27669078
-                        and view.original == view.recording
-                    )
                     probes = Measurements(
                         game,
                         folder,
@@ -330,9 +336,7 @@ def verify_result(output, options, practice=None, requested=None):
     if options.measure:
         from client_probes import verify_probe
 
-        proof = verify_probe(
-            output, receipt, no_glow=practice is not None and options.no_spectator_glow
-        )
+        proof = verify_probe(output, receipt, no_glow=options.no_spectator_glow)
         receipt["color_patches"] = proof["color_patches"]
         expected.update(f"glass-{row['entity']}.rgba" for row in proof.get("glass", []))
         expected.update({"visibility.json", "depth"})
@@ -413,6 +417,12 @@ def run(options):
     ]
     if options.measure:
         args.append("--measure")
+    if options.no_spectator_glow:
+        require(
+            options.measure and options.rewrite is None,
+            "--no-spectator-glow requires --measure and an original recording",
+        )
+        args.append("--no-spectator-glow")
     if options.rewrite:
         args += ["--rewrite", options.rewrite]
     report = publish(
@@ -464,6 +474,11 @@ def main():
         "--measure",
         action="store_true",
         help="Save separate scene-depth checks for client label review",
+    )
+    parser.add_argument(
+        "--no-spectator-glow",
+        action="store_true",
+        help="Disable replay player and trooper highlights for a measured original 6961 recording",
     )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()

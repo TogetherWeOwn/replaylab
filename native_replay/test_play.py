@@ -140,6 +140,7 @@ class PlaybackTests(unittest.TestCase):
             view=0,
             width=640,
             measure=False,
+            no_spectator_glow=False,
             plan=plan,
             demo=demo,
             game=game,
@@ -267,6 +268,27 @@ class PlaybackTests(unittest.TestCase):
                 run(o)
             self.assertEqual((o.output / "note").read_bytes(), b"keep")
             worker.assert_called_once()
+
+    def test_public_glow_switch_requires_measuring_the_original_in_the_worker(self):
+        opts = self.options
+        opts.no_spectator_glow = True
+        with patch(
+            "play.publish", side_effect=ValueError("checked request")
+        ) as publish:
+            with self.assertRaisesRegex(ValueError, "--measure"):
+                run(opts)
+            opts.measure = True
+            opts.rewrite = opts.plan / "rewrite.json"
+            with self.assertRaisesRegex(ValueError, "original"):
+                run(opts)
+            publish.assert_not_called()
+            opts.rewrite = None
+            with self.assertRaisesRegex(ValueError, "checked request"):
+                run(opts)
+            args = publish.call_args.args[2]
+            self.assertIn("--measure", args)
+            self.assertIn("--no-spectator-glow", args)
+            self.assertIn("--worker", args)
 
     def test_lossless_rows_preserve_channel_order_and_reject_clear_frames(self):
         image = self.options.plan / "a.png"

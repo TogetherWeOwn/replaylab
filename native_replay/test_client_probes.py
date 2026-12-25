@@ -219,6 +219,35 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify(schema=7, checks=262, source=source)
 
+    def test_public_controls_must_match_the_mode_and_the_measured_schedule(self):
+        display = {
+            "citadel_player_glow_disabled": True,
+            "citadel_trooper_glow_disabled": True,
+        }
+        source = {
+            "match": 123,
+            "version": 6961,
+            "build": 27669078,
+            "original": "a",
+            "recording": "a",
+        }
+        controls = {"display": display, "no_glow": True, "source": source, "schema": 8}
+        with self.assertRaises(ValueError):
+            self.verify(**controls)
+        for sample in self.rows:
+            sample["step"] += 32
+        self.verify(**controls, checks=262)
+        for change in [
+            {"display": None},
+            {"display": display | {"citadel_trooper_glow_disabled": False}},
+            {"schema": 7},
+            {"schema": 5},
+            {"source": source | {"match": None}},
+            {"no_glow": False},
+        ]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.verify(**(controls | change), checks=262)
+
     def test_spectator_glow_requires_both_settings_and_the_requested_mode(self):
         display = {
             "citadel_player_glow_disabled": True,
