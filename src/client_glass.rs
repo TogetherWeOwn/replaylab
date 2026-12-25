@@ -1,9 +1,10 @@
 use crate::{
     client_depth::Mask,
+    client_pairs::UnusableView,
     client_receipt::{Actor, ColorPatch, Proof},
     dataset,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -90,7 +91,7 @@ fn follows(frames: &[&[u8]], omitted: &[bool], offset: usize) -> bool {
     included.saturating_sub(hidden) >= 12
 }
 
-fn measure(
+fn track(
     path: &Path,
     sample: &Clip,
     patch: &ColorPatch,
@@ -129,6 +130,11 @@ fn measure(
             }
         }
     }
+    Ok(tracked)
+}
+
+fn measure(tracked: Region, patch: &ColorPatch, ids: &Mask) -> Result<Region> {
+    let pad = ids.width() / 320;
     let minimum = (pad * pad) as usize;
     let [surface]: [Region; 1] = components(tracked, minimum)
         .try_into()
@@ -151,7 +157,7 @@ fn measure(
     }
     ensure!(contact.len() >= pad as usize, "Detached glass");
     let mut pixels = 0;
-    let mut bounds = [right, bottom, 0, 0];
+    let mut bounds = [ids.width(), ids.height(), 0, 0];
     for (x, y) in components(core, minimum).into_iter().flatten() {
         pixels += 1;
         bounds = [
@@ -203,21 +209,16 @@ pub(crate) fn restore(
         expected.len() == samples.len(),
         "Unmatched Specimen evidence"
     );
-    let opaque = dataset::bounds(ids);
-    let mut additions = Vec::new();
-    let mut pending = Vec::new();
+    let mut regions = Vec::with_capacity(samples.len());
     for (sample, (patch, ordinal)) in samples.iter().zip(expected) {
         let entity = patch.entity;
         ensure!(sample.entity == entity, "Mismatched glass actor");
-        let &(opaque_bbox, _) = opaque
-            .get(&entity)
-            .context("Glass lacks a visible Specimen")?;
         let omitted: Vec<_> = proof
             .passes
             .iter()
             .map(|p| p.removed.contains(&ordinal))
             .collect();
-        let surface = measure(
+        let tracked = track(
             &folder.join(format!("glass-{entity}.rgba")),
             sample,
             patch,
@@ -225,6 +226,18 @@ pub(crate) fn restore(
             photo,
             ids,
         )?;
+        regions.push((patch, tracked));
+    }
+
+    let opaque = dataset::bounds(ids);
+    let mut additions = Vec::new();
+    let mut pending = Vec::new();
+    for (patch, tracked) in regions {
+        let entity = patch.entity;
+        let &(opaque_bbox, _) = opaque.get(&entity).ok_or_else(|| {
+            UnusableView(format!("Specimen {entity} has color but no visible body"))
+        })?;
+        let surface = measure(tracked, patch, ids)?;
         let [left, top, right, bottom] = opaque_bbox;
         let [l, t, r, b] = patch.bbox;
         ensure!(
