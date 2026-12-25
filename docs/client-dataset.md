@@ -2,6 +2,8 @@
 
 Use one unmodified draw from the installed client as the image. Let the client demonstrate which actor supplied each visible depth sample. Inspect the two training views before selecting the frame. The export covers the supported heroes and small NPCs. It does not certify training quality or authorize a larger run.
 
+For several cameras from public recordings, use a [resumable client batch](client-batch.md). Each review folder uses the format below.
+
 ## Capture one frame
 
 Build the Windows command from this revision. Use the same game, match and prerequisites as [local practice](local-practice.md). The example assumes a newly recorded 24-second match and the default ReplayLab data directory. Each destination must be new.
