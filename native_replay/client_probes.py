@@ -7,7 +7,7 @@ from client_color import color_patches
 from client_demo import WARMUP
 from client_depth import read_depth
 from client_instances import cast, measurement_layout, rear_camp, show
-from client_plan import read_document
+from client_plan import extended_builds, read_document, supports_extended
 from engine_host import require, sha
 from practice_config import GLOW_SETTINGS
 
@@ -138,7 +138,7 @@ class Measurements:
             record.update(
                 schema=NO_GLOW_SCHEMA, display=dict.fromkeys(GLOW_SETTINGS, True)
             )
-        if build == client_glass.BUILD:
+        if build in extended_builds():
             client_glass.save(self.directory.parent, record, width, self.colors)
         if self.public_camera is not None:
             record["schema"] = (
@@ -161,8 +161,7 @@ def verify_probe(directory, receipt, *, no_glow=False):
         source = receipt.get("source", {})
         require(
             source.get("match") is not None
-            and source["version"] == 6961
-            and source["build"] == 27669078
+            and supports_extended(source["build"], source["version"])
             and source["original"] == source["recording"]
             and all(
                 rear_camp(

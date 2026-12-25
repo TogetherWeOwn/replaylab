@@ -249,6 +249,23 @@ def module_catalog():
     return core, common, catalog["variants"]
 
 
+def extended_builds():
+    _, _, variants = module_catalog()
+    return {
+        entry["build"]: entry["version"]
+        for variant in variants
+        if (entry := variant.get("extended_build")) is not None
+    }
+
+
+def supports_extended(build, version):
+    return (
+        type(build) is int
+        and type(version) is int
+        and extended_builds().get(build) == version
+    )
+
+
 def installed_variant(game):
     return {name: sha(module_path(game, name)) for name in TYPES}
 
@@ -320,7 +337,7 @@ def game_files(game: Path, *, practice=False):
     stamp = steam_build(game)
     profile = validate_game(game)
     _, common, variants = module_catalog()
-    layout = select_layout(variants, installed_variant(game))
+    layout = select_layout(variants, installed_variant(game), steam_build=stamp)
     files = {}
     for name in (*common, *TYPES):
         if name == "navsystem" and not practice:

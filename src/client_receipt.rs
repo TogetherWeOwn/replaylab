@@ -194,8 +194,15 @@ struct Profiles {
 #[derive(Deserialize)]
 struct Variant {
     hashes: BTreeMap<String, String>,
+    extended_build: Option<ExtendedBuild>,
     #[serde(default)]
     archived_profiles: BTreeSet<String>,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct ExtendedBuild {
+    version: u32,
+    build: u64,
 }
 #[derive(Deserialize)]
 struct Core {
@@ -239,7 +246,7 @@ fn warnings_complete(counts: &BTreeMap<String, usize>, missing: &[String]) -> bo
 
 const CATALOG: &[u8] = include_bytes!("../native_replay/client_modules.json");
 
-fn bindings(files: &BTreeMap<String, String>, profile: &str) -> Result<()> {
+fn bindings(files: &BTreeMap<String, String>, profile: &str) -> Result<Option<ExtendedBuild>> {
     let profiles: Profiles = serde_json::from_slice(CATALOG)?;
     let core: Core = serde_json::from_slice(include_bytes!("../native_replay/profile.json"))?;
     let mut matched = profiles.variants.into_iter().filter(|v| {
@@ -278,7 +285,7 @@ fn bindings(files: &BTreeMap<String, String>, profile: &str) -> Result<()> {
                 .all(|(name, val)| allowed.get(name) == Some(val)),
         "Unrecognized playback modules"
     );
-    Ok(())
+    Ok(variant.extended_build)
 }
 
 fn recorded_world(groups: &Value, match_id: Option<u32>) -> bool {
@@ -329,7 +336,13 @@ impl Receipt {
                 && matches!((self.width, self.height), (640, 360) | (1280, 720)),
             "Wrong client, resolution or recording"
         );
-        bindings(&self.loaded_modules, &self.client_profile)?;
+        let extended = bindings(&self.loaded_modules, &self.client_profile)?;
+        if let Some(expected) = extended {
+            ensure!(
+                expected.version == s.version && expected.build == s.build,
+                "Loaded libraries disagree with recording build"
+            );
+        }
         ensure!(
             warnings_complete(&self.warnings, &self.missing_resources),
             "Incomplete resource report"
@@ -354,18 +367,16 @@ impl Receipt {
             (!rear || public) && (!public || s.match_id.is_some()),
             "Off-camera evidence requires a measured public recording"
         );
-        if proof.glass.is_some() || public {
+        if proof.glass.is_some() || public || proof.display.is_some() {
             ensure!(
-                s.version == 6961 && s.build == 27669078,
+                extended.is_some(),
                 "Unverified client build for extended visibility evidence"
             );
         }
         if proof.display.is_some() {
             ensure!(
-                s.match_id.is_some() == (proof.schema == 8)
-                    && s.version == 6961
-                    && s.build == 27669078,
-                "The spectator display check requires a matching 6961 recording"
+                s.match_id.is_some() == (proof.schema == 8),
+                "The spectator display check requires a matching recording"
             );
         }
         ensure!(
@@ -855,7 +866,7 @@ mod tests {
             let mut ok = entry.hashes.clone();
             ok.extend(profiles.common.clone());
             ok.extend(core.modules.clone());
-            bindings(&ok, &current)?;
+            assert_eq!(bindings(&ok, &current)?, entry.extended_build);
             assert!(bindings(&ok, &"0".repeat(64)).is_err());
             for archive in profiles.variants.iter().flat_map(|v| &v.archived_profiles) {
                 assert!(valid_hash(archive));

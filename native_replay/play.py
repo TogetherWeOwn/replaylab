@@ -29,6 +29,7 @@ from client_plan import (
     read_document,
     shot_for,
     steam_build,
+    supports_extended,
     vector,
 )
 from engine_host import require, sha
@@ -149,8 +150,7 @@ def capture_worker(options, practice=None):
         inventory = None
         public = (
             practice is None
-            and shot.version == 6961
-            and shot.build == 27669078
+            and supports_extended(shot.build, shot.version)
             and shot.original == shot.recording
             and options.rewrite is None
         )
@@ -158,7 +158,7 @@ def capture_worker(options, practice=None):
         if no_glow:
             require(
                 options.measure and (practice is not None or public),
-                "--no-spectator-glow requires --measure and an original 6961 recording",
+                "--no-spectator-glow requires --measure and a supported original recording",
             )
         with (
             open_client(game, width, height) as rt,
@@ -478,7 +478,7 @@ def main():
     parser.add_argument(
         "--no-spectator-glow",
         action="store_true",
-        help="Disable replay player and trooper highlights for a measured original 6961 recording",
+        help="Disable replay player and trooper highlights for a measured original recording on a verified build",
     )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()

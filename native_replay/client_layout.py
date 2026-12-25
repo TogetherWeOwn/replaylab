@@ -136,8 +136,17 @@ def match_variant(variants, digests):
     return matches[0]
 
 
-def select_layout(variants, digests):
-    symbols = match_variant(variants, digests)["symbols"]
+def select_layout(variants, digests, *, steam_build=None):
+    variant = match_variant(variants, digests)
+    if steam_build is not None:
+        for entry in variants:
+            if "extended_build" in entry:
+                require(
+                    (entry is variant)
+                    == (entry["extended_build"]["build"] == steam_build),
+                    "Game libraries disagree with the Steam build",
+                )
+    symbols = variant["symbols"]
     require(set(symbols) == set(TYPES), "Incomplete client layout")
     return {name: addresses(kind, symbols[name]) for name, kind in TYPES.items()}
 
