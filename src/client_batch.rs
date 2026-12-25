@@ -68,6 +68,24 @@ struct Worker {
     game: PathBuf,
 }
 
+enum CaptureMode {
+    Open(Worker),
+    Finished,
+}
+
+impl CaptureMode {
+    fn open(out: &Path, game: &Path) -> Result<Self> {
+        for marker in ["summary.json", "review-template.json"] {
+            let path = out.join(marker);
+            ensure!(!path.is_symlink(), "Unexpected link in the batch");
+            if path.try_exists()? {
+                return Ok(Self::Finished);
+            }
+        }
+        Ok(Self::Open(Worker::new(game)?))
+    }
+}
+
 macro_rules! scripts {
     ($($name:literal),+ $(,)?) => {
         &[$(($name, include_bytes!(concat!("../native_replay/", $name)) as &[u8])),+]
@@ -236,13 +254,24 @@ impl Options {
         );
         let game = citadel.parent().context("Game root")?;
         super::check_client_output(out, game)?;
-        let worker = Worker::new(game)?;
+        let mode = CaptureMode::open(out, game)?;
         let mut matches = BTreeSet::new();
         let mut results = Vec::new();
         let mut counts = BTreeMap::<String, usize>::new();
         for entry in &input.recordings {
             let mid = entry.match_id;
             ensure!(mid > 0 && matches.insert(mid), "Repeated or zero match");
+            if matches!(mode, CaptureMode::Finished) {
+                let root = out.join(mid.to_string());
+                ensure!(
+                    root.is_dir(),
+                    "Missing previously captured view for match {mid}"
+                );
+                ensure!(
+                    entry.existing.is_some() || root.join("plan").is_dir(),
+                    "Missing camera plan for finished match {mid}"
+                );
+            }
             let job = entry.plan(home, out, input)?;
             let views = self.cameras(&job)?;
             persist(&job.root.join("cameras.json"), &views)?;
@@ -250,7 +279,7 @@ impl Options {
             for (index, camera) in views {
                 play.check(camera.tick)?;
                 let result = camera
-                    .process(home, &job, &worker, index, self.no_spectator_glow)
+                    .process(home, &job, &mode, index, self.no_spectator_glow)
                     .with_context(|| {
                         format!(
                             "Match {mid}, study view {index}. Resolve the error and use --resume"
@@ -331,7 +360,7 @@ impl Camera {
         &self,
         home: &Path,
         job: &Planned,
-        worker: &Worker,
+        mode: &CaptureMode,
         index: u32,
         no_glow: bool,
     ) -> Result<Value> {
@@ -345,13 +374,16 @@ impl Camera {
         for path in [&dir, &done, &rejection, &capture, &review] {
             ensure!(!path.is_symlink(), "Unexpected link in the batch");
         }
-        fs::create_dir_all(&dir)?;
         let complete = done.try_exists()?;
         if !capture.try_exists()? && !rejection.try_exists()? {
+            let CaptureMode::Open(worker) = mode else {
+                bail!("Missing previously captured view");
+            };
             ensure!(
                 !complete && !review.try_exists()?,
                 "Missing previously captured view"
             );
+            fs::create_dir_all(&dir)?;
             if let Some(reason) = worker.draw(job, index, &capture, no_glow)? {
                 persist(&rejection, &reason)?;
             }
@@ -457,8 +489,8 @@ mod tests {
                 queue_hash: String::new(),
             };
             fs::create_dir_all(&job.plan)?;
-            let worker = Worker::new(&game)?;
-            let run = || camera.process(home.path(), &job, &worker, 2, false);
+            let mode = CaptureMode::open(out, &game)?;
+            let run = || camera.process(home.path(), &job, &mode, 2, false);
             let dir = job.root.join("view-000002");
             let err = run().unwrap_err();
             assert!(!dir.exists(), "{marker}: {err:#}");
