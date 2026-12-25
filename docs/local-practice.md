@@ -90,3 +90,26 @@ if ($LASTEXITCODE) { throw 'No review candidate' }
 ReplayLab samples the recorded player positions four times per second. It looks for two living players near the same height and prefers opponents, new heroes and different seconds. It tries camera positions above places those players recently crossed. If neither trail gives enough separation, it tries a side view. Each suggestion uses a distinct tick. The ranking is deterministic for the same recording and selector version.
 
 The audit records player positions. A pillar can still hide a player, and other actors can enter the frame. Review the [two training sizes](client-dataset.md#decide-at-training-size) before selecting any image. A failed view never counts as a negative example. The rank starts at one and must exist in the recording. Keep `--players`, `--camera` and `--also-view` for manual renders with `--tick`.
+
+### Try the other side of a suggested view
+
+Use `--side reverse` with `--pick` to look back across the same pair at the same tick. The camera moves to the opposite side of the midpoint between their lead-in positions. It keeps its height and turns 180 degrees. A reverse view can land inside scenery. Use `--tilt -12` to look 12 degrees higher, or a positive value to look down. The final pitch must stay between −89 and 89 degrees.
+
+```powershell
+$other = Join-Path $env:LOCALAPPDATA "practice-reverse-$rank"
+python -I -B .\native_replay\practice.py render --game $game --match $match --pick $rank --side reverse --tilt -12 --width 1280 --measure --output $other
+if ($LASTEXITCODE) { throw 'No verified reverse view' }
+```
+
+To try both sides in one playback, use `--side both --measure`. Any tilt applies to both. The suggested view goes in `view-000` and the reverse in `view-001`. Both must pass the capture checks before either is published. Review each separately and keep the original recording in one dataset split.
+
+```powershell
+$pair = Join-Path $env:LOCALAPPDATA "practice-pair-$rank"
+python -I -B .\native_replay\practice.py render --game $game --match $match --pick $rank --side both --measure --width 1280 --output $pair
+if ($LASTEXITCODE) { throw 'No verified pair' }
+foreach ($view in 'view-000', 'view-001') {
+    $frame = Join-Path $pair $view
+    & .\target\release\replaylab.exe client-review $frame "$frame-review" --practice $match
+    if ($LASTEXITCODE) { throw "No review candidate for $view" }
+}
+```

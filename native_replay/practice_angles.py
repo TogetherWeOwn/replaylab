@@ -101,3 +101,41 @@ def select_views(practice: Practice, limit: int) -> list[Shot]:
             pool = [v for v in pool if v.tick != view.tick]
             break
     return shots
+
+
+def ranked_views(
+    practice: Practice, rank: int, side: str, tilt: float
+) -> dict[str, Shot]:
+    if not 1 <= rank < practice.last:
+        raise ValueError("Invalid one-based camera rank")
+    ranked = select_views(practice, rank)
+    if len(ranked) != rank:
+        raise ValueError(f"Only {len(ranked)} suggested views")
+    shot = ranked[-1]
+    pair = (shot.hero.entity, shot.unit.entity)
+    x, y, z, pitch, yaw, _ = shot.pose
+    front = (
+        shot
+        if not tilt
+        else practice.request(shot.tick, pair, [x, y, z, pitch + tilt, yaw])
+    )
+    if side == "suggested":
+        return {".": front}
+    players = practice.sample(shot.tick - WARMUP)["players"]
+    a, b = [p["origin"] for p in players if p["entity"] in pair]
+    reverse = practice.request(
+        shot.tick,
+        pair,
+        [
+            a[0] + b[0] - x,
+            a[1] + b[1] - y,
+            z,
+            pitch + tilt,
+            math.remainder(yaw + 180, 360),
+        ],
+    )
+    if side == "reverse":
+        return {".": reverse}
+    if side != "both":
+        raise ValueError("Unknown camera side")
+    return {"view-000": front, "view-001": reverse}
