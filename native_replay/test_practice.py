@@ -224,6 +224,38 @@ class PracticeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.source.views(opts)
 
+    def test_revisiting_a_pose_requires_matching_visibility(self):
+        from practice import verify_views
+
+        opts = SimpleNamespace(
+            tick=264,
+            players=[90, 91],
+            camera=[10, 11, 12, 13, 14],
+            measure=True,
+            also_view=[
+                ["90", "91", "20", "21", "22", "23", "24"],
+                ["92", "93", "10", "11", "12", "13", "14"],
+            ],
+        )
+        views = self.source.views(opts)
+        root = self.root / "batch"
+        root.mkdir()
+        for name in views:
+            (root / name).mkdir()
+        reports = [
+            {"visibility_sha256": v, "png_sha256": str(i)}
+            for i, v in enumerate(["first", "other", "first"])
+        ]
+        with patch("practice.verify_result", side_effect=reports):
+            self.assertEqual(len(verify_views(root, opts, self.source, views)), 3)
+        reports[-1]["visibility_sha256"] = "shifted"
+        with patch("practice.verify_result", side_effect=reports):
+            with self.assertRaisesRegex(ValueError, "Repeated camera"):
+                verify_views(root, opts, self.source, views)
+        (root / "view-002").rename(root / "view-003")
+        with self.assertRaisesRegex(ValueError, "Unexpected view"):
+            verify_views(root, opts, self.source, views)
+
     def test_bad_camera_and_absent_subjects_are_not_silently_substituted(self):
         for tick, pair, camera in [
             (263, None, None),
