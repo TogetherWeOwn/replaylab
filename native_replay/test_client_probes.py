@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from engine_host import sha
 
-from client_instances import Instance, measurement_layout
+from client_instances import Instance, actor_kind, measurement_layout
 from client_probes import FIRST, STRIDE, Measurements, delta, omissions, verify_probe
 
 
@@ -17,6 +17,28 @@ def digest(data):
 
 
 class Groups(unittest.TestCase):
+    def test_inventory_accepts_the_recorded_familiar_class_and_label_together(self):
+        self.assertEqual(
+            actor_kind("CNPC_FamiliarHelper@@", b"npc_familiar_helper"),
+            "CNPC_FamiliarHelper",
+        )
+        self.assertEqual(actor_kind("C_NPC_Trooper@@", b""), "CNPC_Trooper")
+        self.assertEqual(
+            actor_kind("C_CitadelPlayerPawn@@", b"player"), "CCitadelPlayerPawn"
+        )
+        self.assertIsNone(actor_kind("C_Camera@@", b"camera"))
+        for name, label in [
+            ("CNPC_FamiliarHelper@@", b"npc_other"),
+            ("CNPC_Unknown@@", b"npc_familiar_helper"),
+            ("C_NPC_Trooper@@", b"npc_familiar_helper"),
+            ("CNPC_Unknown@@", b""),
+            ("C_Prop@@", b"npc_familiar_helper"),
+            ("C_NPC_Trooper@@", b"player"),
+            ("C_CitadelPlayerPawn@@", b""),
+        ]:
+            with self.subTest(name=name, label=label), self.assertRaises(ValueError):
+                actor_kind(name, label)
+
     def test_complements_cover_each_actor_once_per_bit(self):
         for count in (1, 2, 3, 7, 12, 127, 128, 131, 256, 1024):
             groups = list(omissions(count))

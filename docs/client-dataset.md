@@ -22,6 +22,10 @@ $result
 
 For an existing, same-build recorded game, use [play.py](client-playback.md) with `--measure` and the original demo in the ReplayLab library. Omit `--practice` from `client-review`. A rewritten demo remains a compatibility test. The exporter requires the original. The client library also needs a verified render-component layout. A release can support ordinary viewing before that layout is known.
 
+Use `fetch --count 1 --max-lookups 4 --npcs` to look for one compatible public recording. Follow [Plan a recording](offline-plan.md) with its match ID. Take the `study_view` number from a queue row as the value for `--view`. Use a new capture and review folder for every attempt. The queue is a starting point. When two targets overlap, try another entry at the same tick in `views.json`.
+
+The client loads only `dl_midtown` for local practice. Public recordings start with `start` and `dl_midtown`, followed by zero or more `maps/dl_midtown` entries. The loader, capture verifier and dataset reader check these separately. A Familiar Helper has a distinct client class spelling. ReplayLab checks its label and includes its rendered pixels in visibility measurements. It remains outside the training classes.
+
 ReplayLab reads the actual camera, actor identities, models and positions. The saved color image comes from a complete frame before any visibility changes. The observer remains a free camera. ReplayLab saves no visual markers and never assigns an actor a pose, material or effect.
 
 ## How visibility works

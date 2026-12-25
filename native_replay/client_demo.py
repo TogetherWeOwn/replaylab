@@ -11,7 +11,7 @@ from pathlib import Path
 
 from engine_host import F, I, P, S, require, rs
 
-from client_plan import Recording, Shot
+from client_plan import Recording, Shot, confirm_world
 from client_start import B, Runtime, integer, invoke, ptr, shown
 
 WARMUP = 8
@@ -273,13 +273,8 @@ def load_world(p: Player, level):
             finally:
                 invoke(ref, 1, None)
         group_names.append(name.decode("ascii"))
-    if level == "dl_midtown":
-        require(group_names == ["dl_midtown"], "Unexpected practice world")
-    else:
-        require(
-            level == "start" and "start" in group_names and "dl_midtown" in group_names,
-            "Unexpected world",
-        )
+    require(level in ("dl_midtown", "start"), "Unexpected replay level")
+    confirm_world(group_names, practice=level == "dl_midtown")
     require(
         invoke(groups, 3, I, (I, 0)) == 1 and invoke(jobs[4], 3, I, (I, 0)) == 1,
         "World or shaders are not ready",

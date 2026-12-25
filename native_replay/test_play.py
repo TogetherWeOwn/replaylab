@@ -328,6 +328,7 @@ class PlaybackTests(unittest.TestCase):
             "pipeline": "Citadel",
             "frame": frame,
             "source": asdict(shot),
+            "index": {"groups": ["start", "dl_midtown"] + ["maps/dl_midtown"] * 12},
             "width": 640,
             "height": 360,
             "png_sha256": sha(image),
@@ -348,6 +349,10 @@ class PlaybackTests(unittest.TestCase):
             ("width", 320),
             ("png_sha256", "f" * 64),
             ("source", {**receipt["source"], "tick": 11}),
+            ("index", {"groups": ["dl_midtown"]}),
+            ("index", {"groups": ["dl_midtown", "start"]}),
+            ("index", {"groups": ["start", "dl_midtown", "maps/unrelated"]}),
+            ("index", {"groups": ["start", "dl_midtown"] + ["maps/dl_midtown"] * 4095}),
         ):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 save(path, {**receipt, key: value})
