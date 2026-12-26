@@ -630,6 +630,7 @@ impl Editor {
                     labels.push(Label {
                         key: key.clone(),
                         bbox,
+                        original_xywh: None,
                         source: "manual".into(),
                     });
                     self.changed();

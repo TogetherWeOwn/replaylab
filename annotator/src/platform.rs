@@ -133,10 +133,8 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
     }
     let splits = splits.iter().map(String::as_str).collect::<BTreeSet<_>>();
     ensure!(
-        train_labels > 0
-            && splits.contains("train")
-            && (splits.contains("val") || splits.contains("test")),
-        "Training needs a labeled training image and a separate validation or test match"
+        train_labels > 0 && splits.contains("train") && splits.contains("val"),
+        "Training needs a labeled training image and a separate validation match. Test is optional."
     );
     let yaml = data::yaml(&keys, &splits);
     let existing = fs::read_to_string(root.join("data.yaml"))?.replace("\r\n", "\n");
@@ -171,6 +169,7 @@ mod tests {
         p.frames[0].boxes.push(Label {
             key: "soul_ready".into(),
             bbox: [30, 30, 90, 90],
+            original_xywh: None,
             source: "manual".into(),
         });
         let out = root.join("upload.zip");
@@ -178,6 +177,11 @@ mod tests {
         assert!(package(&root.join("single"), &out).is_err());
         assert!(!out.exists());
         p.current = 1;
+        p.set_split("test");
+        let test_only = root.join("test_only");
+        p.export(&test_only)?;
+        assert!(package(&test_only, &out).is_err());
+        assert!(!out.exists());
         p.set_split("val");
         let data = root.join("pairs");
         p.export(&data)?;

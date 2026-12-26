@@ -22,6 +22,8 @@ pub struct Label {
     pub key: String,
     pub bbox: [u32; 4],
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_xywh: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Frame {
@@ -253,6 +255,9 @@ impl Project {
                         key: names[item.cls].clone(),
                         bbox: item.rect(w, h),
                         source: "imported".into(),
+                        original_xywh: Some(
+                            l.split_whitespace().skip(1).collect::<Vec<_>>().join(" "),
+                        ),
                     })
                 }
                 let group = row["match"]
@@ -314,6 +319,7 @@ impl Project {
                 f.boxes.push(Label {
                     key,
                     bbox,
+                    original_xywh: None,
                     source: "suggested".into(),
                 });
                 f.confirmed = false;
@@ -374,18 +380,28 @@ impl Project {
                 };
                 let [l, t, r, d] = b.bbox;
                 ensure!(l < r && r <= w && t < d && d <= h, "Box outside frame {i}");
-                let line = format!(
-                    "{idx} {:.10} {:.10} {:.10} {:.10}",
-                    (r as f64 + l as f64) / (2. * w as f64),
-                    (d as f64 + t as f64) / (2. * h as f64),
-                    (r - l) as f64 / w as f64,
-                    (d - t) as f64 / h as f64
-                );
+                let line = if let Some(raw) = &b.original_xywh {
+                    ensure!(!raw.contains(['\r', '\n']), "Invalid imported label");
+                    format!("{idx} {raw}")
+                } else {
+                    format!(
+                        "{idx} {:.10} {:.10} {:.10} {:.10}",
+                        (r as f64 + l as f64) / (2. * w as f64),
+                        (d as f64 + t as f64) / (2. * h as f64),
+                        (r - l) as f64 / w as f64,
+                        (d - t) as f64 / h as f64
+                    )
+                };
                 ensure!(
                     !txt.lines().any(|s| s == line),
                     "Duplicate label in frame {i}"
                 );
-                marks.push(preview::Label::parse(&line, keys.len())?);
+                let mark = preview::Label::parse(&line, keys.len())?;
+                ensure!(
+                    mark.rect(w, h) == b.bbox,
+                    "Saved coordinates differ from the displayed box"
+                );
+                marks.push(mark);
                 txt.push_str(&line);
                 txt.push('\n');
                 labels.push(b);
@@ -442,11 +458,13 @@ mod tests {
             Label {
                 key: "deadhead".into(),
                 bbox: [60, 40, 180, 120],
+                original_xywh: None,
                 source: "manual".into(),
             },
             Label {
                 key: "hero_1".into(),
                 bbox: [0, 0, 80, 40],
+                original_xywh: None,
                 source: "manual".into(),
             },
         ];
@@ -472,6 +490,37 @@ mod tests {
         assert_eq!(Project::open(&out)?.frames[0].boxes.len(), 1);
         fs::write(&src, "changed")?;
         assert!(p.export(&root.join("changed")).is_err());
+        Ok(())
+    }
+    #[test]
+    fn retain_subpixel_edges_on_import_and_reexport() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        image::RgbImage::new(640, 640).save(root.join("frame.png"))?;
+        let mut p = Project::open(root)?;
+        p.selected = ["deadhead".into()].into();
+        let line = "0 0.250781250 0.500781250 0.125000000 0.087500000";
+        let f = &mut p.frames[0];
+        f.confirmed = true;
+        f.boxes.push(Label {
+            key: "deadhead".into(),
+            bbox: preview::Label::parse(line, 1)?.rect(640, 640),
+            source: "imported".into(),
+            original_xywh: Some(line[2..].into()),
+        });
+        let source = root.join("first");
+        p.export(&source)?;
+        let mut q = Project::open(&source)?;
+        q.frames[0].confirmed = true;
+        q.save()?;
+        let out = root.join("second");
+        Project::open(&source)?.export(&out)?;
+        assert_eq!(
+            fs::read_to_string(out.join("labels/train/review-000000.txt"))?,
+            format!("{line}\n")
+        );
+        q.frames[0].boxes[0].bbox[0] += 1;
+        assert!(q.export(&root.join("inconsistent")).is_err());
         Ok(())
     }
     #[test]
