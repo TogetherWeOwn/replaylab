@@ -238,7 +238,7 @@ pub(crate) fn compile(paths: &[std::path::PathBuf], out: &Path) -> Result<()> {
     use crate::replay_types::Types;
     let mut expected = Set::<String>::new();
     let mut all = Types::new();
-    let mut declared = false;
+    let mut declarations = Map::<String, Map<String, String>>::new();
     for path in paths {
         let file: serde_json::Value = crate::read(path)?;
         ensure!(
@@ -261,21 +261,57 @@ pub(crate) fn compile(paths: &[std::path::PathBuf], out: &Path) -> Result<()> {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
                 "Invalid class name"
             );
+            let fields = declarations.entry(class.clone()).or_default();
             let states = all.entry(class).or_default();
             for (field, ty) in group.declared {
-                ensure!(identifier(&field), "Unrecognized declared state");
-                if ty == "bool" {
-                    states.entry(field).or_default().extend([0, 1]);
-                    declared = true;
-                }
+                ensure!(
+                    identifier(&field)
+                        && !ty.is_empty()
+                        && (ty == "bool"
+                            || state_value(&field, &FieldValue::Signed32(0)).is_some()),
+                    "Unrecognized declared state"
+                );
+                ensure!(
+                    fields.entry(field).or_insert_with(|| ty.clone()) == &ty,
+                    "Conflicting state declarations"
+                );
             }
             for (field, values) in group.states {
-                ensure!(identifier(&field), "Unrecognized state");
+                ensure!(
+                    identifier(&field) && !values.is_empty(),
+                    "Unrecognized state"
+                );
                 states.entry(field).or_default().extend(values.into_keys());
             }
         }
     }
-    ensure!(declared, "The type declaration table is missing");
+    let mut has_flags = false;
+    for (class, states) in &mut all {
+        let fields = &declarations[class];
+        for (field, ty) in fields {
+            if ty == "bool" {
+                states.entry(field.clone()).or_default().extend([0, 1]);
+                has_flags = true;
+            }
+        }
+        for (field, values) in states {
+            let ty = fields.get(field).map(String::as_str);
+            let valid = values.iter().copied().all(|v| match (ty, field.as_str()) {
+                (Some("bool"), _) | (None, "m_pChoreoComponent" | "m_pModifierProp") => {
+                    matches!(v, 0 | 1)
+                }
+                (Some("uint8"), _) => u8::try_from(v).is_ok(),
+                (Some("uint16"), _) => u16::try_from(v).is_ok(),
+                (Some("uint32"), _) => v >= 0,
+                (Some("int8"), _) => i8::try_from(v).is_ok(),
+                (Some("int16"), _) => i16::try_from(v).is_ok(),
+                (Some("float32" | "GameTime_t" | "QAngle" | "VectorWS" | "CUtlString"), _) => false,
+                _ => state_value(field, &FieldValue::Signed32(v)).is_some(),
+            });
+            ensure!(valid, "Invalid state values for {class}.{field}");
+        }
+    }
+    ensure!(has_flags, "The type declaration table is missing");
     let mut keys = Set::new();
     let mut buf = Vec::new();
     writeln!(buf, "{{")?;
@@ -352,6 +388,25 @@ mod tests {
         let declared = json!({"m_bActive":"bool","m_eSkullState":"int32"});
         assert!(compile_inventory(declared.clone(), json!({"m_eSkullState":{"2":7}})).is_ok());
         assert!(compile_inventory(declared, json!({"m_iHealth":{"52":7}})).is_err());
+    }
+    #[test]
+    fn observed_flags_and_unsigned_states_must_fit_their_types() {
+        use serde_json::json;
+        let declared = json!({"m_bActive":"bool","m_lifeState":"uint8"});
+        assert!(
+            compile_inventory(
+                declared.clone(),
+                json!({"m_pModifierProp":{"1":9},"m_lifeState":{"2":7}})
+            )
+            .is_ok()
+        );
+        for invalid in [
+            json!({"m_pModifierProp":{"2":9}}),
+            json!({"m_lifeState":{"-1":7}}),
+            json!({"m_lifeState":{"256":7}}),
+        ] {
+            assert!(compile_inventory(declared.clone(), invalid).is_err());
+        }
     }
     #[test]
     fn no_positions_names_or_health_values_become_classes() {
