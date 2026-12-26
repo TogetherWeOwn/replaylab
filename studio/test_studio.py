@@ -76,7 +76,9 @@ class TestStudio(unittest.TestCase):
                 current.write_bytes(b"latest")
                 self.assertEqual(lib.batch_program(p, []), current)
                 self.assertEqual(lib.batch_program(p, ["--share-scene"]), current)
-                for exe in (current, fast, original):
+                previous = p / "replaylab-previous.exe"
+                previous.write_bytes(b"old-studio")
+                for exe in (previous, current, fast, original):
                     lib.save(p / "batch.json", {"producer_sha256": lib.sha(exe)})
                     self.assertEqual(lib.batch_program(p, ["--resume"]), exe)
                 original.write_bytes(b"changed")

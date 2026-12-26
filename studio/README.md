@@ -66,7 +66,9 @@ Use the plan command to see how many views the profile requests before starting 
 
 Scene sharing is on by default. Cameras can share one game load only if the recording, build, replay tick and engine tick are identical. Each angle gets a new engine image, depth measurements and checks. A camera that needs a fresh scene is retried in isolation. Set "share_scene" to false or clear **Share scenes across cameras** to force independent loads.
 
-If interrupted, rerun with the original profile and output path. Keep the original executables when upgrading an existing installation. Each batch checks the executable digest before it resumes. Leave the work folder in place. Native review records include absolute paths. You can copy a completed dataset folder separately.
+If interrupted, rerun with the original profile and output path. Keep the original executables when upgrading an existing installation. To finish work started by an earlier replaylab-studio.exe, keep a copy beside the new one as replaylab-previous.exe. Each batch checks the executable digest before it resumes. Leave the work folder in place. Native review records include absolute paths. You can copy a completed dataset folder separately.
+
+The renderer extracts the game definitions once per batch. It checks the active game build, original names, saved definitions and capture evidence again for each review. Changing a file mid-batch can stop generation.
 
 A damaged or incompatible capture stops the job. A held camera appears in held.jsonl and the remaining cameras can continue. For example, an intact Specimen rim with too little contact, an edge shared with another verified actor or glass outside the upper body can hold the view. A completely detached sample on a measurable body, a missing actor or changed evidence still stops the batch.
 
