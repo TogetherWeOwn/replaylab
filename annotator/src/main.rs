@@ -2,17 +2,32 @@ use anyhow::{Context, Result, ensure};
 use std::path::Path;
 mod data;
 mod events;
-#[path = "../../src/transient.rs"]
-mod transient;
-mod gui;
-mod platform;
-mod studio;
-mod library;
+mod measurement;
+// Reuse the engine's exact depth decoder without linking the capture runtime.
+mod install {
+    pub(crate) use crate::library::sha;
+}
 mod archive;
 mod batch;
+#[path = "../../src/client_depth.rs"]
+mod client_depth;
+mod cloud;
+mod cloud_gui;
+mod coverage;
 mod dataset;
+mod desktop;
+mod gui;
+mod ledger;
+mod library;
+mod platform;
+mod platform_http;
+mod player;
 #[path = "../../src/preview.rs"]
 mod preview;
+mod studio;
+mod targets;
+#[path = "../../src/transient.rs"]
+mod transient;
 
 fn main() -> Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();

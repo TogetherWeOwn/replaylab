@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from collections import Counter, deque
@@ -13,6 +14,7 @@ from pathlib import Path
 from library import (
     CLASSES,
     ENTITIES,
+    EDITOR,
     EXTRA_CLASSES,
     LIB,
     REVIEW,
@@ -86,16 +88,48 @@ def needs_review(config):
     return any(k in REVIEW for k in requested(config["classes"]))
 
 
-EVENTS = {"soul_ready": "orb", "deadhead": "deadhead"}
+EVENTS = {"soul_ready": "orb", "deadhead": "deadhead", "soul_closed": "orb"}
+
+
+def measurement(dir, key):
+    result = subprocess.run(
+        [EDITOR, "studio", "event-proof", dir, key], capture_output=True, text=True
+    )
+    require(result.returncode == 0, "Event measurement held: " + result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def resolved(config):
+    keys = config["classes"]
+    return requested(keys) if keys in (["*"], ["all"], ["everything"]) else list(keys)
+
+
+def render_args(c):
+    return (
+        ["--render-classes", ",".join(c["render_classes"])]
+        if c.get("render_classes")
+        else []
+    )
+
+
+def check_render(doc, c):
+    want = c.get("render_classes")
+    actual = doc.get("render_classes", doc.get("options", {}).get("render_classes"))
+    require(actual == want, "Renderer selection changed or not acknowledged")
+
+
+def measured(c):
+    return [] if c["classes"] == [] else selected(c["classes"])
 
 
 def capture_config(config):
+    config = config | {"render_classes": resolved(config)}
     if not needs_review(config):
         return config
     keys = requested(config["classes"])
     measured = [k for k in keys if k in SELECTABLE]
     return config | {
-        "classes": measured or ["*"],
+        "classes": measured,
         "events": [k for k in keys if k in EVENTS],
         "fight_views": any(k not in EVENTS for k in keys),
     }
@@ -137,22 +171,26 @@ def event_batches(mid, c, source, digest, work, plan_only=False, *, holds=None):
                 mid,
                 "--kind",
                 EVENTS[key],
+                *(["--before"] if key == "soul_closed" else []),
                 "--start",
                 c["start"],
                 "--stop",
                 c["stop"],
                 "--limit",
                 min(c["max_views"] or 128, 128),
+                *render_args(c),
                 *(["--plan-only"] if plan_only else []),
                 build=c["build"],
                 quiet=True,
             )
         plan = read(folder / "event-plan.json")
+        check_render(plan, c)
         require(
             plan["source"] == source
             and plan["demo"] == digest
             and plan["match_id"] == mid
-            and plan["options"]["kind"] == EVENTS[key],
+            and plan["options"]["kind"] == EVENTS[key]
+            and plan["options"].get("before", False) is (key == "soul_closed"),
             "Event plan belongs to another replay or target",
         )
         print(f"Match {mid} · {len(plan['rows'])} {key} candidates", flush=True)
@@ -189,6 +227,21 @@ def event_batches(mid, c, source, digest, work, plan_only=False, *, holds=None):
                 and receipt["evidence"]["capture"] == sha(image.with_suffix(".json")),
                 "Event capture changed",
             )
+            if receipt.get("measurement") is not None:
+                try:
+                    measurement(root, key)
+                except ValueError as error:
+                    if holds is not None:
+                        holds.append(
+                            {
+                                "match": mid,
+                                "class": key,
+                                "tick": row["tick"],
+                                "view": i,
+                                "reason": str(error),
+                            }
+                        )
+                    continue
             yield key, i, image, receipt
         if (work.parent / "pause.request").is_file():
             raise RuntimeError("Paused at an event batch boundary")
@@ -324,6 +377,21 @@ def sample(batch, row, source, recording, size):
         "Frame identity changed",
     )
     proof = read(capture / "visibility.json")
+    if (batch / "batch.json").is_file() and "render_classes" in read(
+        batch / "batch.json"
+    )["client"]:
+        selection = proof.get("selection", {})
+        require(
+            selection.get("classes")
+            == read(batch / "batch.json")["client"]["render_classes"]
+            and isinstance(selection.get("excluded"), list),
+            "Changed renderer selection",
+        )
+        require(
+            isinstance(proof.get("color_patches"), list)
+            and proof["color_patches"] == s.get("color_patches"),
+            "Missing or changed renderer effects",
+        )
     require(
         all(
             proof["display"].get(k) is True
@@ -361,7 +429,7 @@ def choose(views, cfg, mid, queue=()):
         for i, v in enumerate(views)
         if cfg["start"] <= v["tick"] < cfg["stop"] and 0 not in v.get("rays", [])
     ]
-    preferred = selected(cfg["classes"])
+    preferred = measured(cfg)
     candidates.sort(
         key=lambda i: (views[i]["class"] not in preferred, views[i]["tick"])
     )
@@ -420,7 +488,7 @@ def resolve(c):
         f"No renderer profile for Steam build {source['build']} and client {source['client']}. "
         "Use builds to find a supported game copy.",
     )
-    if any(key in EXTRA_CLASSES for key in selected(c["classes"])):
+    if any(key in EXTRA_CLASSES for key in measured(c)):
         require(
             (source["build"], source["client"]) == (27678042, 6965),
             "Additional objectives need the verified 6965 build",
@@ -499,7 +567,7 @@ def plan_for(mid, c, source, digest):
 def batches(c, source, records, work):
     if not c.get("fight_views", True):
         return
-    extras = [k for k in selected(c["classes"]) if k in EXTRA_CLASSES]
+    extras = [k for k in measured(c) if k in EXTRA_CLASSES]
     for mid, digest in records.items():
         plan, ids = plan_for(mid, c, source, digest)
         planned = read(plan / "views.json")
@@ -508,7 +576,8 @@ def batches(c, source, records, work):
             prior = read(camera_file)
             require(
                 prior["plan"] == sha(plan / "views.json")
-                and prior["queue"] == sha(plan / "queue.json"),
+                and prior["queue"] == sha(plan / "queue.json")
+                and prior.get("render_classes") == c.get("render_classes"),
                 "Camera plan changed",
             )
             ids = prior["ids"]
@@ -521,6 +590,11 @@ def batches(c, source, records, work):
                     "ids": ids,
                     "plan": sha(plan / "views.json"),
                     "queue": sha(plan / "queue.json"),
+                    **(
+                        {"render_classes": c["render_classes"]}
+                        if c.get("render_classes")
+                        else {}
+                    ),
                 },
             )
         print(f"Match {mid} · {len(ids)} cameras", flush=True)
@@ -537,6 +611,7 @@ def batches(c, source, records, work):
                 "--views",
                 ",".join(map(str, views)),
                 "--no-spectator-glow",
+                *render_args(c),
             ]
             if extras:
                 args.extend(["--extra-targets", ",".join(extras)])
@@ -546,6 +621,7 @@ def batches(c, source, records, work):
                 args.append("--share-scene")
             if (folder / "batch.json").exists():
                 client = read(folder / "batch.json")["client"]
+                check_render(client, c)
                 require(
                     client["views"] == views
                     and client.get("extra_targets", []) == extras,
@@ -558,6 +634,7 @@ def batches(c, source, records, work):
             with lock(STORE / "render"):
                 native("client-batch", folder, *args, build=c["build"], quiet=True)
             doc = read(folder / "summary.json")
+            check_render(read(folder / "batch.json")["client"], c)
             require(
                 read(folder / "batch.json")["client"].get("extra_targets", []) == extras
                 and doc["matches"] == [mid]
@@ -586,7 +663,7 @@ def write_yaml(out, counts, names):
 
 
 def export(c, source, records, streams, out):
-    classes = selected(c["classes"])
+    classes = measured(c)
     names = {k: i for i, k in enumerate(classes)}
     size = c["size"]
     seen = set()
@@ -605,6 +682,11 @@ def export(c, source, records, streams, out):
                 item, why = sample(folder, row, source, records[mid], size)
                 if item:
                     s, image, digest, mask = item
+                    if c.get("render_classes"):
+                        require(
+                            all(o["class"] in names for o in s["objects"]),
+                            "Renderer returned a deselected measured actor",
+                        )
                     objects = [o for o in s["objects"] if o["class"] in names]
                     key = (tuple(s["camera"]), mask)
                     if not objects:
@@ -673,6 +755,7 @@ def export(c, source, records, streams, out):
         "reviewed_by_person": False,
     }
     save(out / "report.json", report)
+    write_map(out)
     return report
 
 
@@ -720,12 +803,22 @@ def verify_event(job, out, row, path, recordings):
     view = int(row["id"].rsplit("-", 1)[-1])
     batch = work / f"{mid}-{key}"
     plan = read(batch / "event-plan.json")
+    check_render(plan, inputs)
     folder = batch / f"view-{view:06}"
     result = read(folder / "result.json")
     capture = folder / "capture"
     frame = read(capture / "frame.json")
     source = frame["source"]
     tick, engine = request["tick"], request["engine"]
+    if receipt.get("measurement") is not None:
+        require(
+            inputs.get("render_classes") == selected_keys
+            and plan["options"]["kind"] == EVENTS[key]
+            and source["version"] == 6965
+            and source["build"] == 27678042,
+            "Missing measurement selection",
+        )
+        measurement(folder, key)
     require(
         selected_keys == review_keys(config) == read(work / "review-targets.json")
         and key in selected_keys
@@ -733,7 +826,12 @@ def verify_event(job, out, row, path, recordings):
         and row["split"] == split_for(config, mid)
         and config["start"] <= tick < config["stop"]
         and request["identity"]
-        == {"soul_ready": "orb_window", "deadhead": "deadhead"}[key]
+        == {
+            "soul_ready": "orb_window",
+            "deadhead": "deadhead",
+            "soul_closed": "orb_closed",
+        }[key]
+        and plan["options"].get("before", False) is (key == "soul_closed")
         and plan["source"] == inputs["source"]
         and plan["demo"] == receipt["demo_sha256"] == digest
         and plan["match_id"] == receipt["match_id"] == result["match"] == mid
@@ -741,7 +839,13 @@ def verify_event(job, out, row, path, recordings):
         and result["receipt"] == receipt
         and result["class"] == key
         and result["view"] == view
-        and result["status"] == "proposal"
+        and (
+            result["status"] == "proposal"
+            or (
+                result["status"] == "measured"
+                and receipt.get("measurement") is not None
+            )
+        )
         and receipt["evidence"]["kind"] == "proposal"
         and receipt["evidence"]["queue"]
         == result["queue"]
@@ -791,10 +895,61 @@ def verify_event(job, out, row, path, recordings):
     )
 
 
+def current(root):
+    pointer = root / "active.json"
+    if pointer.exists():
+        revision = read(pointer)["revision"]
+        require(
+            len(revision) == 64 and all(c in "0123456789abcdef" for c in revision),
+            "Invalid dataset pointer",
+        )
+        active = root / "revisions" / revision
+        require(sha(active / "id-map.json") == revision, "Dataset revision changed")
+        return active
+    if (root / "for-review/review-classes.json").is_file():
+        return root / "for-review"
+    return root / "dataset" if (root / "dataset/classes.json").exists() else root
+
+
+def write_map(out):
+    save(
+        out / "id-map.json",
+        {
+            "version": 1,
+            "keys": read(out / "classes.json"),
+            "audit": sha(out / "audit.jsonl"),
+            "review_required": False,
+        },
+    )
+
+
 def verify(out, index=None, *, job_root=None):
+    out = current(out)
     classes = read(out / "classes.json")
-    require(classes == selected(classes), "Incorrect class order")
+    permanent = (out / "id-map.json").is_file()
     report = read(out / "report.json")
+    if permanent:
+        binding = read(out / "id-map.json")
+        require(
+            binding
+            == {
+                "version": 1,
+                "keys": classes,
+                "audit": sha(out / "audit.jsonl"),
+                "review_required": report.get("review_required", False),
+            }
+            and len(set(classes)) == len(classes)
+            and set(classes) <= set(ENTITIES),
+            "Dataset map or audit changed",
+        )
+    else:
+        require(not (out / "revision.json").exists(), "Lost permanent map")
+    require(
+        (not classes and (out / "review-classes.json").exists())
+        or (classes and permanent)
+        or classes == selected(classes),
+        "Incorrect class order",
+    )
     mids = {}
     ids = set()
     counts = Counter()
@@ -845,7 +1000,14 @@ def verify(out, index=None, *, job_root=None):
     present = (out / "events.json").exists()
     require(
         present == ("proposals" in report)
-        and (present or (not events_dir.exists() and "event_holds" not in report)),
+        and (
+            present
+            or (
+                not events_dir.exists()
+                and "event_holds" not in report
+                and "event_schema" not in report
+            )
+        ),
         "Event inventory changed",
     )
     if present:
@@ -910,6 +1072,21 @@ def generate(config, root):
     root = Path(root).resolve()
     work = root / "work"
     dest = root / ("for-review" if review else "dataset")
+    if (root / "job.json").exists() and (root / "dataset/classes.json").exists():
+        prior = check(read(root / "job.json"))
+        if prior["classes"] != job["classes"] or (root / "active.json").exists():
+            require(
+                (prior | {"classes": job["classes"]}) == job,
+                "Only class selection can change in an existing job",
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                profile = Path(tmp) / "profile.json"
+                save(profile, job)
+                code = subprocess.run(
+                    [EDITOR, "studio", "expand", profile, root]
+                ).returncode
+                require(code == 0, "Expansion failed. Original dataset preserved.")
+            return verify(current(root))
     with lock(root):
         if (root / "job.json").exists():
             require(
@@ -924,6 +1101,21 @@ def generate(config, root):
             and (work / "inputs.json").exists()
             and not (work / "review-targets.json").exists()
         )
+        selection = work / "render-classes.json"
+        stamp = work / "inputs.json"
+        old = stamp.exists() and "render_classes" not in read(stamp)
+        if old:
+            require(not selection.exists(), "Legacy renderer selection changed")
+            c.pop("render_classes", None)
+            if not c["classes"]:
+                c["classes"] = ["*"]
+        elif selection.exists() or stamp.exists():
+            require(
+                selection.is_file() and read(selection) == resolved(job),
+                "Changed renderer selection",
+            )
+        else:
+            save(selection, resolved(job))
         if legacy:
             c = job | {"classes": ["all"]}
         if dest.exists():
@@ -934,9 +1126,10 @@ def generate(config, root):
                     "Review selection changed",
                 )
             report = verify(dest)
+            check_render(report, c)
             require(
                 report["size"] == c["size"]
-                and read(dest / "classes.json") == selected(c["classes"]),
+                and read(dest / "classes.json") == measured(c),
                 "This export belongs to a different profile",
             )
             return report
@@ -952,6 +1145,7 @@ def generate(config, root):
         identity = {
             "source": source,
             "recordings": {str(k): v for k, v in records.items()},
+            **({"render_classes": resolved(job)} if not old else {}),
         }
         stamp = work / "inputs.json"
         if stamp.exists():
@@ -970,6 +1164,9 @@ def generate(config, root):
             report = export(
                 c, source, records, batches(c, source, records, work), stage
             )
+            if not old:
+                report["render_classes"] = resolved(job)
+                save(stage / "report.json", report)
             if c.get("events"):
                 with (stage / "held.jsonl").open("a", encoding="utf-8") as log:
                     for hold in event_holds:
@@ -1001,7 +1198,7 @@ def generate(config, root):
 
 
 def refilter(root, output, names):
-    root, output = Path(root).resolve(), Path(output).resolve()
+    root, output = current(Path(root).resolve()), Path(output).resolve()
     require(
         not output.exists() and not output.is_relative_to(root),
         "Select a new output outside the original dataset",
@@ -1020,6 +1217,7 @@ def refilter(root, output, names):
         "Unresolved event manifest. Open in Annotate.",
     )
     report = verify(root)
+    require(not report.get("review_required"), "Review legacy images before filtering")
     available = read(root / "classes.json")
     classes = selected(names)
     require(set(classes) <= set(available), "This dataset lacks the requested classes")
@@ -1067,6 +1265,7 @@ def refilter(root, output, names):
             parent=sha(root / "audit.jsonl"),
         )
         save(stage / "report.json", report)
+        write_map(stage)
         shutil.copyfile(root / "held.jsonl", stage / "held.jsonl")
         verify(stage)
         stage.rename(output)

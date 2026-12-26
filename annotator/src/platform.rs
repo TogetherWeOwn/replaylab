@@ -22,7 +22,18 @@ fn checked(root: &Path, rel: &str, expected: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 pub fn package(folder: &Path, output: &Path) -> Result<usize> {
-    let root = data::dataset(folder).canonicalize()?;
+    Ok(archive(folder, output)?.counts.iter().sum())
+}
+
+pub struct Manifest {
+    pub classes: Vec<String>,
+    pub counts: [usize; 3],
+    pub annotations: usize,
+    pub labeled: usize,
+    pub fingerprint: String,
+}
+
+pub fn archive(folder: &Path, output: &Path) -> Result<Manifest> {
     ensure!(
         output
             .extension()
@@ -30,8 +41,39 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
             && !output.exists(),
         "Choose a new .zip file"
     );
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut zip = ZipWriter::new(tmp);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let manifest = validate(folder, |name, bytes| {
+        zip.start_file(name, options)?;
+        zip.write_all(bytes)?;
+        Ok(())
+    })?;
+    let tmp = zip.finish()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(output)?;
+    Ok(manifest)
+}
+
+pub fn inspect(folder: &Path) -> Result<Manifest> {
+    validate(folder, |_, _| Ok(()))
+}
+
+fn validate(folder: &Path, mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Manifest> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut counts = [0; 3];
+    let mut annotations = 0;
+    let mut labeled = 0;
+    let root = data::dataset(folder).canonicalize()?;
     ensure!(
-        !root.join("review-classes.json").exists() && !root.join("events.json").exists(),
+        !root.join("review-classes.json").try_exists()?
+            && !root.join("events.json").try_exists()?
+            && !root.join("events").try_exists()?,
         "Open the job in Annotate. Check all requested entities and export confirmed frames there."
     );
     let keys: Vec<String> = serde_json::from_slice(
@@ -43,13 +85,23 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
             && keys.iter().collect::<BTreeSet<_>>().len() == keys.len(),
         "Invalid class map"
     );
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let tmp = tempfile::NamedTempFile::new_in(parent)?;
-    let mut zip = ZipWriter::new(tmp);
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    ensure!(
+        !crate::ledger::check(&root, &keys)?,
+        "Review legacy frames for expanded classes in Annotate before packaging"
+    );
+    if root.join("report.json").try_exists()? {
+        let report = crate::library::read(&root.join("report.json"))?;
+        ensure!(
+            report.get("proposals").is_none()
+                && report.get("event_schema").is_none()
+                && report.get("event_holds").is_none()
+                && report["review_required"] != true,
+            "Unresolved review inventory"
+        );
+    }
+    if root.join("replaylab-review.json").is_file() {
+        data::Project::open(&root)?;
+    }
     let mut ids = BTreeSet::new();
     let mut images = BTreeSet::new();
     let mut identities = Vec::new();
@@ -57,7 +109,10 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
     let mut splits = BTreeSet::new();
     let mut train_labels = 0;
     for line in BufReader::new(fs::File::open(root.join("audit.jsonl"))?).lines() {
-        let row: data::AuditRow = serde_json::from_str(&line?)?;
+        let line = line?;
+        let row: data::AuditRow = serde_json::from_str(&line)?;
+        // Bind reuse to the audit, including reviewed status and receipt digest.
+        digest.update(data::hash(line.as_bytes()));
         let id = row.id.as_str();
         let s = row.split.as_str();
         ensure!(
@@ -75,6 +130,7 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
         let annotation = checked(&root, &txt, &row.labels)?;
         let labels = std::str::from_utf8(&annotation)?;
         row.check_classes(labels, &keys)?;
+        crate::measurement::verify_export(&root, &row, labels, &keys)?;
         let (mut replay, group) = row.identity()?;
         let (claim, event) = events::metadata(&root.join(&path), &row.image)?;
         ensure!(
@@ -82,6 +138,7 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
             "Cannot package an event proposal"
         );
         replay.merge(claim)?;
+        digest.update(serde_json::to_vec(&replay)?);
         identities.push((replay, group));
         frame_splits.push(s.to_owned());
         let im = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.to_rgb8();
@@ -102,10 +159,16 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
                 train_labels += 1;
             }
         }
-        zip.start_file(path, options)?;
-        zip.write_all(&bytes)?;
-        zip.start_file(txt, options)?;
-        zip.write_all(&annotation)?;
+        labeled += usize::from(!boxes.is_empty());
+        annotations += boxes.len();
+        counts[match s {
+            "train" => 0,
+            "val" => 1,
+            _ => 2,
+        }] += 1;
+        digest.update(serde_json::to_vec(&(&path, &row.image, &row.labels))?);
+        emit(&path, &bytes)?;
+        emit(&txt, &annotation)?;
         splits.insert(s.to_owned());
     }
     data::resolve_replays(&mut identities)?;
@@ -123,12 +186,15 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
     );
     let yaml = data::yaml(&keys, &splits);
     data::check_yaml(&root, &keys, &splits)?;
-    zip.start_file("data.yaml", options)?;
-    zip.write_all(yaml.as_bytes())?;
-    let tmp = zip.finish()?;
-    tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(output)?;
-    Ok(ids.len())
+    emit("data.yaml", yaml.as_bytes())?;
+    digest.update(yaml.as_bytes());
+    Ok(Manifest {
+        classes: keys,
+        counts,
+        annotations,
+        labeled,
+        fingerprint: format!("{:x}", digest.finalize()),
+    })
 }
 
 #[cfg(test)]

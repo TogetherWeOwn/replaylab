@@ -34,6 +34,15 @@ fn labels(keys: &[String], objects: &[Value], size: u32) -> Result<String> {
     Ok(text)
 }
 
+#[derive(Debug)]
+pub struct NoEligibleFrames(std::path::PathBuf);
+impl std::fmt::Display for NoEligibleFrames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "No eligible frames. Inspect {}", self.0.display())
+    }
+}
+impl std::error::Error for NoEligibleFrames {}
+
 pub struct Export<'a> {
     root: &'a Path,
     keys: Vec<String>,
@@ -100,13 +109,19 @@ impl<'a> Export<'a> {
             .join(format!("{id}.png"));
         fs::create_dir_all(target.parent().unwrap())?;
         ensure!(
-            row["status"] == "proposal"
+            (row["status"] == "proposal"
+                || (row["status"] == "measured" && receipt["measurement"].is_object()))
                 && row["class"] == key
                 && receipt["requested"] == *requested
                 && receipt["evidence"]["queue"] == row["queue"]
                 && receipt["evidence"]["capture"] == sha(&dir.join("capture/frame.json"))?,
             "Changed event"
         );
+        if receipt["measurement"].is_object()
+            && let Err(e) = crate::measurement::verify(&dir, key)
+        {
+            return self.hold(row, &format!("{key} measurement held: {e:#}"));
+        }
         fs::copy(dir.join("capture/frame.png"), &target)?;
         let file = target.with_extension("json");
         save(&file, receipt)?;
@@ -181,6 +196,23 @@ impl<'a> Export<'a> {
         );
         let objects = study["objects"].as_array().context("Missing objects")?;
         let catalog = crate::studio::entities()?;
+        if let Some(keys) = read(&batch.join("batch.json"))?["client"].get("render_classes") {
+            ensure!(
+                proof["selection"]["classes"] == *keys && proof["selection"]["excluded"].is_array(),
+                "Changed renderer selection"
+            );
+            ensure!(
+                proof["color_patches"].is_array()
+                    && proof["color_patches"] == study["color_patches"],
+                "Missing or changed renderer effects"
+            );
+            ensure!(
+                objects
+                    .iter()
+                    .all(|obj| self.keys.iter().any(|key| obj["class"] == *key)),
+                "Renderer returned a deselected measured actor"
+            );
+        }
         ensure!(
             !objects.is_empty()
                 && objects
@@ -273,11 +305,16 @@ impl<'a> Export<'a> {
                 &mut file,
             )?;
             file.persist(&path)?;
-            anyhow::bail!("No eligible frames. Inspect {}", path.display());
+            return Err(NoEligibleFrames(path).into());
         }
         Ok(())
     }
-    pub fn finish(self, source: &Value, review: Option<&[String]>) -> Result<Value> {
+    pub fn finish(
+        self,
+        source: &Value,
+        review: Option<&[String]>,
+        render: Option<&[String]>,
+    ) -> Result<Value> {
         ensure!(
             !self.images.is_empty() || !self.events.is_empty(),
             "No eligible frames"
@@ -288,12 +325,17 @@ impl<'a> Export<'a> {
             data::source_yaml(&self.keys, &splits),
         )?;
         let mut report = json!({"source":source,"mode":"automatic_free_camera","size":self.size,"images":self.images,"boxes":self.boxes,"skipped":self.skipped,"reviewed_by_person":false});
+        if let Some(keys) = render {
+            report["render_classes"] = json!(keys);
+        }
         if let Some(keys) = review {
             save(&self.root.join("review-classes.json"), &json!(keys))?;
             save(&self.root.join("events.json"), &json!(self.events))?;
             report["event_schema"] = json!(2);
             report["proposals"] = json!(self.events.len());
         }
+        self.audit.sync_all()?;
+        crate::ledger::write(self.root, &self.keys, false)?;
         save(&self.root.join("report.json"), &report)?;
         drop(self);
         Ok(report)
@@ -310,8 +352,18 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
     let report = read(&root.join("report.json"))?;
     let size = serde_json::from_value(report["size"].clone())?;
     let keys: Vec<String> = serde_json::from_value(read(&root.join("classes.json"))?)?;
+    let held = crate::ledger::check(root, &keys)?;
     ensure!(
-        !keys.is_empty() && crate::batch::selection(&keys)?.measured == keys,
+        held == report["review_required"].as_bool().unwrap_or(false),
+        "Review hold differs from class map"
+    );
+    ensure!(
+        (root.join("id-map.json").is_file()
+            && !keys.is_empty()
+            && keys.iter().all(|k| data::valid(k))
+            && keys.iter().collect::<BTreeSet<_>>().len() == keys.len())
+            || (keys.is_empty() && root.join("review-classes.json").is_file())
+            || (!keys.is_empty() && crate::batch::selection(&keys)?.measured == keys),
         "Invalid class map"
     );
     let mut counts = BTreeMap::<String, usize>::new();
@@ -438,6 +490,10 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
 
 pub fn filter(root: &Path, out: &Path, names: &[String], draw: bool) -> Result<()> {
     let report = verify(root, false)?;
+    ensure!(
+        report["review_required"] != true,
+        "Review legacy images before filtering"
+    );
     let review = root.join("review-classes.json");
     if review.try_exists()? {
         let selection: Vec<String> = serde_json::from_value(read(&review)?)?;
@@ -487,7 +543,7 @@ pub fn filter(root: &Path, out: &Path, names: &[String], draw: bool) -> Result<(
         .get("No selected class")
         .copied()
         .unwrap_or_default();
-    let mut filtered = export.finish(&report["source"], None)?;
+    let mut filtered = export.finish(&report["source"], None, None)?;
     filtered["parent"] = json!(sha(&root.join("audit.jsonl"))?);
     filtered["filtered_out"] = json!(ignored);
     filtered["skipped"] = report["skipped"].clone();

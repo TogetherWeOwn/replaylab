@@ -48,6 +48,8 @@ pub struct Project {
     pub current: usize,
     #[serde(default)]
     source_classes: Option<Vec<String>>,
+    #[serde(default, skip_serializing)]
+    permanent_ids: Vec<String>,
     #[serde(default)]
     review_manifest: Option<String>,
     #[serde(default, skip_serializing)]
@@ -149,12 +151,20 @@ pub fn split_ok(s: &str) -> bool {
     matches!(s, "train" | "val" | "test")
 }
 pub fn dataset(root: &Path) -> PathBuf {
+    if let Some(active) = crate::ledger::active(root) {
+        return active;
+    }
     if root.join("for-review/review-classes.json").is_file() {
         root.join("for-review")
     } else if root.join("dataset/classes.json").is_file() {
         root.join("dataset")
     } else {
         root.to_owned()
+    }
+}
+impl Frame {
+    pub(crate) fn group_id(&self) -> &str {
+        &self.group
     }
 }
 impl Project {
@@ -175,6 +185,11 @@ impl Project {
                     && keys.iter().all(|k| valid(k))
                     && p.selected.is_subset(&keys),
                 "Invalid saved classes"
+            );
+            ensure!(
+                p.permanent_ids.iter().collect::<BTreeSet<_>>().len() == p.permanent_ids.len()
+                    && p.permanent_ids.iter().all(|k| keys.contains(k)),
+                "Invalid saved ID map"
             );
             for f in &p.frames {
                 let (w, h) = image::image_dimensions(&f.path)?;
@@ -214,6 +229,7 @@ impl Project {
                 p.source_classes = source.source_classes;
                 p.review_manifest = source.review_manifest;
             }
+            p.export_ids()?;
             return Ok(p);
         }
         let mut p = Self::import(root)?;
@@ -233,6 +249,7 @@ impl Project {
     fn import(root: PathBuf) -> Result<Self> {
         let mut p = Self {
             source_classes: None,
+            permanent_ids: vec![],
             review_manifest: None,
             review_decision: None,
             root,
@@ -244,6 +261,7 @@ impl Project {
         if p.root.join("classes.json").exists() {
             let names: Vec<String> =
                 serde_json::from_slice(&fs::read(p.root.join("classes.json"))?)?;
+            crate::ledger::check(&p.root, &names)?;
             let audit = fs::read_to_string(p.root.join("audit.jsonl"))?;
             let rows = audit
                 .lines()
@@ -299,6 +317,7 @@ impl Project {
                 let (w, h) = image::image_dimensions(&path)?;
                 let mut boxes = vec![];
                 row.check_classes(&txt, &names)?;
+                crate::measurement::verify_export(&p.root, &row, &txt, &names)?;
                 for l in txt.lines() {
                     let item = preview::Label::parse(l, names.len())?;
                     boxes.push(Label {
@@ -369,7 +388,7 @@ impl Project {
                         .context("Missing receipt")?
                         .to_owned();
                     let kind = events::proposal(&path, &group, &proposal)?;
-                    events::verify_job(
+                    let measurement = events::verify_job(
                         p.root.parent().context("Missing event job")?,
                         &p.root,
                         &row,
@@ -397,10 +416,27 @@ impl Project {
                         hash: digest,
                         group,
                         split: split.into(),
-                        confirmed: false,
-                        boxes: vec![],
+                        confirmed: measurement.is_some(),
+                        boxes: measurement
+                            .into_iter()
+                            .map(|bbox| Label {
+                                key: kind.key().into(),
+                                bbox,
+                                source: "depth".into(),
+                                original_xywh: None,
+                            })
+                            .collect(),
                         replay: events::Replay::default(),
-                        evidence: Some(Evidence::Manual { proposal }),
+                        evidence: if measurement.is_some() {
+                            Some(Evidence::Measured {
+                                mask: capture["measurement"]["visibility_sha256"]
+                                    .as_str()
+                                    .context("Missing visibility digest")?
+                                    .into(),
+                            })
+                        } else {
+                            Some(Evidence::Manual { proposal })
+                        },
                     });
                 }
             }
@@ -474,6 +510,18 @@ impl Project {
                         "Saved event evidence or split changed"
                     );
                 }
+                if original.boxes.iter().any(|b| b.source == "depth") {
+                    ensure!(
+                        original.evidence == f.evidence
+                            && original.split == f.split
+                            && f.boxes.len() == 1
+                            && f.boxes[0].source == "depth"
+                            && f.boxes[0].key == original.boxes[0].key
+                            && f.boxes[0].bbox == original.boxes[0].bbox
+                            && f.boxes[0].original_xywh.is_none(),
+                        "Saved event mask changed"
+                    );
+                }
                 for b in f.boxes.iter().filter(|b| b.source == "imported") {
                     ensure!(
                         original.boxes.iter().any(|o| o.key == b.key
@@ -490,8 +538,10 @@ impl Project {
                 .is_some_and(|v| v["evidence"]["kind"] == "proposal")
             {
                 ensure!(
-                    matches!(f.evidence, Some(Evidence::Manual { .. }))
-                        && self.root.join("events.json").is_file(),
+                    matches!(
+                        f.evidence,
+                        Some(Evidence::Manual { .. } | Evidence::Measured { .. })
+                    ) && self.root.join("events.json").is_file(),
                     "Open Studio event proposals through the original review job"
                 );
             }
@@ -529,11 +579,34 @@ impl Project {
             manifest, selection, events,
         ))?)))
     }
+    fn export_ids(&self) -> Result<Vec<String>> {
+        let mut keys = if self.root.join("review-classes.json").exists() {
+            serde_json::from_slice(&fs::read(self.root.join("review-classes.json"))?)?
+        } else {
+            self.source_classes.clone().unwrap_or_default()
+        };
+        if !self.permanent_ids.is_empty() {
+            ensure!(
+                self.permanent_ids.starts_with(&keys),
+                "Saved IDs disagree with the source dataset"
+            );
+            keys = self.permanent_ids.clone();
+        }
+        crate::ledger::append(
+            &mut keys,
+            self.classes
+                .iter()
+                .filter(|c| self.selected.contains(&c.key))
+                .map(|c| c.key.clone()),
+        );
+        Ok(keys)
+    }
     pub fn save(&self) -> Result<()> {
         #[derive(Serialize)]
         struct Saved<'a> {
             #[serde(flatten)]
             project: &'a Project,
+            permanent_ids: Vec<String>,
             review_decision: Option<String>,
         }
         let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
@@ -541,6 +614,7 @@ impl Project {
             &mut tmp,
             &Saved {
                 project: self,
+                permanent_ids: self.export_ids()?,
                 review_decision: self.decision()?,
             },
         )?;
@@ -578,6 +652,9 @@ impl Project {
     }
     pub fn suggest(&mut self) -> Result<usize> {
         let f = &mut self.frames[self.current];
+        if f.boxes.iter().any(|b| b.source == "depth") {
+            return Ok(0);
+        }
         let n = f.boxes.len();
         for (key, bbox) in events::suggest(&f.path)? {
             if self.selected.contains(&key)
@@ -595,13 +672,51 @@ impl Project {
         Ok(f.boxes.len() - n)
     }
     pub fn export(&self, out: &Path) -> Result<usize> {
+        self.export_with_masks(out, &BTreeMap::new())
+    }
+
+    /// Keep automatic rows in their original audit format. An imported mask is
+    /// never a human review, and a saved edit must never be auto-confirmed.
+    pub fn collect_wave(root: &Path, out: &Path) -> Result<bool> {
+        crate::dataset::verify(root, false)?;
+        let mut p = Self::open(root)?;
+        let mut masks = BTreeMap::new();
+        if !root.join(STATE).try_exists()? {
+            for line in fs::read_to_string(root.join("audit.jsonl"))?.lines() {
+                let row: Value = serde_json::from_str(line)?;
+                let id = row["id"].as_str().context("Missing ID")?;
+                let split = row["split"].as_str().context("Missing split")?;
+                let path = p.root.join("images").join(split).join(format!("{id}.png"));
+                ensure!(
+                    row["mask"]
+                        .as_str()
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                        && row["objects"]
+                            .as_array()
+                            .is_some_and(|items| !items.is_empty()
+                                && items
+                                    .iter()
+                                    .all(|o| o["pixels"].as_u64().is_some_and(|n| n > 0))),
+                    "Missing measured objects"
+                );
+                masks.insert(path, row);
+            }
+            for frame in &mut p.frames {
+                if masks.contains_key(&frame.path) {
+                    frame.confirmed = true;
+                }
+            }
+        }
+        if p.frames.iter().any(|f| !f.confirmed) {
+            return Ok(false);
+        }
+        p.export_with_masks(out, &masks)?;
+        Ok(true)
+    }
+    fn export_with_masks(&self, out: &Path, masks: &BTreeMap<PathBuf, Value>) -> Result<usize> {
         ensure!(!out.exists(), "Choose a new export folder");
-        let keys = self
-            .classes
-            .iter()
-            .filter(|c| self.selected.contains(&c.key))
-            .map(|c| c.key.clone())
-            .collect::<Vec<_>>();
+        let keys = self.export_ids()?;
+        ensure!(!self.selected.is_empty(), "Select at least one class");
         ensure!(
             !keys.is_empty() && keys.iter().all(|k| valid(k)),
             "Select at least one class"
@@ -626,16 +741,67 @@ impl Project {
                 split_ok(s) && groups.insert(group, s).is_none_or(|old| old == s),
                 "Mixed split for a replay"
             );
+            if f.boxes.iter().any(|b| b.source == "depth") {
+                ensure!(
+                    source
+                        .as_ref()
+                        .is_some_and(|p| p.frames.iter().any(
+                            |v| v.path == f.path && v.boxes.iter().any(|b| b.source == "depth")
+                        ))
+                        && self.selected.contains(&f.boxes[0].key),
+                    "Measured events require the selected original"
+                );
+            }
             let bytes = fs::read(&f.path)?;
             ensure!(hash(&bytes) == f.hash, "Changed image {}", f.path.display());
-            let im = image::load_from_memory(&bytes)?.to_rgb8();
+            let mut im = image::load_from_memory(&bytes)?.to_rgb8();
+            let measured = f.boxes.iter().any(|b| b.source == "depth");
+            let mut origin = Value::Null;
+            let mut scaled = f.boxes.clone();
+            if measured {
+                let receipt = crate::library::read(&f.path.with_extension("json"))?;
+                origin = json!({"folder":self.root,"receipt":crate::library::sha(&f.path.with_extension("json"))?,"measurement":receipt["measurement"],"requested":receipt["requested"],"evidence":receipt["evidence"],"image":f.hash});
+                let size: u32 = serde_json::from_value(
+                    crate::library::read(&self.root.join("report.json"))?["size"].clone(),
+                )?;
+                ensure!(matches!(size, 320 | 640 | 1280), "Unsupported event width");
+                if size != 1280 {
+                    let mut padded = image::RgbImage::new(1280, 1280);
+                    image::imageops::replace(&mut padded, &im, 0, 280);
+                    im = image::imageops::resize(
+                        &padded,
+                        size,
+                        size,
+                        image::imageops::FilterType::Lanczos3,
+                    );
+                    let [l, t, r, d] = scaled[0].bbox;
+                    let raw = format!(
+                        "{:.10} {:.10} {:.10} {:.10}",
+                        (l + r) as f64 / 2560.,
+                        (t + d + 560) as f64 / 2560.,
+                        (r - l) as f64 / 1280.,
+                        (d - t) as f64 / 1280.
+                    );
+                    scaled[0].bbox =
+                        preview::Label::parse(&format!("0 {raw}"), 1)?.rect(size, size);
+                    scaled[0].original_xywh = Some(raw);
+                }
+            }
             let (w, h) = im.dimensions();
             ensure!(
                 seen.insert(hash(im.as_raw())),
                 "Repeated image {}",
                 f.path.display()
             );
-            let id = format!("review-{i:06}");
+            let id = if measured || masks.contains_key(&f.path) {
+                f.path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .context("Missing measured event ID")?
+                    .to_owned()
+            } else {
+                format!("review-{i:06}")
+            };
             let png = dest.join("images").join(s).join(format!("{id}.png"));
             let label = dest.join("labels").join(s).join(format!("{id}.txt"));
             for file in [&png, &label] {
@@ -650,13 +816,19 @@ impl Project {
             let mut txt = String::new();
             let mut marks = vec![];
             let mut labels = vec![];
-            for b in &f.boxes {
+            for b in &scaled {
+                if !self.selected.contains(&b.key) {
+                    continue;
+                }
                 let Some(idx) = keys.iter().position(|k| *k == b.key) else {
                     continue;
                 };
                 let [l, t, r, d] = b.bbox;
                 ensure!(l < r && r <= w && t < d && d <= h, "Box outside frame {i}");
-                if matches!(b.key.as_str(), "deadhead" | "soul_ready") && f.evidence.is_some() {
+                if matches!(b.key.as_str(), "deadhead" | "soul_ready" | "soul_closed")
+                    && f.evidence.is_some()
+                    && b.source != "depth"
+                {
                     let kind = target.context("Use an event capture for transient labels")?;
                     ensure!(b.key == kind.key(), "Different event target");
                     ensure!(
@@ -691,7 +863,7 @@ impl Project {
                 txt.push('\n');
                 labels.push(b);
             }
-            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if (!measured || w == 1280) && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 fs::write(&png, bytes)?
             } else {
                 im.save(&png)?
@@ -699,17 +871,28 @@ impl Project {
             fs::write(label, &txt)?;
             preview::draw(im, &marks, &keys, &keys)
                 .save(dest.join(format!("previews/{s}-{id}.png")))?;
-            writeln!(
-                audit,
-                "{}",
-                json!({"id":id,"split":s,"group":group,"match":replay.match_id,"recording":replay.demo_sha256,"image":hash(&fs::read(png)?),"labels":hash(txt.as_bytes()),"boxes":labels,"reviewed":true,"evidence":f.evidence})
-            )?;
+            if let Some(original) = masks.get(&f.path) {
+                let mut row = original.clone();
+                ensure!(
+                    row["image"] == f.hash && row["split"] == *s && row["id"] == id,
+                    "Measured frame changed"
+                );
+                row["labels"] = json!(hash(txt.as_bytes()));
+                writeln!(audit, "{row}")?;
+            } else {
+                writeln!(
+                    audit,
+                    "{}",
+                    json!({"id":id,"split":s,"group":group,"match":replay.match_id,"recording":replay.demo_sha256,"image":hash(&fs::read(png)?),"labels":hash(txt.as_bytes()),"boxes":labels,"reviewed":!measured,"event_original":origin,"evidence":f.evidence})
+                )?;
+            }
             splits.insert(s.as_str());
         }
         drop(audit);
         ensure!(!seen.is_empty(), "Confirm frames before export");
         fs::write(dest.join("classes.json"), serde_json::to_vec_pretty(&keys)?)?;
         fs::write(dest.join("data.yaml"), yaml(&keys, &splits))?;
+        crate::ledger::write(dest, &keys, false)?;
         fs::rename(dest, out)?;
         Ok(seen.len())
     }
@@ -745,6 +928,7 @@ pub struct AuditRow {
     pub split: String,
     pub image: String,
     pub labels: String,
+    pub event_original: Option<Value>,
     mask: Option<String>,
     evidence: Option<Evidence>,
     reviewed: Option<bool>,
@@ -762,6 +946,18 @@ fn annotations<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Vec<
 }
 
 impl AuditRow {
+    pub fn depth_box(&self) -> bool {
+        self.boxes
+            .as_ref()
+            .is_some_and(|boxes| boxes.iter().any(|b| b["source"] == "depth"))
+    }
+    pub fn measured_mask(&self) -> Option<&str> {
+        match &self.evidence {
+            Some(Evidence::Measured { mask }) => Some(mask),
+            _ => None,
+        }
+    }
+
     pub fn identity(&self) -> Result<(events::Replay, String)> {
         let replay = events::Replay {
             match_id: self.r#match,
@@ -870,6 +1066,30 @@ pub fn yaml(keys: &[String], splits: &BTreeSet<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_custom_ids_survive_toggles() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        image::RgbImage::new(32, 32).save(tmp.path().join("frame.png"))?;
+        let mut p = Project::open(tmp.path())?;
+        p.selected = [
+            "trooper_medic_sapphire".into(),
+            "trooper_ranged_sapphire".into(),
+        ]
+        .into();
+        p.save()?;
+        let mut q = Project::open(tmp.path())?;
+        q.selected = ["hero_6".into()].into();
+        q.save()?;
+        assert_eq!(
+            Project::open(tmp.path())?.export_ids()?,
+            [
+                "trooper_medic_sapphire",
+                "trooper_ranged_sapphire",
+                "hero_6"
+            ]
+        );
+        Ok(())
+    }
     #[test]
     fn reopen_select_and_export() -> Result<()> {
         let tmp = tempfile::tempdir()?;

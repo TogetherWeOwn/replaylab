@@ -41,7 +41,7 @@ struct Job {
 pub struct Selection {
     pub measured: Vec<String>,
     pub review: bool,
-    requested: Vec<String>,
+    pub requested: Vec<String>,
     extras: Vec<String>,
 }
 
@@ -67,7 +67,7 @@ pub fn selection(names: &[String]) -> Result<Selection> {
                 .all(|k| catalogue.iter().any(|r| r.0 == *k)),
         "Unknown or repeated class"
     );
-    let mut measured: Vec<_> = automatic
+    let measured: Vec<_> = automatic
         .into_iter()
         .filter(|k| requested.contains(k))
         .collect();
@@ -77,9 +77,6 @@ pub fn selection(names: &[String]) -> Result<Selection> {
         .filter(|k| !base.contains(k))
         .cloned()
         .collect();
-    if measured.is_empty() {
-        measured = base
-    }
     Ok(Selection {
         measured,
         review,
@@ -88,7 +85,7 @@ pub fn selection(names: &[String]) -> Result<Selection> {
     })
 }
 
-fn lock(dir: &Path) -> Result<fs::File> {
+pub(crate) fn lock(dir: &Path) -> Result<fs::File> {
     fs::create_dir_all(dir)?;
     let file = fs::OpenOptions::new()
         .create(true)
@@ -112,7 +109,7 @@ fn pin(file: &Path, value: &Value) -> Result<()> {
     }
 }
 
-fn run(cmd: &mut Command) -> Result<()> {
+pub(crate) fn run(cmd: &mut Command) -> Result<()> {
     let status = cmd.status()?;
     ensure!(
         status.success(),
@@ -191,6 +188,7 @@ struct Match<'a> {
     work: &'a Path,
     job: &'a Job,
     keys: &'a Selection,
+    targeted: bool,
     source: &'a Value,
     mid: u32,
     digest: &'a str,
@@ -219,7 +217,11 @@ impl Match<'_> {
         let j = self.job;
         let mid = self.mid;
         let index = self.work.join(format!("index-{mid}"));
-        for (key, kind) in [("soul_ready", "orb"), ("deadhead", "deadhead")] {
+        for (key, kind) in [
+            ("soul_ready", "orb"),
+            ("deadhead", "deadhead"),
+            ("soul_closed", "orb"),
+        ] {
             if !self.keys.requested.iter().any(|k| k == key) {
                 continue;
             }
@@ -250,13 +252,28 @@ impl Match<'_> {
                 "--limit",
                 &limit.to_string(),
             ]);
+            if key == "soul_closed" {
+                cmd.arg("--before");
+            }
+            if self.targeted {
+                cmd.arg("--render-classes")
+                    .arg(self.keys.requested.join(","));
+            }
             if output.is_none() {
                 cmd.arg("--plan-only");
             }
             run(&mut cmd)?;
             let plan = read(&folder.join("event-plan.json"))?;
             self.check(&plan)?;
-            ensure!(plan["options"]["kind"] == kind, "Wrong target");
+            self.check_render(&plan)?;
+            ensure!(
+                plan["options"]["kind"] == kind
+                    && plan["options"]
+                        .get("before")
+                        .map_or(Some(false), Value::as_bool)
+                        == Some(key == "soul_closed"),
+                "Wrong target"
+            );
             let planned = plan["rows"].as_array().context("Missing event plan")?;
             println!("Match {mid} · {} {key} candidates", planned.len());
             if let Some(export) = output.as_deref_mut() {
@@ -300,7 +317,7 @@ impl Match<'_> {
             .keys
             .requested
             .iter()
-            .all(|k| matches!(k.as_str(), "deadhead" | "soul_ready"))
+            .all(|k| matches!(k.as_str(), "deadhead" | "soul_ready" | "soul_closed"))
         {
             return Ok(());
         }
@@ -352,10 +369,13 @@ impl Match<'_> {
         if j.share_scene && ids.len() > 32 {
             ids.sort_by_key(|i| views[*i].tick)
         }
-        pin(
-            &self.work.join(format!("cameras-{mid}.json")),
-            &json!({"ids":ids,"plan":sha(&plan.join("views.json"))?,"queue":sha(&plan.join("queue.json"))?}),
-        )?;
+        pin(&self.work.join(format!("cameras-{mid}.json")), &{
+            let mut cameras = json!({"ids":ids,"plan":sha(&plan.join("views.json"))?,"queue":sha(&plan.join("queue.json"))?});
+            if self.targeted {
+                cameras["render_classes"] = json!(self.keys.requested);
+            }
+            cameras
+        })?;
         for (part, group) in ids.chunks(32).enumerate() {
             self.space(group.len())?;
             let dir = self.work.join(format!("{mid}-{part:05}"));
@@ -397,7 +417,9 @@ impl Match<'_> {
                         .keep();
                     fs::rename(&dir, recovered.join("batch"))?;
                 }
-                let name = if !self.keys.extras.is_empty() {
+                let name = if self.targeted {
+                    programs[3]
+                } else if !self.keys.extras.is_empty() {
                     programs[0]
                 } else if bin.with_file_name(programs[1]).is_file() {
                     programs[1]
@@ -420,6 +442,10 @@ impl Match<'_> {
                             .join(","),
                     )
                     .arg("--no-spectator-glow");
+                if self.targeted {
+                    cmd.arg("--render-classes")
+                        .arg(self.keys.requested.join(","));
+                }
                 if shared {
                     cmd.arg("--share-scene");
                 }
@@ -448,8 +474,19 @@ impl Match<'_> {
         }
         Ok(())
     }
+    fn check_render(&self, doc: &Value) -> Result<()> {
+        let classes = doc
+            .get("render_classes")
+            .or_else(|| doc["options"].get("render_classes"));
+        ensure!(
+            classes.cloned() == self.targeted.then(|| json!(self.keys.requested)),
+            "Changed or missing renderer selection"
+        );
+        Ok(())
+    }
     fn check_client(&self, doc: &Value, group: &[usize]) -> Result<()> {
         let client = &doc["client"];
+        self.check_render(client)?;
         ensure!(
             client["views"] == json!(group)
                 && client.get("extra_targets").cloned().unwrap_or(json!([]))
@@ -490,13 +527,28 @@ pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBu
     }
     value["files"] = json!(job.files);
     value["plans"] = json!(job.plans);
-    let keys = selection(&job.classes)?;
+    let mut keys = selection(&job.classes)?;
     let temporary = if dest.is_none() {
         Some(tempfile::tempdir()?)
     } else {
         None
     };
     let out = dest.unwrap_or_else(|| temporary.as_ref().unwrap().path());
+    if dest.is_some()
+        && out.join("job.json").exists()
+        && crate::data::dataset(out).join("classes.json").exists()
+    {
+        let mut prior = read(&out.join("job.json"))?;
+        let changed = prior["classes"] != value["classes"];
+        prior["classes"] = value["classes"].clone();
+        ensure!(
+            prior == value,
+            "Only class selection can change in an existing job"
+        );
+        if changed || crate::ledger::active(out).is_some() {
+            return crate::ledger::expand(profile, out);
+        }
+    }
     let _job = lock(out)?;
     let work = out.join("work");
     let result = out.join(if keys.review { "for-review" } else { "dataset" });
@@ -506,6 +558,27 @@ pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBu
         "Choose a fresh job folder"
     );
     pin(&jobfile, &value)?;
+    let selection_file = work.join("render-classes.json");
+    let inputs = work.join("inputs.json");
+    let targeted = !inputs.try_exists()? || read(&inputs)?.get("render_classes").is_some();
+    if inputs.try_exists()? {
+        ensure!(
+            selection_file.try_exists()? == targeted,
+            "Missing or inconsistent renderer mode"
+        );
+    }
+    if targeted {
+        fs::create_dir_all(&work)?;
+        pin(&selection_file, &json!(keys.requested))?;
+        if inputs.try_exists()? {
+            ensure!(
+                read(&inputs)?["render_classes"] == json!(keys.requested),
+                "Changed renderer inputs"
+            );
+        }
+    } else if keys.measured.is_empty() {
+        keys.measured = selection(&["*".into()])?.measured;
+    }
     if keys.review {
         ensure!(
             !work.join("inputs.json").exists() || work.join("review-targets.json").exists(),
@@ -519,6 +592,11 @@ pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBu
                 "Review selection changed"
             )
         }
+        let report = read(&result.join("report.json"))?;
+        ensure!(
+            report.get("render_classes").cloned() == targeted.then(|| json!(keys.requested)),
+            "Changed renderer receipt"
+        );
         ensure!(
             read(&result.join("classes.json"))? == json!(keys.measured)
                 && dataset::verify(&result, draw && !keys.review)?["size"] == job.size,
@@ -590,10 +668,11 @@ pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBu
         );
         recordings.insert(mid, r.sha256.clone());
     }
-    pin(
-        &work.join("inputs.json"),
-        &json!({"source":source,"recordings":recordings}),
-    )?;
+    let mut stamp = json!({"source":source,"recordings":recordings});
+    if targeted {
+        stamp["render_classes"] = json!(keys.requested);
+    }
+    pin(&inputs, &stamp)?;
     let stage = tempfile::tempdir_in(out)?;
     let mut export = dest
         .map(|_| Export::new(stage.path(), keys.measured.clone(), job.size))
@@ -605,6 +684,7 @@ pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBu
             work: &work,
             job: &job,
             keys: &keys,
+            targeted,
             source: &source,
             mid,
             digest,
@@ -629,7 +709,11 @@ pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBu
             "Game updated during capture"
         );
         export.retain_empty_holds(out)?;
-        export.finish(&source, keys.review.then_some(&keys.requested))?;
+        export.finish(
+            &source,
+            keys.review.then_some(&keys.requested),
+            targeted.then_some(&keys.requested),
+        )?;
         dataset::verify(stage.path(), draw && !keys.review)?;
         fs::rename(stage.path(), &result)?;
     }

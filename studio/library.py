@@ -101,6 +101,8 @@ def batch_program(folder, options):
         raise ValueError(
             "Restore the exact ReplayLab executable that began this batch."
         )
+    if "--render-classes" in options:
+        return BIN
     if "--extra-targets" in options:
         require(extended.is_file(), f"Install {extended} to capture objectives")
         return extended

@@ -26,7 +26,7 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def png(path, mid, width, height):
+def png(path, mid, width, height, rgba=False):
     def chunk(tag, data):
         return (
             struct.pack(">I", len(data))
@@ -35,14 +35,119 @@ def png(path, mid, width, height):
             + struct.pack(">I", zlib.crc32(tag + data))
         )
 
-    scanline = b"\0" + bytes([mid, 50, 80]) * width
+    scanline = b"\0" + bytes([mid, 50, 80] + ([255] if rgba else [])) * width
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(
         b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(
+            b"IHDR",
+            struct.pack(">IIBBBBB", width, height, 8, 6 if rgba else 2, 0, 0, 0),
+        )
         + chunk(b"IDAT", zlib.compress(scanline * height))
         + chunk(b"IEND", b"")
     )
+
+
+def measure_event(capture, receipt, mid, identity, render):
+    # Real zlib D24S8 pass streams. A single actor owns a 32 x 40 region.
+    width, height = 1280, 720
+    area = width * height * 4
+    blank = bytes(area)
+    base = bytearray(blank)
+    for y in range(340, 380):
+        i = (y * width + 624) * 4
+        base[i : i + 128] = bytes([5, 0, 0, 0]) * 32
+    depth = capture / "depth"
+    depth.mkdir(exist_ok=True)
+    passes = []
+    for i, removed in enumerate([[], [1], [1], [], [1], []]):
+        raw = blank if removed else base
+        delta = base if i == 0 or removed else blank
+        path = depth / f"{i}.z"
+        path.write_bytes(zlib.compress(delta, 1))
+        passes.append(
+            dict(
+                step=72 + 8 * i,
+                removed=removed,
+                z_sha256=sha(path),
+                d24s8_sha256=hashlib.sha256(raw).hexdigest(),
+            )
+        )
+    display = {
+        "citadel_player_glow_disabled": True,
+        "citadel_trooper_glow_disabled": True,
+    }
+    save(
+        capture / "visibility.json",
+        dict(
+            schema=8,
+            display=display,
+            selection=dict(classes=render, excluded=[]),
+            actors=[
+                dict(
+                    entity=12,
+                    serial=7,
+                    drawable=True,
+                    kind="CNecro_HauntingSkullEntity"
+                    if identity == "deadhead"
+                    else "CItemXP",
+                    team=2,
+                    token=0,
+                    origin=[4.0, 5.0, 6.0],
+                    model="models/particle/blend/necro_skull.vmdl"
+                    if identity == "deadhead"
+                    else None,
+                )
+            ],
+            passes=passes,
+            color_patches=[],
+        ),
+    )
+    digest = sha(capture / "visibility.json")
+    frame = read(capture / "frame.json")
+    pose = [1.0, 2.0, 3.0, 4.0, 5.0, 0.0]
+    camera = pose + [106.0]
+    subject = dict(
+        entity=12,
+        serial=7,
+        identity=identity,
+        scene_origin=[4.0, 5.0, 6.0],
+        event_class="C_Necro_HauntingSkullEntity@@"
+        if identity == "deadhead"
+        else "C_ItemXP@@",
+    )
+    frame["source"].update(
+        pose=pose,
+        unit=dict(entity=12, serial=7, identity=identity, tick=2100, engine_tick=2300),
+    )
+    frame["frame"].update(
+        subjects=[{}, subject],
+        observer_mode=4,
+        clocks=[2300] * 4,
+        camera=camera,
+        session_camera=camera,
+    )
+    pixels = bytes([mid, 50, 80, 255]) * width * height
+    frame.update(
+        width=width,
+        height=height,
+        rgba_sha256=hashlib.sha256(pixels).hexdigest(),
+        visibility_sha256=digest,
+        endpoint_checks=230,
+    )
+    save(capture / "frame.json", frame)
+    receipt["runtime"] = subject
+    receipt["evidence"]["capture"] = sha(capture / "frame.json")
+    receipt["measurement"] = dict(
+        entity=12,
+        serial=7,
+        bbox=[624, 340, 656, 380],
+        pixels=1280,
+        visibility_sha256=digest,
+        visible_actors=1,
+    )
+    if mid == 30:
+        receipt["measurement"]["serial"] = 8
 
 
 def renderer():
@@ -73,7 +178,13 @@ def renderer():
     )
     digest = sha(root / f"library/{mid}/{mid}.dem")
     plan = {"source": source, "match_id": mid, "demo": digest}
+    if op in ("event-batch", "client-batch") and "--resume" not in args:
+        render = option("--render-classes").split(",")
+        assert render and not set(render) & {"*", "all", "everything"}
+        with (root / "argv.jsonl").open("a") as log:
+            print(json.dumps([op, render, "--plan-only" in args]), file=log)
     if op == "event-batch":
+        plan["render_classes"] = render
         folder = Path(args[1])
         target = {
             "identity": "orb_window",
@@ -101,13 +212,56 @@ def renderer():
                 },
             },
         }
+        key = (
+            "deadhead"
+            if option("--kind") == "deadhead"
+            else ("soul_closed" if "--before" in args else "soul_ready")
+        )
+        measured = "measured-events" in folder.parts
+        if key == "deadhead":
+            target["identity"] = "deadhead"
+            target["event"] = {
+                "state": 2,
+                "hp": 20,
+                "lifetime": {
+                    "entity": 12,
+                    "serial": 7,
+                    "launch": None,
+                    "messages": [
+                        {
+                            "channel": "damage",
+                            "in_stream": True,
+                            "attacker_kind": "CCitadelPlayerPawn",
+                            "damage_type": 1,
+                            "team": 2,
+                            "attacker_team": 3,
+                            "skull_state": 2,
+                            "health_lost": 8,
+                            "server_net": 2300,
+                            "callback_net": 2300,
+                        }
+                    ],
+                },
+            }
+        if key == "soul_closed":
+            target["identity"] = "orb_closed"
+            target["event"]["clock_seconds"] = 32.5
+        if measured:
+            target.update(position=[1.0, 2.0, 3.0], angles=[4.0, 5.0])
         queue = folder / "event-plan.json"
-        save(queue, plan | {"options": {"kind": option("--kind")}, "rows": [target]})
+        save(
+            queue,
+            plan
+            | {
+                "options": {"kind": option("--kind"), "before": "--before" in args},
+                "rows": [target],
+            },
+        )
         if "--plan-only" in args:
             return
         view = folder / "view-000000"
         capture = view / "capture"
-        png(capture / "frame.png", mid, 1280, 720)
+        png(capture / "frame.png", mid, 1280, 720, measured)
         unit = {"entity": 12, "serial": 7}
         clocks = {"tick": 2100, "engine_tick": 2300}
         save(
@@ -142,13 +296,15 @@ def renderer():
                 "capture": sha(capture / "frame.json"),
             },
         }
+        if measured:
+            measure_event(capture, receipt, mid, target["identity"], render)
         row = {
             "match": mid,
             "tick": 2100,
             "view": 0,
             "status": "proposal",
             "queue": sha(queue),
-            "class": "soul_ready",
+            "class": key,
             "receipt": receipt,
         }
         if "all-held" in folder.parts or ("part-held" in folder.parts and mid == 10):
@@ -180,7 +336,10 @@ def renderer():
     assert option("--views") == "1,0"
     save(
         batch / "batch.json",
-        {"producer_sha256": sha(Path(__file__)), "client": {"views": [1, 0]}},
+        {
+            "producer_sha256": sha(Path(__file__)),
+            "client": {"views": [1, 0], "render_classes": render},
+        },
     )
     rows = []
     for i, tick in ((1, 2250), (0, 2100)):
@@ -191,10 +350,12 @@ def renderer():
         save(
             capture / "visibility.json",
             {
+                "selection": {"classes": render, "excluded": []},
+                "color_patches": [],
                 "display": {
                     "citadel_player_glow_disabled": True,
                     "citadel_trooper_glow_disabled": True,
-                }
+                },
             },
         )
         identity = {"match": mid, "view": i, "tick": tick}
@@ -213,7 +374,16 @@ def renderer():
         png(review / "frame.640.png", mid, 640, 640)
         objects = [
             {"id": n, "class": k, "pixels": 100, "bbox": [100 + n, 80, 200 + n, 240]}
-            for n, k in enumerate(["hero_1", "hero_6", "hero_52"])
+            for n, k in enumerate(
+                [
+                    "hero_1",
+                    "hero_6",
+                    "hero_52",
+                    "trooper_medic_sapphire",
+                    "trooper_ranged_sapphire",
+                ]
+            )
+            if k in render
         ]
         study = {
             "group": f"match-{mid}",
@@ -254,6 +424,14 @@ def check():
         helper = root / "replaylab.exe"
         shutil.copy2(__file__, helper)
         helper.chmod(0o700)
+        for legacy in (
+            "replaylab-batch.exe",
+            "replaylab-entities.exe",
+            "replaylab-studio.exe",
+        ):
+            path = root / legacy
+            path.write_text("#!/bin/sh\nexit 9\n")
+            path.chmod(0o700)
         (root / "game/citadel").mkdir(parents=True)
         shutil.copyfile(Path(__file__).with_name("classes.json"), root / "classes.json")
         for mid in [10, 20, 30]:
@@ -283,6 +461,8 @@ def check():
             if (result.returncode == 0) != valid:
                 raise RuntimeError(f"{args} {result.stdout} {result.stderr}")
 
+            return result.stdout
+
         profile = root / "profile.json"
         job = {
             "classes": ["hero_52", "hero_1"],
@@ -292,6 +472,9 @@ def check():
             "reserve_gib": 1,
         }
         save(profile, job)
+        run("download", "10", "20")
+        run("collect", "0", valid=False)
+        run("browse", "--limit", "0", valid=False)
         run("plan", profile)
         dest = root / "job"
         run("run", profile, dest)
@@ -312,13 +495,250 @@ def check():
         run("verify", dest)
         run("filter", output, root / "subset", "hero_52")
         assert dataset.verify(root / "subset")["boxes"] == {"hero_52": 3}
+        collection = root / "collect"
+        goals = ["--positives", "1", "--instances", "2"]
+        run("collect", profile, collection, *goals)
+        state = collection / "collection.json"
+        assert read(state)["done"] == [10] and read(state)["reason"] == "wave limit"
+        # Replay a crash after publishing the revision but before committing the checkpoint.
+        save(state, read(state) | {"done": []})
+        run("collect", profile, collection, *goals)
+        assert read(state)["done"] == [10]
+        (collection / "pause.request").touch()
+        run("collect", profile, collection, *goals)
+        assert read(state)["reason"] == "paused"
+        (collection / "pause.request").unlink()
+        run("collect", profile, collection, "--max-matches", "3", *goals)
+        assert (
+            read(state)["done"] == [10, 20, 30] and read(state)["reason"] == "exhausted"
+        )
+        stats = json.loads(run("coverage", collection, *goals))
+        assert not stats["complete"] and all(
+            r["positives"] == r["instances"] == r["instance_deficit"] == 1
+            for r in stats["classes"]
+        )
+        run("collect", profile, collection, "--positives", "1", "--instances", "1")
+        assert read(state)["reason"] == "complete"
+        save(profile, job | {"classes": ["hero_1", "hero_6", "hero_52"]})
+        run("expand", profile, collection)
+        assert json.loads(run("coverage", collection))["classes"][1]["positives"] == 0
+        save(profile, job)
+        first = root / "first-copy"
+        pair = ["trooper_medic_sapphire", "trooper_ranged_sapphire"]
+        save(profile, job | {"classes": pair})
+        run("run", profile, first)
+        seed = first / "dataset"
+        assert read(seed / "classes.json") == pair
+        original_files = {
+            p.relative_to(seed): sha(p) for p in seed.rglob("*") if p.is_file()
+        }
+        for names in [
+            pair + ["hero_6"],
+            pair,
+            ["hero_6"],
+            pair + ["hero_6"],
+            ["all"],
+            ["all"],
+        ]:
+            save(profile, job | {"classes": names})
+            run("run", profile, first)
+            current = dataset.current(first)
+            assert read(current / "classes.json")[:3] == pair + ["hero_6"]
+            assert all(sha(seed / p) == h for p, h in original_files.items())
+            for p, h in original_files.items():
+                if p.parts[0] in ("images", "labels"):
+                    assert sha(current / p) == h
+            dataset.verify(current)
+        assert len(read(current / "classes.json")) == 70
+        run("platform", first, root / "expanded.zip")
+        legacy = root / "legacy"
+        shutil.copytree(seed, legacy)
+        (legacy / "id-map.json").unlink()
+        report = read(legacy / "report.json")
+        del report["render_classes"]
+        save(legacy / "report.json", report)
+        run("expand", profile, legacy)
+        assert dataset.verify(legacy)["review_required"]
+        run("platform", legacy, root / "unreviewed.zip", valid=False)
+        pointer = (legacy / "active.json").read_bytes()
+        (legacy / "active.json").unlink()
+        for _ in range(2):
+            run("expand", profile, legacy)
+            assert (legacy / "active.json").read_bytes() == pointer
+        save(profile, job)
         output.rename(root / "first")
         run("run", profile, dest)
         assert (dest / "work/10-00000/resumed").is_file()
         original.write_bytes(b"changed")
         run("run", profile, dest, valid=False)
         save(profile, job | {"classes": ["soul_ready"]})
+        run("plan", profile)
         run("run", profile, root / "orbs")
+        save(profile, job | {"classes": ["soul_ready", "soul_closed"]})
+        run("plan", profile)
+        run("run", profile, root / "both-shells")
+        closed = root / "both-shells/work/10-soul_closed/event-plan.json"
+        assert (
+            read(closed)["options"]["before"]
+            and not read(root / "both-shells/work/10-soul_ready/event-plan.json")[
+                "options"
+            ]["before"]
+        )
+        shutil.copyfile(root / "both-shells/work/10-soul_ready/event-plan.json", closed)
+        run("run", profile, root / "both-shells", valid=False)
+        save(profile, job | {"classes": ["deadhead"]})
+        measured = root / "measured-events"
+        run("run", profile, measured)
+        dataset.EDITOR = native
+        assert dataset.verify(measured / "for-review")["proposals"] == 2
+        assert "measurement held" in (measured / "for-review/held.jsonl").read_text()
+        run("run", profile, measured)
+        accepted = root / "accepted"
+        assert json.loads(run("coverage", measured))["classes"][0]["instances"] == 1
+        run("export", measured, accepted)
+        assert read(accepted / "classes.json") == ["deadhead"]
+        assert (accepted / "labels/train/m10-deadhead-0.txt").read_text().split() == [
+            "0",
+            "0.5000000000",
+            "0.5000000000",
+            "0.0250000000",
+            "0.0312500000",
+        ]
+        assert json.loads(run("coverage", accepted))["classes"][0]["instances"] == 1
+        run("platform", accepted, root / "accepted.zip")
+        view = measured / "work/10-deadhead/view-000000"
+        for file in (
+            "capture/depth/4.z",
+            "capture/visibility.json",
+            "capture/frame.json",
+            "capture/frame.png",
+            "result.json",
+        ):
+            path = view / file
+            original = path.read_bytes()
+            path.unlink()
+            run("verify", measured, valid=False)
+            if file == "capture/depth/4.z":
+                run("platform", accepted, root / "missing-original.zip", valid=False)
+                run("coverage", accepted, valid=False)
+                assert not (root / "missing-original.zip").exists()
+            path.write_bytes(original)
+        for field, bad in [
+            ("serial", 99),
+            ("pixels", 1279),
+            ("visible_actors", 2),
+            ("bbox", [624, 340, 655, 380]),
+            ("visibility_sha256", "a" * 64),
+        ]:
+            path = view / "result.json"
+            original = path.read_bytes()
+            result = read(path)
+            result["receipt"]["measurement"][field] = bad
+            save(path, result)
+            run("event-proof", view, "deadhead", valid=False)
+            path.write_bytes(original)
+        # Re-hash modified originals so the evidence itself has to be checked.
+        visibility = view / "capture/visibility.json"
+        frame = view / "capture/frame.json"
+        original_proof = {
+            p: p.read_bytes() for p in (visibility, frame, view / "result.json")
+        }
+        for field in (
+            "color_patches",
+            "display",
+            "passes",
+            "actors",
+            "selection",
+            "excluded",
+            "model",
+            "team",
+            "effects",
+            "serial",
+        ):
+            proof = read(visibility)
+            if field == "effects":
+                proof[field] = ["trail"]
+            elif field == "excluded":
+                proof["selection"]["excluded"] = [12]
+            elif field == "model":
+                proof["actors"][0]["model"] = "other.vmdl"
+            elif field == "team":
+                proof["actors"][0]["team"] = 3
+            elif field == "serial":
+                proof["actors"][0]["serial"] += 1
+            else:
+                del proof[field]
+            save(visibility, proof)
+            save(frame, read(frame) | {"visibility_sha256": sha(visibility)})
+            result = read(view / "result.json")
+            result["receipt"]["measurement"]["visibility_sha256"] = sha(visibility)
+            result["receipt"]["evidence"]["capture"] = sha(frame)
+            save(view / "result.json", result)
+            run("event-proof", view, "deadhead", valid=False)
+            for p, b in original_proof.items():
+                p.write_bytes(b)
+        before = read(view / "result.json")
+        for field in ("hp", "state", "damage"):
+            altered = read(view / "result.json")
+            event = altered["receipt"]["requested"]["event"]
+            if field == "damage":
+                event["lifetime"]["messages"][0]["health_lost"] = 0
+            else:
+                event[field] = 0
+            save(view / "result.json", altered)
+            run("event-proof", view, "deadhead", valid=False)
+            save(view / "result.json", before)
+        save(profile, job | {"classes": ["deadhead"], "matches": [10, 20]})
+        waves = measured / "collection-test"
+        run("collect", profile, waves, "--max-matches", "3")
+        assert read(waves / "collection.json")["done"] == [10, 20]
+        assert json.loads(run("coverage", waves))["classes"][0]["instances"] == 1
+        run("platform", waves, root / "events-waves.zip")
+        both = measured / "grouped"
+        save(profile, job | {"classes": ["deadhead", "hero_1"], "matches": [10, 20]})
+        args = [
+            "collect",
+            profile,
+            both,
+            "--continuous",
+            "--max-matches",
+            "2",
+            "--positives",
+            "1",
+            "--instances",
+            "2",
+        ]
+        for _ in range(2):
+            run(*args, valid=False)
+            result = read(both / "collection.json")
+            assert result["done"] == [10, 20] and result["reason"] == "wave limit", (
+                result
+            )
+            assert result["coverage"]["review_required"] is False
+            assert [
+                (r["key"], r["positives"], r["instances"])
+                for r in result["coverage"]["classes"]
+            ] == [("deadhead", 1, 1), ("hero_1", 1, 1)]
+        run(*args[:-1], "1")
+        run("platform", both, root / "combined.zip")
+        unconfirmed = root / "grouped-proposals"
+        run("collect", profile, unconfirmed, "--continuous", valid=False)
+        hold = read(unconfirmed / "collection.json")
+        assert hold["reason"] == "review" and hold["done"] == []
+        assert json.loads(run("coverage", unconfirmed))["review_required"]
+        assert not (unconfirmed / "active.json").exists()
+        small = json.loads(run("states", "--preset", "shootable-small"))["classes"]
+        assert json.loads(run("states", "--preset", "shootable-small-with-souls"))[
+            "classes"
+        ] == small + ["soul_ready"]
+        save(profile, job | {"classes": ["neutral_midboss"]})
+        run("collect", profile, root / "manual", "--continuous", valid=False)
+        manual = read(root / "manual/collection.json")
+        assert (
+            manual["reason"] == "manual classes require review"
+            and not manual["coverage"]["complete"]
+        )
+        save(profile, job | {"classes": ["soul_ready"]})
         blocked = root / "all-held"
         for _ in range(2):
             run("run", profile, blocked, valid=False)
@@ -335,6 +755,10 @@ def check():
         assert read(partial / "held.jsonl")["match"] == 10
         review = root / "orbs/for-review"
         assert dataset.verify(review)["proposals"] == 3
+        held_stats = json.loads(run("coverage", review))
+        assert (
+            held_stats["review_required"] and held_stats["classes"][0]["positives"] == 0
+        )
         assert not list((root / "orbs/work").glob("cameras-*"))
         run("run", profile, root / "orbs")
         save(profile, job | {"classes": ["soul_ready", "hero_1"]})
@@ -346,6 +770,20 @@ def check():
         assert not (root / "discarded").exists()
         run("platform", mixed, root / "unconfirmed.zip", valid=False)
         assert not (root / "unconfirmed.zip").exists()
+        pending = json.loads(
+            run("coverage", mixed.parent, "--positives", "1", "--instances", "1")
+        )
+        assert pending["review_required"] and not pending["complete"]
+        assert [r["key"] for r in pending["classes"]] == ["soul_ready", "hero_1"]
+        assert (
+            pending["classes"][0]["instances"] == 0
+            and pending["classes"][0]["instance_deficit"] == 1
+        )
+        assert (
+            pending["classes"][1]["positive_deficit"]
+            == pending["classes"][1]["instance_deficit"]
+            == 0
+        )
         report_path = mixed / "report.json"
         event_path = mixed / "events.json"
         first = read(event_path)[0]
@@ -361,6 +799,70 @@ def check():
             raise AssertionError("Python accepted an inconsistent event inventory")
 
         original = {f: f.read_bytes() for f in (report_path, event_path, png)}
+        stripped = read(report_path)
+        assert stripped["event_schema"] == 2
+        for field in ("event_holds", "proposals"):
+            stripped.pop(field, None)
+        save(report_path, stripped)
+        event_path.unlink()
+        (mixed / "events").rename(root / "hidden-events")
+        rejected()
+        run("coverage", mixed.parent, valid=False)
+        run("platform", mixed.parent, root / "stripped.zip", valid=False)
+        # Without the obvious review marker, event_schema alone must block the ZIP too.
+        (mixed / "review-classes.json").rename(root / "hidden-selection.json")
+        run("platform", mixed, root / "stripped.zip", valid=False)
+        assert not (root / "stripped.zip").exists()
+        (root / "hidden-selection.json").rename(mixed / "review-classes.json")
+        (root / "hidden-events").rename(mixed / "events")
+        for path, blob in original.items():
+            path.write_bytes(blob)
+        # A pre-render-selector job used the six original manifest fields.
+        legacy_job = root / "legacy-review"
+        shutil.copytree(mixed.parent, legacy_job)
+        legacy_dir = legacy_job / "for-review"
+        work = legacy_job / "work"
+        (work / "render-classes.json").unlink()
+        (legacy_dir / "id-map.json").unlink()
+        for path in (work / "inputs.json", legacy_dir / "report.json"):
+            old = read(path)
+            del old["render_classes"]
+            old.pop("event_schema", None)
+            save(path, old)
+        rows = read(legacy_dir / "events.json")
+        for entry in rows:
+            folder = work / f"{entry['match']}-soul_ready"
+            queue = folder / "event-plan.json"
+            plan = read(queue)
+            del plan["render_classes"]
+            save(queue, plan)
+            path = folder / "view-000000/result.json"
+            result = read(path)
+            result["queue"] = result["receipt"]["evidence"]["queue"] = sha(queue)
+            save(path, result)
+            save(
+                folder / "summary.json",
+                read(folder / "summary.json") | {"views": [result]},
+            )
+            copy = legacy_dir / "events" / entry["split"] / (entry["id"] + ".json")
+            save(copy, result["receipt"])
+            entry["receipt"] = sha(copy)
+            for field in ("view", "recording", "tick", "engine", "target", "serial"):
+                del entry[field]
+        save(legacy_dir / "events.json", rows)
+        run("verify", legacy_job)
+        run("run", profile, legacy_job)
+        dataset.verify(legacy_dir)
+        rows[0]["serial"] = 8
+        save(legacy_dir / "events.json", rows)
+        run("verify", legacy_job, valid=False)
+        # Check the prior unversioned report while retaining its bound event pairs.
+        legacy_report = read(report_path)
+        del legacy_report["event_schema"]
+        save(report_path, legacy_report)
+        run("verify", mixed)
+        dataset.verify(mixed)
+        report_path.write_bytes(original[report_path])
         for problem in ("count", "missing", "extra", "partial", "legacy"):
             extra = png.with_name("untracked.json")
             if problem == "count":
@@ -414,6 +916,53 @@ def check():
         demo.write_bytes(prior)
         run("verify", mixed)
         run("run", profile, root / "orbs", valid=False)
+        calls = [
+            json.loads(line) for line in (root / "argv.jsonl").read_text().splitlines()
+        ]
+        for expected in [
+            ["client-batch", ["hero_52", "hero_1"], False],
+            ["event-batch", ["soul_ready"], True],
+            ["event-batch", ["soul_ready"], False],
+            ["event-batch", ["soul_ready", "hero_1"], False],
+            ["client-batch", ["soul_ready", "hero_1"], False],
+        ]:
+            assert expected in calls, (expected, calls)
+        import library
+        from unittest.mock import patch
+
+        with (
+            patch.multiple(library, BIN=helper, HOME=root),
+            patch.multiple(dataset, STORE=root / "Studio", LIB=root / "library"),
+        ):
+            keys = ["deadhead", "hero_1", "soul_ready"]
+            cfg = dataset.capture_config(
+                dataset.check({"classes": keys, "matches": [10], "reserve_gib": 1})
+            )
+            source = {"client": 6965, "build": 27678042}
+            work = root / "python"
+            work.mkdir()
+            digest = sha(demo)
+            list(dataset.event_batches(10, cfg, source, digest, work, plan_only=True))
+            list(dataset.batches(cfg, source, {10: digest}, work))
+            calls = [
+                json.loads(line)
+                for line in (root / "argv.jsonl").read_text().splitlines()
+            ]
+            assert calls[-3:] == [
+                ["event-batch", keys, True],
+                ["event-batch", keys, True],
+                ["client-batch", keys, False],
+            ]
+            batch = work / "10-00000/batch.json"
+            wrong = read(batch)
+            wrong["client"]["render_classes"].reverse()
+            save(batch, wrong)
+            try:
+                list(dataset.batches(cfg, source, {10: digest}, work))
+            except ValueError as exc:
+                assert "selection" in str(exc)
+            else:
+                raise AssertionError("Changed render selection accepted")
         print(
             "Verified synthetic batches, exact filtering, holdouts, resume, reviews, previews and ZIP"
         )

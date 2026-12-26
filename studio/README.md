@@ -6,7 +6,7 @@ On Zephyr the tool paths and data library are configured. On a new machine, set 
 
 ## Open Studio
 
-Keep the executables beside the studio and native_replay directories. The replaylab-previews.exe helper draws saved labels without launching the game. New batches use replaylab-studio.exe or, when you select an objective, replaylab-entities.exe. Keep replaylab.exe and replaylab-batch.exe so existing batches can resume with their original renderer. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
+Keep the executables beside the studio and native_replay directories. The replaylab-previews.exe helper draws saved labels without launching the game. New targeted batches call replaylab.exe with the resolved class list. Keep the prior replaylab-studio.exe, replaylab-entities.exe and replaylab-batch.exe binaries for jobs pinned to those producers. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
 
 1. In **Replays**, select local recordings with Ctrl or Shift. **Browse public replays** lists recently completed matches. Select one or more and download them. For unavailable recordings try **collect** or import local .dem files. Check the client column and the build picker at the top.
 2. Select **Use in dataset**. The last of multiple selected matches defaults to validation. Adjust the training and holdout sets before starting. The class list controls every visible training label, including bystanders. Start with **None** to pick individual classes. Find class scrolls to the first match.
@@ -142,11 +142,15 @@ The automatic export keeps the native measured free-camera checks. A person has 
 
 In **Dataset**, choose **None** and select the classes for this run. Use Ctrl to combine selections. Search by name or key. **Auto** selects measured classes. **All** includes review classes and fine-grained variants. The list includes internal definitions that may have no visible body. Pick one level of detail for a target to avoid labeling it twice. **Annotate** also allows a custom key when a build introduces something new.
 
-Automatic runs save a finished dataset. If any selection says **[review]**, Studio opens Annotate after capture. These jobs store camera candidates in **for-review**. Their measured boxes are filtered to your choices. New jobs with **soul_ready** or **deadhead** index the recording every eight ticks. They plan isolated event cameras in the requested interval before any fight cameras. Each event type gets up to max_views attempts per match, capped at 128. Zero uses the cap. Event-only jobs skip fight planning. Explicit fight views still apply only to fights. Event frames stay at the original 1280 by 720 capture size. Resume an older job with its original selection and binaries. Start a new job to use event planning. To review a different source, open a folder of clean screenshots or saved event captures in Annotate.
+Automatic runs save a finished dataset. If any selection says **[review]**, Studio opens Annotate after capture. These jobs store camera candidates in **for-review**. Their measured boxes are filtered to your choices. New jobs with **soul_ready**, **soul_closed** or **deadhead** index the recording every eight ticks. They plan isolated event cameras in the requested interval before any fight cameras. Each event type gets up to max_views attempts per match, capped at 128. Zero uses the cap. Event-only jobs skip fight planning. Explicit fight views still apply only to fights. Event frames stay at the original 1280 by 720 capture size. Resume an older job with its original selection and binaries. Start a new job to use event planning. To review a different source, open a folder of clean screenshots or standalone study captures in Annotate. Keep Studio event proposals with their original job.
+
+Keep the job profile, work folder and for-review folder together. On reopen and export, Annotate checks each proposal against the planned event, original camera receipt, replay digest and selected class. When the local demo is available it checks the file contents too. Event matches retain their assigned split. Legacy event saves without a decision digest retain their boxes and need confirmation again.
+
+Filtering a completed measured dataset still supports subsets. An unresolved mixed job lists the review keys that filtering would discard and stops before creating an output. Export confirmed frames in Annotate first. Platform reuse requires the same verified audit as the uploaded export, even when the image and label files have not changed.
 
 - Draw around visible body pixels only. Select the entity name before dragging. Leave out glow, trails, effects, and fully hidden bodies. Check every selected target before confirming. Exclude uncertain frames. Changing the selection clears confirmations.
 - Choose **soul_ready** for a visible open shell. Only matching clean event captures with verified timing and a visible turquoise shell can suggest a box. A regular batch image needs manual review. Leave dark launches out.
-- Choose **deadhead** for Graves's visible, damageable skulls. Studio requires a matching serial, living state and enemy bullet health loss for the same skull. Check the visible body and draw the box. A damage event by itself cannot establish the outline.
+- Choose **deadhead** for Graves's visible, damageable skulls. Studio requires a matching serial, living state and enemy bullet health loss for the same skull. A verified repeated depth mask supplies the box. For a proposal, check the visible body and draw the box. A damage event by itself cannot establish the outline.
 - Keep a recording in one split. For loose screenshots, put each match in the correct train, val or test folder before opening it. Use a separate match for validation. The editor saves review progress next to the files. Keep them together in the same location.
 - Use **Export YOLO** to save confirmed images, labels and marked previews in a new folder. Use **Ultralytics ZIP** inside Annotate to package confirmed frames directly. In the Dataset tab the same button packages an already exported dataset, without pending edits.
 
@@ -160,7 +164,7 @@ From the studio folder in PowerShell, use these commands with your own paths.
 
 For a mixed profile, use `"classes": ["walker", "soul_ready", "deadhead"]`. For the complete list use `["everything"]`. The CLI prints the command to continue in Annotate.
 
-Upload the ZIP in the Datasets section of Ultralytics Platform. Check the detection classes and image counts there before starting training. The root data.yaml references only clean images and their matching YOLO labels. The ZIP excludes previews, replay files, review notes and paths on your computer. ReplayLab itself does not upload data or start training.
+Upload the ZIP in the Datasets section of Ultralytics Platform. Check the detection classes and image counts there before starting training. The root data.yaml references only clean images and their matching YOLO labels. The ZIP excludes previews, replay files, review notes and paths on your computer. The ZIP command and **Ultralytics ZIP** button work offline. Neither starts a cloud operation.
 
 To build the Rust editor, run `cargo build --manifest-path annotator/Cargo.toml --release --locked` from the project root. Copy annotator/target/release/replaylab-annotate.exe beside replaylab.exe. The editor and ZIP writer run independently of Python.
 
@@ -187,3 +191,117 @@ Use the same JSON profile with local match IDs or files and download set to fals
 For a review job, open the job with `.\rust.cmd annotate` and export confirmed frames there. Resume by repeating the original run command. Use the original launcher for review jobs created before support for event cameras.
 
 On Linux, `python3 studio/check_batch.py annotator/target/debug/replaylab-annotate` runs the built controller against temporary fixture executables. It checks the resulting files with the original verifier.
+
+
+## Offline Windows checks for client 6965 and build 27678042
+
+Run from the Studio directory with the matching replaylab.exe and replaylab-annotate.exe beside it. Use a fresh folder for each new case. The native GUI launcher is `.\rust-studio.cmd`. These commands use existing local matches only. The Linux synthetic tests exercise the same CLI arguments. Windows rendering remains a separate check.
+
+~~~powershell
+$work = 'D:\GameStudio\Datasets\EvidenceChecks'
+New-Item -ItemType Directory -Force $work | Out-Null
+function Write-ReplayProfile($File, $Settings) {
+    $text = $Settings | ConvertTo-Json -Depth 10
+    [IO.File]::WriteAllText($File, $text, [Text.UTF8Encoding]::new($false))
+}
+.\rust.cmd builds
+.\rust.cmd local
+.\rust.cmd states --preset events
+.\rust.cmd states --preset shootable-small
+$job = @{matches=@(160831926);classes=@('deadhead');build='installed';download=$false;size=1280;max_views=2}
+foreach ($tick in @(3296,41480)) {
+    $job.start=$tick
+    $job.stop=$tick+1
+    $file="$work\skull-$tick.json"
+    Write-ReplayProfile $file $job
+    .\rust.cmd plan $file
+    .\rust.cmd run $file "$work\skull-$tick"
+    .\rust.cmd verify "$work\skull-$tick"
+    .\rust.cmd coverage "$work\skull-$tick"
+}
+$job.start=0
+$job.stop=4294967295
+$job.classes=@('soul_ready','deadhead')
+Write-ReplayProfile "$work\events.json" $job
+.\rust.cmd run "$work\events.json" "$work\Events"
+.\rust.cmd run "$work\events.json" "$work\Events"
+.\rust.cmd annotate "$work\Events"
+.\rust.cmd export "$work\Events" "$work\Confirmed"
+.\rust.cmd coverage "$work\Confirmed" --positives 1500 --instances 10000
+$job.classes=@('soul_closed','soul_ready')
+Write-ReplayProfile "$work\shells.json" $job
+.\rust.cmd plan "$work\shells.json"
+.\rust.cmd run "$work\shells.json" "$work\Shells"
+~~~
+
+Keep the original job folder in place. Measured event exports retain its local path in the audit so coverage and ZIP creation can repeat the depth checks. The ZIP excludes this path. The event manifest counts retained event pairs, including both proposals and measurements. Review jobs keep original 1280 × 720 images. Only verified depth boxes or manually confirmed frames enter an export. At 640 or 320, measured images receive 280 rows of padding above and below before scaling. Open shells use `orb_window` and closed shells use `orb_closed` with `--before`. Other phases remain unsupported. A proposal with no measurement needs manual review. A contradictory measurement stays held. If all attempts are held, inspect held.jsonl before choosing another window.
+
+~~~powershell
+$pair=@('trooper_medic_sapphire','trooper_ranged_sapphire')
+$job=@{matches=@(160831735);classes=$pair;build='installed';download=$false;size=640;study_stride=16;max_views=33;min_gap=64;encounters='all';views=@{'160831735'=@(36)}}
+Write-ReplayProfile "$work\pair.json" $job
+.\rust.cmd run "$work\pair.json" "$work\First"
+.\rust.cmd verify "$work\First"
+$job.classes=$pair+@('hero_6')
+Write-ReplayProfile "$work\expanded.json" $job
+.\rust.cmd expand "$work\expanded.json" "$work\First"
+.\rust.cmd expand "$work\pair.json" "$work\First"
+.\rust.cmd expand "$work\expanded.json" "$work\First"
+.\rust.cmd coverage "$work\First"
+$job.classes=@('all')
+Write-ReplayProfile "$work\all.json" $job
+.\rust.cmd expand "$work\all.json" "$work\First"
+.\rust.cmd expand "$work\all.json" "$work\First"
+$job.classes=$pair
+$job.matches=@(160831735,160831926)
+$job.validation=@(160831926)
+$job.views=@{}
+Write-ReplayProfile "$work\waves.json" $job
+.\rust.cmd collect "$work\waves.json" "$work\Waves" --max-matches 1 --max-downloads 0
+.\rust.cmd collect "$work\waves.json" "$work\Waves" --max-matches 1 --max-downloads 0
+.\rust.cmd coverage "$work\Waves"
+.\rust.cmd platform "$work\Waves" "$work\Waves.zip"
+~~~
+
+Check the original capture at tick 19628, view 36. Abrams #95 serial 300 must be absent in rendering and the reconstructed actor mask. A missing label alone cannot establish that. The earlier baseline was 67,820 pixels. Studio only checks the renderer's selection receipt and the evidence it receives.
+
+The active revision is named in active.json. Expansion adds permanent IDs without recapturing prior images. The first three IDs in this example stay 0, 1 and 2. Legacy images without exclusion evidence require review before packaging. Use an independent match for validation. ZIP creation requires usable training and validation images. Either match may yield no evidence in a real replay.
+
+Collection checkpoints one match at a time in collection.json. Run the same command to continue. The default goals require both 1,500 training positives and 10,000 instances for every selected class. A zero count is still a deficit. Use `--positives` and `--instances` to change the goals. An unresolved review or disk limit stops the wave. Discovery is off by default. It requires download enabled in the input profile and an explicit discovery limit. A download attempt consumes its allowance before the request.
+
+### Continuous collection
+
+Without `--continuous`, the match limit applies to one invocation and defaults to one. In continuous mode, `--max-matches` caps the whole collection. If omitted, the collector can process the available queue within the other budgets. A rate hold preserves the queue for the next invocation. Continuous mode waits through the interval and service retry deadlines. It checks for a pause every second during a delay. A pause during capture takes effect between matches. Use the same profile and output to resume. These examples only use the local matches in the preceding profile.
+
+~~~powershell
+.\rust.cmd states --preset shootable-small-with-souls
+$dest = "$work\Continuous"
+$collect = @('collect', "$work\waves.json", $dest, '--continuous', '--max-matches', '2', '--max-downloads', '0', '--positives', '1500', '--instances', '10000')
+.\rust.cmd @collect
+.\rust.cmd coverage $dest --positives 1500 --instances 10000
+Get-Content "$dest\collection.json" -Raw | ConvertFrom-Json | Select-Object reason,pending,splits
+
+# From another PowerShell window while collecting, using the same $dest
+New-Item -ItemType File -Force "$dest\pause.request" | Out-Null
+# Once paused, resume from the original PowerShell window
+Remove-Item "$dest\pause.request"
+.\rust.cmd @collect
+~~~
+
+Continuous mode exits nonzero when review is needed, a limit is reached or the queue runs out before both goals are met. The small offline example will usually exhaust its limit. Check the saved reason. A pause exits normally. Increase the absolute limits to grant more work. Match attempts that yielded no eligible frames still use a slot. Newly assigned continuous matches ending in 8 go to validation and those ending in 9 go to test, with other IDs used for training. Explicit validation and test assignments take priority. Existing wave assignments stay fixed.
+
+Discovery requires a profile with `download` enabled, a positive `--max-downloads` and `--discover N` between 1 and 100. Each refresh takes up to N previously unseen IDs from the latest feed. Two consecutive empty refreshes end the run. `--max-pages` defaults to eight continuous discovery attempts per job. Throttled requests consume attempts. `--interval-seconds` defaults to ten. The native fetcher also enforces its own retry deadline and library budget. Interrupted downloads stay charged. Verified recordings already present in the library can resume without another download. Unavailable IDs retain their reason and are skipped unless the recording later appears locally.
+
+The Small + souls preset adds only `soul_ready` to Small only. A shell needs original mask proof or a manual decision. A wave with any unresolved proposals waits for Annotate before publication. Keep the wave folders with the collection so measured event exports can be verified again.
+
+## Optional Platform panel on Windows
+
+Opening **Platform** in Annotate makes no network request. **Connect** checks the workspace that issued the API key. The first successful connection saves the key in Windows Credential Manager under `ReplayLab/Ultralytics/v1`. Leave the field blank on subsequent connections. **Switch account** resets the form. To remove the saved key, delete its entry in Windows Credential Manager.
+
+1. Choose a completed YOLO export folder. For reviewed jobs first use **Export YOLO** to write confirmed frames. Changes in the editor are excluded until you export again.
+2. Enter a new dataset slug. **Upload private dataset** validates the export and packages it in a temporary directory on a background thread. It creates a private detection dataset and reads it back before requesting a signed URL. The workspace, ID, slug, privacy, task, class order and local fingerprint must match before the transfer and ingestion. If a transfer fails after creation, the remote dataset may remain empty. No automatic retry or deletion occurs.
+3. **Check / reuse** checks ingestion and compares the workspace, dataset ID, ordered classes, split counts, annotations, stored fingerprint and verified revision. Repeat this check if the dataset is processing. Use a fresh slug for a changed dataset. Local bindings live under `%LOCALAPPDATA%\ReplayLab\Platform`. The fingerprint tracks what ReplayLab sent. It cannot independently verify every byte stored by the service.
+4. Enter an existing detection project and model slug, GPU type, base weights, epochs, image size and batch size. **Estimate cost** shows the payer, rate, estimate and any replacement warning. Actual duration can raise the bill above the estimate.
+5. **Approve charges and start once** is the only billable action. It checks the export, remote dataset, model, settings and estimate again. A changed estimate requires new approval. **Check training** reads current status on demand. An uncertain start blocks subsequent starts for that model on this machine. Check the Platform dashboard before taking further action. There is no automatic retry.
+
+The [Platform REST reference](https://docs.ultralytics.com/platform/api/) describes the service contract. This integration has synthetic transport coverage only. Windows credential storage, storage provider compatibility, ingestion and billing have not been tested with a live account.

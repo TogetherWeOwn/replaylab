@@ -367,6 +367,16 @@ class Jobs(ttk.Frame):
             btn(keys, text, lambda prefix=k: self.group(prefix)).pack(
                 side="left", padx=(0, 4)
             )
+        presets = ttk.Frame(side)
+        presets.pack(fill="x")
+        for text, key in [
+            ("Shootable", "shootable"),
+            ("Small only", "shootable-small"),
+            ("Small + souls", "shootable-small-with-souls"),
+            ("Open souls", "souls"),
+            ("Exclude large", "exclude"),
+        ]:
+            btn(presets, text, lambda key=key: self.preset(key)).pack(side="left")
         find = ttk.Frame(side)
         find.pack(fill="x", pady=(0, 6))
         label(find, "Find class", SUB).pack(side="left", padx=(0, 6))
@@ -440,6 +450,23 @@ class Jobs(ttk.Frame):
                 "end", f"  {short_name(k, self.app.names)}{suffix}   ·   {k}"
             )
             if k in current:
+                self.classbox.selection_set(i)
+        self.selection_info()
+
+    def preset(self, name):
+        spec = lib.read(lib.HERE / "targets.json")
+        keys = set(
+            self.selected()
+            if name == "exclude"
+            else spec["shootable_for_souls" if name == "souls" else "shootable"]
+        )
+        if name == "shootable-small-with-souls":
+            keys.add("soul_ready")
+        if name in ("exclude", "shootable-small", "shootable-small-with-souls"):
+            keys.difference_update(spec["large"])
+        self.classbox.selection_clear(0, "end")
+        for i, k in enumerate(lib.ENTITIES):
+            if k in keys:
                 self.classbox.selection_set(i)
         self.selection_info()
 

@@ -1,5 +1,22 @@
-//! Review suggestions only. A replay projection is not a visible silhouette.
-use crate::transient::{Evidence, Target as Kind, bullet};
+//! Review proposals and validate original event captures before accepting depth measurements.
+use crate::transient::{Evidence, bullet};
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    OrbWindow,
+    OrbClosed,
+    Deadhead,
+}
+impl Kind {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::OrbWindow => crate::transient::Target::OrbWindow.key(),
+            Self::OrbClosed => "soul_closed",
+            Self::Deadhead => crate::transient::Target::Deadhead.key(),
+        }
+    }
+}
+
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
 use serde::{Deserialize, Serialize};
@@ -50,7 +67,7 @@ struct Launch {
 
 impl Target {
     fn open(&self) -> bool {
-        if self.identity != "orb_window"
+        if !matches!(self.identity.as_str(), "orb_window" | "orb_closed")
             || self.other_candidates != 0
             || self.clear != 15
             || self.foreground != 0
@@ -71,7 +88,13 @@ impl Target {
             && l.launch >= 0
             && l.start > 0.0
             && l.start < l.open
-            && l.open + GUARD <= now
+            && l.open < l.close
+            && now >= l.start + GUARD
+            && if self.identity == "orb_closed" {
+                now <= l.open - GUARD
+            } else {
+                l.open + GUARD <= now
+            }
             && now < l.close - GUARD
             && self.engine >= l.first_net
             && self.engine.checked_add(3).is_some_and(|t| t <= l.last_net)
@@ -262,7 +285,7 @@ pub fn suggest(path: &Path) -> Result<Vec<(String, [u32; 4])>> {
     let Some((c, bytes)) = capture(path)? else {
         return Ok(vec![]);
     };
-    if !c.requested.open() {
+    if c.requested.identity != "orb_window" || !c.requested.open() {
         return Ok(vec![]);
     }
     let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.into_rgb8();
@@ -329,7 +352,10 @@ pub fn inventory(root: &Path, report: &Value) -> Result<Option<Vec<Value>>> {
     let present = manifest.try_exists()?;
     ensure!(
         present == report.get("proposals").is_some()
-            && (present || (!dir.try_exists()? && report.get("event_holds").is_none())),
+            && (present
+                || (!dir.try_exists()?
+                    && report.get("event_holds").is_none()
+                    && report.get("event_schema").is_none())),
         "Event inventory changed"
     );
     if !present {
@@ -358,7 +384,13 @@ pub fn inventory(root: &Path, report: &Value) -> Result<Option<Vec<Value>>> {
 }
 
 /// Tie a Studio proposal to the original batch, not just its adjacent JSON copy.
-pub fn verify_job(job: &Path, root: &Path, row: &Value, path: &Path, key: &str) -> Result<()> {
+pub fn verify_job(
+    job: &Path,
+    root: &Path,
+    row: &Value,
+    path: &Path,
+    key: &str,
+) -> Result<Option<[u32; 4]>> {
     let receipt = document(&path.with_extension("json"))?;
     let request = &receipt["requested"];
     let mid = row["match"].as_u64().context("Missing event match")?;
@@ -377,6 +409,12 @@ pub fn verify_job(job: &Path, root: &Path, row: &Value, path: &Path, key: &str) 
     let inputs = document(&work.join("inputs.json"))?;
     let config = document(&job.join("job.json"))?;
     let selection = document(&root.join("review-classes.json"))?;
+    if let Some(keys) = inputs.get("render_classes") {
+        ensure!(
+            *keys == selection && *keys == document(&work.join("render-classes.json"))?,
+            "Renderer inputs changed"
+        );
+    }
     let split = if config["test"]
         .as_array()
         .is_some_and(|v| v.contains(&row["match"]))
@@ -399,6 +437,12 @@ pub fn verify_job(job: &Path, root: &Path, row: &Value, path: &Path, key: &str) 
     let batch = work.join(format!("{mid}-{key}"));
     let plan_bytes = fs::read(batch.join("event-plan.json"))?;
     let plan: Value = serde_json::from_slice(&plan_bytes)?;
+    ensure!(
+        plan.get("render_classes")
+            .or_else(|| plan["options"].get("render_classes"))
+            == inputs.get("render_classes"),
+        "Renderer selection differs from event plan"
+    );
     let dir = batch.join(format!("view-{index:06}"));
     let result = document(&dir.join("result.json"))?;
     let capture = dir.join("capture");
@@ -422,7 +466,12 @@ pub fn verify_job(job: &Path, root: &Path, row: &Value, path: &Path, key: &str) 
             && plan["demo"] == *digest
             && plan["match_id"] == mid
             && plan["rows"][index] == *request
-            && result["status"] == "proposal"
+            && (result["status"] == "proposal"
+                || (result["status"] == "measured" && receipt["measurement"].is_object()))
+            && plan["options"]
+                .get("before")
+                .map_or(Some(false), Value::as_bool)
+                == Some(key == "soul_closed")
             && result["match"] == mid
             && result["class"] == key
             && result["tick"] == tick
@@ -471,7 +520,17 @@ pub fn verify_job(job: &Path, root: &Path, row: &Value, path: &Path, key: &str) 
             && row["image"] == crate::data::hash(&fs::read(capture.join("frame.png"))?),
         "Original event capture changed"
     );
-    Ok(())
+    if receipt.get("measurement").is_some_and(|m| !m.is_null()) {
+        ensure!(
+            inputs.get("render_classes") == Some(&selection)
+                && plan["options"]["kind"] == if key == "deadhead" { "deadhead" } else { "orb" }
+                && inputs["source"]["client"] == 6965
+                && inputs["source"]["build"] == 27678042,
+            "Missing measurement selection or build"
+        );
+        return Ok(Some(crate::measurement::verify(&dir, key)?));
+    }
+    Ok(None)
 }
 
 fn sha256(v: &str) -> bool {
@@ -486,12 +545,23 @@ pub fn proposal(path: &Path, group: &str, digest: &str) -> Result<Kind> {
         "Event receipt changed"
     );
     let (c, _) = capture(path)?.context("Missing event receipt")?;
+    validate(c, path, group)
+}
+pub fn validate_original(receipt: &Value, path: &Path) -> Result<Kind> {
+    let c: Capture = serde_json::from_value(receipt.clone())?;
+    let group = c.match_id.context("Missing match")?.to_string();
+    validate(c, path, &group)
+}
+fn validate(c: Capture, path: &Path, group: &str) -> Result<Kind> {
     let t = &c.requested;
     let kind: Kind = serde_json::from_value(Value::String(t.identity.clone()))?;
     ensure!(
         matches!(c.evidence,Some(Evidence::Proposal{queue,capture}) if sha256(&queue) && sha256(&capture))
             && c.match_id.is_some_and(|m| m.to_string() == group)
             && c.demo_sha256.as_deref().is_some_and(sha256)
+            && c.reported_demo_tick == t.tick
+            && t.mode == "fly"
+            && t.center.iter().all(|v| (0.0..1.0).contains(v))
             && c.reported_engine_tick == Some(t.engine)
             && c.view.as_deref() == Some("clean")
             && c.dimensions == Some([1280, 720])
@@ -501,7 +571,7 @@ pub fn proposal(path: &Path, group: &str, digest: &str) -> Result<Kind> {
             && t.foreground == 0
             && t.mask == 0
             && match kind {
-                Kind::OrbWindow => t.open(),
+                Kind::OrbWindow | Kind::OrbClosed => t.open(),
                 Kind::Deadhead =>
                     t.event["hp"].as_i64().is_some_and(|hp| hp > 0)
                         && t.event["state"].as_u64().is_some_and(|state| bullet(
@@ -519,6 +589,13 @@ pub fn proposal(path: &Path, group: &str, digest: &str) -> Result<Kind> {
 pub fn validate_box(path: &Path, kind: Kind, bbox: [u32; 4], im: &RgbImage) -> Result<()> {
     let [l, t, r, b] = bbox;
     match kind {
+        Kind::OrbClosed => {
+            let crop = image::imageops::crop_imm(im, l, t, r - l, b - t).to_image();
+            ensure!(
+                crop.pixels().any(|p| p != crop.get_pixel(0, 0)),
+                "No visible closed shell detail"
+            );
+        }
         Kind::OrbWindow => {
             let proposals = suggest(path)?;
             let (_, [x, y, u, v]) = proposals
@@ -562,8 +639,14 @@ pub fn review_hint(path: &Path) -> Result<Option<String>> {
         return Ok(None);
     };
     let t = &c.requested;
+    if document(&path.with_extension("json")).is_ok_and(|r| r["measurement"].is_object()) {
+        return Ok(Some("Depth measurement supplied. Only verified original masks are accepted. Exclude uncertain captures.".into()));
+    }
     let hint = match t.identity.as_str() {
-        "orb_closed" => "Closed launch. Leave this orb unboxed.",
+        "orb_closed" if t.open() => {
+            "Closed shell only. Never assign the open soul class. Exclude glow and trails."
+        }
+        "orb_closed" => "Unverified closed phase. Skip this frame.",
         "orb_window" if t.open() => {
             "Check the open shell. Adjust or remove any suggestion before confirming. Exclude glow and trail."
         }
