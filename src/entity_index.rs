@@ -318,6 +318,41 @@ pub(crate) fn compile(paths: &[std::path::PathBuf], out: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn compile_inventory(declared: serde_json::Value, states: serde_json::Value) -> Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("observed.json");
+        let schema = dir.path().join("schema.json");
+        let out = dir.path().join("catalog.json");
+        for (path, group) in [
+            (&schema, json!({"declared":declared})),
+            (&data, json!({"states":states})),
+        ] {
+            std::fs::write(
+                path,
+                json!({"schema":1,"client":6965,"types":{"Actor":group}}).to_string(),
+            )?;
+        }
+        let result = compile(&[data, schema], &out);
+        assert_eq!(out.exists(), result.is_ok());
+        result
+    }
+    #[test]
+    fn a_boolean_state_cannot_acquire_a_third_value() {
+        use serde_json::json;
+        let declared = json!({"m_bState":"bool"});
+        assert!(compile_inventory(declared.clone(), json!({"m_bState":{"0":6,"1":9}})).is_ok());
+        for number in ["2", "-1"] {
+            assert!(compile_inventory(declared.clone(), json!({"m_bState":{(number):8}})).is_err());
+        }
+    }
+    #[test]
+    fn observed_health_is_not_a_selectable_state() {
+        use serde_json::json;
+        let declared = json!({"m_bActive":"bool","m_eSkullState":"int32"});
+        assert!(compile_inventory(declared.clone(), json!({"m_eSkullState":{"2":7}})).is_ok());
+        assert!(compile_inventory(declared, json!({"m_iHealth":{"52":7}})).is_err());
+    }
     #[test]
     fn no_positions_names_or_health_values_become_classes() {
         assert_eq!(
