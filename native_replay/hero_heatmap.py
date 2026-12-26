@@ -43,41 +43,62 @@ def tracks(paths, client, hero, team):
 def captures(paths, client, hero, team):
     from client_plan import read_document
     from hero_batch import inspect
+    from hero_plan import validate_header, vector
 
-    groups = defaultdict(dict)
+    batches = defaultdict(list)
     for path in sorted(paths):
         plan = read_document(path / "batch.json")
         h = plan["header"]
-        if client and client != h["client"]:
-            continue
-        for receipt in sorted(path.glob("*/review.json")):
-            info = read_document(receipt)
-            job = info["job"]
+        validate_header(h)
+        if not client or client == h["client"]:
+            batches[h["match"]].append((path, plan))
+
+    for match, sources in sorted(batches.items()):
+        group = {}
+        original = sources[0][1]["header"]
+        for path, plan in sources:
+            h = plan["header"]
             require(
-                all(plan[k] == v for k, v in job.items() if k != "events"),
-                "Mixed capture batch",
+                h["recording"] == original["recording"]
+                and h["client"] == original["client"],
+                "Different recordings share a match ID",
             )
-            checked = inspect(receipt.parent, job)
-            if checked["status"] == "held":
-                continue
-            for event, item in zip(job["events"], checked["frames"], strict=True):
-                if (hero and event["hero"] != hero) or (team and event["team"] != team):
+            for folder in sorted(path.iterdir()):
+                if not folder.is_dir() or folder.name.startswith(".follow-"):
                     continue
-                match = h["match"]
-                key = event["tick"], event["entity"]
-                sample = dict(
-                    match=match,
-                    client=h["client"],
-                    camera=item["frame"]["camera"],
-                    **event,
-                )
+                require(not folder.is_symlink(), "Unexpected batch link")
+                job = read_document(folder / "review.json")["job"]
                 require(
-                    groups[match].get(key, sample) == sample,
-                    "Conflicting camera samples",
+                    {k: v for k, v in job.items() if k != "events"}
+                    == {k: v for k, v in plan.items() if k != "selection"},
+                    "Mixed capture batch",
                 )
-                groups[match][key] = sample
-    for mid, group in sorted(groups.items()):
-        yield mid, list(group.values())
+                checked = inspect(folder, job)
+                if checked["status"] == "held":
+                    continue
+                for event, item in zip(job["events"], checked["frames"], strict=True):
+                    if (hero and event["hero"] != hero) or (
+                        team and event["team"] != team
+                    ):
+                        continue
+                    frame = item["frame"]
+                    require(
+                        frame["tick"] == event["tick"]
+                        and frame["engine_tick"] == event["engine_tick"]
+                        and vector(frame["camera"], 7, 65536)
+                        and 0 < frame["camera"][6] < 179,
+                        "Invalid camera observation",
+                    )
+                    key = event["tick"], event["entity"]
+                    sample = dict(
+                        match=match, client=h["client"], camera=frame["camera"], **event
+                    )
+                    require(
+                        group.get(key, sample) == sample, "Conflicting camera samples"
+                    )
+                    group[key] = sample
+        if group:
+            yield match, [group[key] for key in sorted(group)]
 
 
 def aggregate(inputs, source, count, seed):
