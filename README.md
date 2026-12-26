@@ -2,11 +2,13 @@
 
 For a Windows desktop player, public replay browser and unattended multi-match YOLO exports, start with the [ReplayLab Studio guide](studio/README.md).
 
-Private Windows research project for offline Deadlock replay datasets. One class represents one hero identity across teams and viewpoints. A player, ally and opponent with the same hero ID share the same training label. Relationship data stays in local replay metadata.
+ReplayLab builds datasets from offline Deadlock recordings on Windows. One class represents one hero identity across teams and viewpoints. A player, ally and opponent with the same hero ID share the same training label. Relationship data stays in local replay metadata.
 
 Keep game assets, replays, generated geometry, captures, datasets, trained weights and local configuration outside this repository. Only use recordings you have permission to process. No live match controls or account credentials are needed.
 
-The app creates review candidates and audited dataset exports. There is no model training, inference, upload, LLM or live-match input in these binaries. Every example here uses an offline replay.
+The replay engine creates review candidates and audited dataset exports from recordings. You can generate a dataset without an Ultralytics account. [Studio](studio/README.md#continuous-collection) can also collect more public recordings until the selected classes reach their training targets.
+
+[Ultralytics Platform](studio/README.md#use-platform-from-powershell) is optional. Studio can upload a verified dataset to a private workspace and estimate the cost of a remote training run. Starting training requires a separate confirmation and can spend credits.
 
 ## Run locally
 

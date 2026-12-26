@@ -124,6 +124,69 @@ struct View {
     zone: Value,
     #[serde(default)]
     rays: Vec<u32>,
+    bystanders: Option<Vec<Bystander>>,
+}
+
+pub(crate) type Deficits = BTreeMap<String, u64>;
+
+#[derive(Deserialize)]
+struct Bystander {
+    class: String,
+    clear: usize,
+    class_in_scope: Option<bool>,
+    transitioning: Option<bool>,
+}
+
+fn spread_training_views(selected: &mut Vec<usize>, views: &[View], needs: &Deficits) {
+    use std::cmp::Reverse;
+    let mut used = BTreeMap::<&str, usize>::new();
+    let mut ordered = Vec::with_capacity(selected.len());
+    for id in selected.drain(..) {
+        let v = &views[id];
+        let others = v
+            .bystanders
+            .iter()
+            .flatten()
+            .filter(|b| {
+                b.clear > 0 && b.class_in_scope == Some(true) && b.transitioning == Some(false)
+            })
+            .map(|b| b.class.as_str());
+        let target = std::iter::once(v.class.as_str())
+            .chain(others)
+            .filter_map(|key| needs.get(key).filter(|&&n| n > 0).map(|&n| (key, n)))
+            .min_by_key(|(key, n)| (used.get(key).copied().unwrap_or_default(), Reverse(*n)));
+        let rank = if let Some((key, miss)) = target {
+            let count = used.entry(key).or_default();
+            *count += 1;
+            (*count, Reverse(miss))
+        } else {
+            (usize::MAX, Reverse(0))
+        };
+        ordered.push((rank, id));
+    }
+    ordered.sort_by_key(|&(rank, _)| rank);
+    selected.extend(ordered.into_iter().map(|(_, i)| i));
+}
+
+fn camera_needs(file: &Path, current: &Deficits, selected: &[String]) -> Result<Deficits> {
+    // Older camera plans predate quota ranking. Preserve their original order.
+    let saved: Deficits = if file.try_exists()? {
+        read(file)?
+            .get("training_deficits")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default()
+    } else {
+        current.clone()
+    };
+    ensure!(
+        saved
+            .iter()
+            .all(|(key, n)| *n > 0 && selected.contains(key)),
+        "Invalid camera priority"
+    );
+    Ok(saved)
 }
 
 fn choose(
@@ -132,6 +195,7 @@ fn choose(
     mid: u32,
     preferred: &[String],
     ranked: BTreeSet<usize>,
+    needs: &Deficits,
 ) -> Result<Vec<usize>> {
     if let Some(ids) = job.views.get(&mid.to_string()) {
         ensure!(
@@ -170,6 +234,9 @@ fn choose(
         }
     }
     selected.sort_by_key(|&i| (!preferred.contains(&views[i].class), !ranked.contains(&i)));
+    if !needs.is_empty() && job.max_views > 0 && selected.len() > job.max_views {
+        spread_training_views(&mut selected, views, needs);
+    }
     let mut seen = BTreeSet::new();
     let (mut unique, other): (Vec<_>, Vec<_>) = selected
         .into_iter()
@@ -186,6 +253,7 @@ struct Match<'a> {
     work: &'a Path,
     job: &'a Job,
     keys: &'a Selection,
+    needs: &'a Deficits,
     targeted: bool,
     source: &'a Value,
     mid: u32,
@@ -369,16 +437,21 @@ impl Match<'_> {
             .map(|r| Ok(serde_json::from_value(r["study_view"].clone())?))
             .collect::<Result<_>>()?;
         let views: Vec<View> = serde_json::from_reader(fs::File::open(plan.join("views.json"))?)?;
-        let mut ids = choose(&views, j, mid, &self.keys.measured, ranked)?;
+        let receipt = self.work.join(format!("cameras-{mid}.json"));
+        let needs = camera_needs(&receipt, self.needs, &self.keys.measured)?;
+        let mut ids = choose(&views, j, mid, &self.keys.measured, ranked, &needs)?;
         println!("Match {mid} · {} cameras", ids.len());
         let Some(export) = output else { return Ok(()) };
         if j.share_scene && ids.len() > 32 {
             ids.sort_by_key(|i| views[*i].tick)
         }
-        pin(&self.work.join(format!("cameras-{mid}.json")), &{
+        pin(&receipt, &{
             let mut cameras = json!({"ids":ids,"plan":sha(&plan.join("views.json"))?,"queue":sha(&plan.join("queue.json"))?});
             if self.targeted {
                 cameras["render_classes"] = json!(self.keys.requested);
+            }
+            if !needs.is_empty() {
+                cameras["training_deficits"] = json!(needs);
             }
             cameras
         })?;
@@ -503,6 +576,15 @@ impl Match<'_> {
 }
 
 pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBuf> {
+    execute_with_targets(profile, dest, draw, &Deficits::new())
+}
+
+pub(crate) fn execute_with_targets(
+    profile: &Path,
+    dest: Option<&Path>,
+    draw: bool,
+    needs: &Deficits,
+) -> Result<PathBuf> {
     let root = home()?;
     let mut value = studio::defaults(&[]);
     let raw = read(profile)?;
@@ -689,6 +771,7 @@ pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBu
             work: &work,
             job: &job,
             keys: &keys,
+            needs,
             targeted,
             source: &source,
             mid,
@@ -726,6 +809,78 @@ pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBu
 }
 
 #[test]
+fn limited_training_views_include_the_missing_class() -> Result<()> {
+    let mut job: Job = serde_json::from_value(studio::defaults(&[1]))?;
+    let rare = "neutral_bookmoth";
+    let common = "trooper_melee_amber";
+    let keys = vec![common.into(), rare.into()];
+    let mut views = (0..8)
+        .map(|zone| json!({"tick":3000 + zone * 128, "zone":zone,"class":common,"rays":[12,12]}))
+        .collect::<Vec<_>>();
+    views.push(json!({"tick":5000,"zone":5,"class":rare,"rays":[0,15]}));
+    views.push(json!({"tick":5200,"zone":6,"class":rare,"rays":[15,15]}));
+    let views: Vec<View> = serde_json::from_value(json!(views))?;
+    let ranked = BTreeSet::from_iter(0..8);
+    let needs = Deficits::from([(common.into(), 1), (rare.into(), 100)]);
+    let picked = choose(&views, &job, 1, &keys, ranked.clone(), &needs)?;
+    assert!(
+        picked.contains(&9),
+        "The only clear Bookmoth was dropped: {picked:?}"
+    );
+    assert!(!picked.contains(&8));
+    assert_eq!(picked.len(), 8);
+    assert_eq!(picked[0], 9);
+    assert_eq!(
+        choose(&views, &job, 1, &keys, ranked.clone(), &Deficits::new())?,
+        (0..8).collect::<Vec<_>>()
+    );
+    job.views.insert("1".into(), vec![5, 0]);
+    assert_eq!(choose(&views, &job, 1, &keys, ranked, &needs)?, [5, 0]);
+    Ok(())
+}
+
+#[test]
+fn missing_targets_in_the_background_must_be_clear_and_stable() -> Result<()> {
+    let mut job: Job = serde_json::from_value(studio::defaults(&[1]))?;
+    job.max_views = 1;
+    let common = "hero_6";
+    let rare = "neutral_bookmoth";
+    let keys = vec![common.into(), rare.into()];
+    let needs = Deficits::from([(rare.into(), 42)]);
+    let mut rows = vec![json!({"class":common,"zone":0,"tick":3000,"rays":[6,20]})];
+    for (i, (clear, changing, scope)) in [
+        (0, false, true),
+        (24, true, true),
+        (24, false, false),
+        (24, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rows.push(json!({"class":common,"zone":i+1,"tick":4000+i*128,"rays":[32,34],
+             "bystanders":[{"class":rare,"clear":clear,"transitioning":changing,"class_in_scope":scope}]}));
+    }
+    let views = serde_json::from_value::<Vec<View>>(json!(rows))?;
+    assert_eq!(
+        choose(&views, &job, 1, &keys, BTreeSet::from([0, 1, 2, 3]), &needs)?,
+        [4]
+    );
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("cameras-1.json");
+    assert_eq!(camera_needs(&file, &needs, &keys)?, needs);
+    save(&file, &json!({"ids":[4],"training_deficits":needs}))?;
+    assert_eq!(
+        camera_needs(&file, &Deficits::from([(common.into(), 100)]), &keys)?,
+        needs
+    );
+    assert!(camera_needs(&file, &needs, &[common.into()]).is_err());
+    let old = dir.path().join("cameras-2.json");
+    save(&old, &json!({"ids":[0]}))?;
+    assert!(camera_needs(&old, &needs, &keys)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn selection_and_spacing() -> Result<()> {
     let all = selection(&["everything".into()])?;
     assert!(all.review);
@@ -751,14 +906,22 @@ fn selection_and_spacing() -> Result<()> {
             class: "hero_1".into(),
             zone: json!(zone),
             rays: vec![1, 1],
+            bystanders: None,
         })
         .collect();
     let ranked = BTreeSet::from([3]);
     assert_eq!(
-        choose(&views, &job, 1, &all.measured, ranked.clone())?,
+        choose(
+            &views,
+            &job,
+            1,
+            &all.measured,
+            ranked.clone(),
+            &Deficits::new()
+        )?,
         [3, 4, 2, 0]
     );
     job.views.insert("1".into(), vec![1, 1]);
-    assert!(choose(&views, &job, 1, &all.measured, ranked).is_err());
+    assert!(choose(&views, &job, 1, &all.measured, ranked, &Deficits::new()).is_err());
     Ok(())
 }

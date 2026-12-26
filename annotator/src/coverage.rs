@@ -376,7 +376,7 @@ trait Runtime {
     fn wait(&mut self) -> Result<()>;
     fn discover(&mut self) -> Result<Reply<Vec<u32>>>;
     fn fetch(&mut self, home: &Path, build: &str, mid: u32, budget: u64) -> Result<Reply<()>>;
-    fn render(&mut self, file: &Path, wave: &Path) -> Result<PathBuf>;
+    fn render(&mut self, file: &Path, wave: &Path, needs: &batch::Deficits) -> Result<PathBuf>;
 }
 struct Offline;
 fn cooldown(home: &Path) -> Result<u64> {
@@ -438,9 +438,33 @@ impl Runtime for Offline {
         }
         Ok(Reply::Ready(()))
     }
-    fn render(&mut self, file: &Path, wave: &Path) -> Result<PathBuf> {
-        batch::execute(file, Some(wave), true)
+    fn render(&mut self, file: &Path, wave: &Path, needs: &batch::Deficits) -> Result<PathBuf> {
+        batch::execute_with_targets(file, Some(wave), true, needs)
     }
+}
+
+fn training_needs(stats: &Value) -> Result<batch::Deficits> {
+    let measured: BTreeSet<String> =
+        serde_json::from_value(crate::targets::contract()["measured"].clone())?;
+    let mut out = batch::Deficits::new();
+    for row in stats["classes"]
+        .as_array()
+        .context("Missing coverage rows")?
+    {
+        let key = row["key"].as_str().context("Missing coverage class")?;
+        let missing = row["positive_deficit"]
+            .as_u64()
+            .context("Missing image deficit")?
+            .saturating_add(
+                row["instance_deficit"]
+                    .as_u64()
+                    .context("Missing instance deficit")?,
+            );
+        if missing > 0 && measured.contains(key) {
+            out.insert(key.to_owned(), missing);
+        }
+    }
+    Ok(out)
 }
 
 fn split(config: &Value, discovered: bool, id: u32) -> Result<&'static str> {
@@ -893,11 +917,17 @@ impl Collect {
                     .context("Invalid plans")?
                     .retain(|k, _| *k == key);
             }
+            let needs =
+                if self.continuous && assigned == "train" && profile["views"][&key].is_null() {
+                    training_needs(&stats)?
+                } else {
+                    batch::Deficits::new()
+                };
             state["pending"][&key] = json!("capture");
             checkpoint(&state_path, &mut state, "capture")?;
             let file = job.join("collection").join(format!("{key}.json"));
             ledger::replace(&file, &profile)?;
-            let dest = match rt.render(&file, &wave) {
+            let dest = match rt.render(&file, &wave, &needs) {
                 Ok(path) => path,
                 Err(e) if self.continuous && e.is::<crate::dataset::NoEligibleFrames>() => {
                     held.insert(mid);
@@ -997,6 +1027,7 @@ mod scheduler {
     use std::collections::VecDeque;
     #[derive(Default)]
     struct Fake {
+        targets: Vec<(u32, batch::Deficits)>,
         time: u64,
         pages: VecDeque<Reply<Vec<u32>>>,
         replies: VecDeque<Reply<bool>>,
@@ -1068,10 +1099,11 @@ mod scheduler {
             }
             Ok(Reply::Ready(()))
         }
-        fn render(&mut self, file: &Path, wave: &Path) -> Result<PathBuf> {
+        fn render(&mut self, file: &Path, wave: &Path, needs: &batch::Deficits) -> Result<PathBuf> {
             let config = read(file)?;
             let mid = config["matches"][0].as_u64().unwrap() as u32;
             let split = split(&config, false, mid)?;
+            self.targets.push((mid, needs.clone()));
             let manual = config["classes"].as_array().unwrap().len() > 1;
             let dir = wave.join(if manual { "for-review" } else { "dataset" });
             if dir.is_dir() {
@@ -1168,6 +1200,13 @@ mod scheduler {
         assert_eq!(s["done"], json!([20, 41]));
         assert_eq!(fake.requests, [(0, 0), (5, 41)]);
         assert_eq!(s["splits"], json!({"20":"train","41":"train"}));
+        assert_eq!(
+            fake.targets,
+            [
+                (20, batch::Deficits::from([("hero_1".into(), 2)])),
+                (41, batch::Deficits::from([("hero_1".into(), 1)])),
+            ]
+        );
         let queue = c.output.join("collection.json");
         let mut interrupted = read(&queue)?;
         interrupted["pending"]["99"] = json!("capture");
@@ -1531,6 +1570,14 @@ mod scheduler {
         );
         assert_eq!(state["reason"], "complete");
         assert_eq!(state["pending"]["7"], "unavailable");
+        assert_eq!(
+            fake.targets,
+            [
+                (18, batch::Deficits::new()),
+                (19, batch::Deficits::new()),
+                (20, batch::Deficits::from([("hero_1".into(), 2)])),
+            ]
+        );
         assert_eq!(
             state["splits"],
             json!({"18":"val","19":"test","20":"train"})
