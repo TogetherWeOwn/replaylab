@@ -2,7 +2,7 @@
 use crate::{
     data, library,
     platform::{self, Manifest},
-    platform_http::{Transport, storage_headers},
+    platform_http::{NotFound, Transport, storage_headers},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -132,6 +132,7 @@ pub struct Quote {
     pub billing: String,
 }
 pub enum Action {
+    Prepare,
     Upload,
     Check,
     Estimate,
@@ -159,6 +160,68 @@ impl Session<'_> {
             "Enter project and model slugs"
         );
         Ok(format!("models/{}/{}/{}", f.owner, f.project, f.model))
+    }
+    fn prepare_resource(
+        &self,
+        path: &str,
+        resource: &str,
+        name: &str,
+        body: Value,
+    ) -> Result<Value> {
+        let (response, created) = match self.api.api(path, None) {
+            Ok(existing) => (existing, None),
+            Err(error) if error.is::<NotFound>() => {
+                let new = self.api.api(&format!("{resource}s"), Some(body))?;
+                ensure!(
+                    new["owner"] == self.form.owner
+                        && new["project"] == self.form.project
+                        && new[resource] == name,
+                    "Platform chose a different {resource} name. Check the workspace before continuing"
+                );
+                let id = field(&new, "id")?.to_owned();
+                (self.api.api(path, None)?, Some(id))
+            }
+            Err(other) => return Err(other),
+        };
+        let record = &response[resource];
+        let id = field(record, "id")?;
+        ensure!(
+            created.as_ref().is_none_or(|v| v == id)
+                && record["owner"] == self.form.owner
+                && record["project"] == self.form.project
+                && record[resource] == name,
+            "The requested {resource} identity could not be verified"
+        );
+        Ok(record.clone())
+    }
+    fn prepare(&self) -> Result<Outcome> {
+        let f = self.form;
+        let model_path = self.model_path()?;
+        ensure!(
+            f.project.len() <= 100 && f.model.len() <= 100,
+            "Project and model names must be at most 100 characters"
+        );
+        let project = self.prepare_resource(
+            &format!("projects/{}/{}", f.owner, f.project),
+            "project",
+            &f.project,
+            json!({"owner": f.owner, "project": f.project, "name": f.project, "visibility":"private"}),
+        )?;
+        ensure!(
+            project["visibility"] == "private" && project["archived"] != true,
+            "Choose a private, active project"
+        );
+        let model = self.prepare_resource(
+            &model_path,
+            "model",
+            &f.model,
+            json!({"owner": f.owner, "project": f.project, "model": f.model, "name": f.model, "task": "detect"}),
+        )?;
+        ensure!(model["task"] == "detect", "Choose a detection model");
+        Ok(Outcome::Message(format!(
+            "Verified private project and detection model {}/{}/{}. No training started.",
+            f.owner, f.project, f.model
+        )))
     }
     fn binding(&self) -> PathBuf {
         self.state.join(format!(
@@ -470,16 +533,18 @@ impl Session<'_> {
                 .unwrap_or_default();
             return Ok(Outcome::Message(format!("Training {status}{epoch}")));
         }
-        let name = &self.form.dataset;
-        ensure!(
-            slug(name)
-                && name.len() <= 100
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && self.form.folder.is_dir(),
-            "Choose an export and a lowercase dataset slug"
-        );
+        if !matches!(action, Action::Prepare) {
+            let name = &self.form.dataset;
+            ensure!(
+                slug(name)
+                    && name.len() <= 100
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && self.form.folder.is_dir(),
+                "Choose an export and a lowercase dataset slug"
+            );
+        }
         fs::create_dir_all(self.state)?;
         let lock = fs::OpenOptions::new()
             .create(true)
@@ -488,6 +553,7 @@ impl Session<'_> {
             .open(self.state.join("operations.lock"))?;
         fs2::FileExt::try_lock_exclusive(&lock).context("Another Platform operation is running")?;
         match action {
+            Action::Prepare => self.prepare(),
             Action::Upload => self.upload(),
             Action::Check => self.check(&platform::inspect(&self.form.folder)?),
             Action::Estimate => self.train(None),

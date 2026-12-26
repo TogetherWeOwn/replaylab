@@ -10,6 +10,15 @@ use std::{io::Read, time::Duration};
 use zeroize::Zeroizing;
 
 pub type Key = Zeroizing<String>;
+#[derive(Debug)]
+pub struct NotFound;
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("Platform HTTP 404")
+    }
+}
+impl std::error::Error for NotFound {}
+
 pub trait Transport {
     fn api(&self, path: &str, body: Option<Value>) -> Result<Value>;
     fn put(
@@ -108,6 +117,9 @@ impl Transport for Http {
             .timeout(Duration::from_secs(60))
             .send()
             .map_err(|_| anyhow!("Platform request failed or timed out"))?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(NotFound.into());
+        }
         ensure!(
             res.status().is_success(),
             "Platform HTTP {}",

@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 pub enum Command {
     /// Show the workspace connected in the Windows Platform panel.
     Account,
+    /// Create or reuse a private project and detection model without training.
+    Prepare(Destination),
     /// Create a private dataset and transfer the verified export.
     Upload(Dataset),
     /// Check the saved upload against the local export and the remote version.
@@ -21,11 +23,25 @@ pub enum Command {
     /// Show a new estimate and require interactive approval for one paid run.
     Train(Training),
     /// Show the current training state of an existing model.
-    Status {
-        owner: String,
-        project: String,
-        model: String,
-    },
+    Status(Destination),
+}
+
+#[derive(Args)]
+pub struct Destination {
+    owner: String,
+    project: String,
+    model: String,
+}
+
+impl From<Destination> for Form {
+    fn from(dest: Destination) -> Self {
+        Self {
+            owner: dest.owner,
+            project: dest.project,
+            model: dest.model,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Args)]
@@ -114,19 +130,8 @@ impl Command {
             Self::Upload(d) => (d.into(), Action::Upload),
             Self::Check(d) => (d.into(), Action::Check),
             Self::Estimate(t) | Self::Train(t) => (t.into(), Action::Estimate),
-            Self::Status {
-                owner,
-                project,
-                model,
-            } => (
-                Form {
-                    owner,
-                    project,
-                    model,
-                    ..Form::default()
-                },
-                Action::Monitor,
-            ),
+            Self::Status(d) => (d.into(), Action::Monitor),
+            Self::Prepare(d) => (d.into(), Action::Prepare),
         };
         let session = Session {
             api,
