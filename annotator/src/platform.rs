@@ -18,22 +18,6 @@ struct Entry {
     r#match: Option<u64>,
     group: Option<String>,
 }
-fn source_yaml(keys: &[String], splits: &BTreeSet<&str>) -> String {
-    let mut s = String::new();
-    for k in ["train", "val", "test"] {
-        let dir = if splits.contains(k) {
-            format!("images/{k}")
-        } else {
-            "null".into()
-        };
-        s += &format!("{k}: {dir}\n");
-    }
-    s += "names:\n";
-    for (i, key) in keys.iter().enumerate() {
-        s += &format!("  {i}: {key}\n")
-    }
-    s
-}
 fn checked(root: &Path, rel: &str, expected: &str) -> Result<Vec<u8>> {
     let path = root.join(rel);
     ensure!(
@@ -137,11 +121,7 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
         "Training needs a labeled training image and a separate validation match. Test is optional."
     );
     let yaml = data::yaml(&keys, &splits);
-    let existing = fs::read_to_string(root.join("data.yaml"))?.replace("\r\n", "\n");
-    ensure!(
-        existing == yaml || existing == source_yaml(&keys, &splits),
-        "data.yaml differs from the exported classes or splits"
-    );
+    data::check_yaml(&root, &keys, &splits)?;
     zip.start_file("data.yaml", options)?;
     zip.write_all(yaml.as_bytes())?;
     let tmp = zip.finish()?;
