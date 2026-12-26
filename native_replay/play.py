@@ -100,6 +100,56 @@ def write_json(path, doc):
         out.write("\n")
 
 
+def camera_indices(options):
+    indices = (options.view, *getattr(options, "also", ()))
+    if len(indices) > 1:
+        require(
+            options.measure
+            and options.no_spectator_glow
+            and options.width == 1280
+            and options.rewrite is None
+            and len(indices) <= 6
+            and len(set(indices)) == len(indices)
+            and all(map(natural, indices)),
+            "Share a scene only for 2 to 6 distinct measured original cameras",
+        )
+    return indices
+
+
+def public_views(options):
+    indices = camera_indices(options)
+    views = {}
+    scene = None
+    for index in indices:
+        view = shot_for(
+            options.plan, index, options.game, options.demo, options.rewrite
+        )
+        key = (
+            view.match,
+            view.original,
+            view.recording,
+            view.version,
+            view.build,
+            view.tick,
+            view.engine_tick,
+        )
+        require(scene is None or scene == key, "Different recordings, builds or clocks")
+        scene = key
+        views[str(index) if len(indices) > 1 else "."] = view
+    return views
+
+
+def needs_own_scene(inventory, pose):
+    from client_instances import rear_camp
+
+    return any(
+        not a.drawable
+        and a.model is not None
+        and not rear_camp(a.kind, a.token, a.team, a.model, a.origin, pose)
+        for a in inventory
+    )
+
+
 def capture_worker(options, practice=None):
     from client_demo import playback
     from client_frames import capture, observe_renderer
@@ -117,10 +167,8 @@ def capture_worker(options, practice=None):
         endpoints = Endpoints(Path.cwd() / "offline-stop")
         endpoints.check()
         if practice is None:
-            shot = shot_for(
-                options.plan, options.view, game, options.demo, options.rewrite
-            )
-            views = {".": shot}
+            views = public_views(options)
+            shot = next(iter(views.values()))
         else:
             from practice_plan import audit_summary, check_players, recording_for
 
@@ -176,6 +224,13 @@ def capture_worker(options, practice=None):
                 folder = result / name
                 if folder != result:
                     folder.mkdir()
+                if (
+                    public
+                    and inventory is not None
+                    and needs_own_scene(inventory, view.pose)
+                ):
+                    write_json(folder / "retry.json", {"view": view.view})
+                    continue
                 probes = None
                 if options.measure:
                     from client_probes import Measurements
@@ -433,6 +488,36 @@ def run(options):
         args.append("--no-spectator-glow")
     if options.rewrite:
         args += ["--rewrite", options.rewrite]
+    indices = camera_indices(options)
+    if len(indices) > 1:
+        args += ["--also", *map(str, indices[1:])]
+
+        def verify_group(stage):
+            require(
+                {p.name for p in stage.iterdir()} == set(map(str, indices)),
+                "Incomplete camera group",
+            )
+            for index in indices:
+                folder = stage / str(index)
+                retry = folder / "retry.json"
+                if retry.exists():
+                    require(
+                        index != indices[0]
+                        and list(folder.iterdir()) == [retry]
+                        and read_document(retry) == {"view": index},
+                        "Unexpected standalone camera request",
+                    )
+                    continue
+                one = argparse.Namespace(
+                    **(vars(options) | {"view": index, "also": []})
+                )
+                verify_result(folder, one)
+
+        publish(
+            out, options.game, args, verify_group, timeout=180 + 60 * (len(indices) - 1)
+        )
+        print(json.dumps({"views": indices, "use": "review_only"}))
+        return
     report = publish(
         out, options.game, args, lambda stage: verify_result(stage, options)
     )
@@ -470,6 +555,9 @@ def main():
     )
     parser.add_argument(
         "--view", required=True, type=int, help="Zero-based view in views.json"
+    )
+    parser.add_argument(
+        "--also", type=int, nargs="+", default=[], help=argparse.SUPPRESS
     )
     parser.add_argument("--output", required=True, type=Path, help="New review folder")
     parser.add_argument(

@@ -1,7 +1,6 @@
 """ReplayLab Studio on Windows. The desktop uses the same profile and CLI as unattended jobs."""
 
 import argparse
-import json
 import os
 import queue
 import subprocess
@@ -156,8 +155,7 @@ class Studio:
             except (OSError, ValueError, RuntimeError) as error:
                 errors.append(str(error))
             try:
-                info = lib.native("roster", quiet=True, build=build)
-                names = json.loads(info[info.index("{") :])["names"]
+                names = lib.targets(build)["names"]
             except (OSError, ValueError, RuntimeError, KeyError) as error:
                 errors.append(str(error))
             return records, versions, names, errors
