@@ -309,6 +309,8 @@ def check():
             if (result.returncode == 0) != valid:
                 raise RuntimeError(f"{args} {result.stdout} {result.stderr}")
 
+            return result.stdout
+
         profile = root / "profile.json"
         job = {
             "classes": ["hero_52", "hero_1"],
@@ -338,6 +340,34 @@ def check():
         run("verify", dest)
         run("filter", output, root / "subset", "hero_52")
         assert dataset.verify(root / "subset")["boxes"] == {"hero_52": 3}
+        collection = root / "collect"
+        goals = ["--positives", "1", "--instances", "2"]
+        run("collect", profile, collection, *goals)
+        state = collection / "collection.json"
+        assert read(state)["done"] == [10] and read(state)["reason"] == "wave limit"
+        # Replay a crash after publishing the revision but before committing the checkpoint.
+        save(state, read(state) | {"done": []})
+        run("collect", profile, collection, *goals)
+        assert read(state)["done"] == [10]
+        (collection / "pause.request").touch()
+        run("collect", profile, collection, *goals)
+        assert read(state)["reason"] == "paused"
+        (collection / "pause.request").unlink()
+        run("collect", profile, collection, "--max-matches", "3", *goals)
+        assert (
+            read(state)["done"] == [10, 20, 30] and read(state)["reason"] == "exhausted"
+        )
+        stats = json.loads(run("coverage", collection, *goals))
+        assert not stats["complete"] and all(
+            r["positives"] == r["instances"] == r["instance_deficit"] == 1
+            for r in stats["classes"]
+        )
+        run("collect", profile, collection, "--positives", "1", "--instances", "1")
+        assert read(state)["reason"] == "complete"
+        save(profile, job | {"classes": ["hero_1", "hero_6", "hero_52"]})
+        run("expand", profile, collection)
+        assert json.loads(run("coverage", collection))["classes"][1]["positives"] == 0
+        save(profile, job)
         first = root / "first-copy"
         pair = ["trooper_medic_sapphire", "trooper_ranged_sapphire"]
         save(profile, job | {"classes": pair})

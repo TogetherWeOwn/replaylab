@@ -17,6 +17,8 @@ mod player;
 mod desktop;
 mod dataset;
 mod ledger;
+mod coverage;
+mod targets;
 #[path = "../../src/preview.rs"]
 mod preview;
 

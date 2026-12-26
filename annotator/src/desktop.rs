@@ -263,6 +263,31 @@ impl Desktop {
         if ui.button("Refresh library").clicked() {
             self.library = local(&home()?)?;
         }
+        if ui.button("Import recording").clicked()
+            && let Some(paths) = FileDialog::new()
+                .add_filter("Replay", &["dem"])
+                .pick_files()
+        {
+            let build = self.profile["build"]
+                .as_str()
+                .context("Missing build")?
+                .to_owned();
+            let budget = serde_json::from_value(self.profile["budget_gib"].clone())?;
+            self.launch(ui.ctx(), move || {
+                Ok(Finished::Status(format!(
+                    "Imported {:?} · Refresh library",
+                    studio::import(&home()?, &build, &paths, budget)?
+                )))
+            });
+        }
+        if ui.button("Save installed build").clicked() {
+            self.launch(ui.ctx(), move || {
+                Ok(Finished::Status(format!(
+                    "Saved build {}",
+                    crate::archive::archive(&home()?)?
+                )))
+            });
+        }
         if self.library.is_empty() {
             ui.label("No local recordings. Import a verified .dem file with the Rust CLI.");
         }
@@ -331,6 +356,9 @@ impl Desktop {
             ("stop", "Stop before"),
             ("max_views", "Views per match"),
             ("min_gap", "Min gap"),
+            ("study_stride", "Study stride"),
+            ("reserve_gib", "Reserve GiB"),
+            ("budget_gib", "Library GiB"),
         ] {
             let mut n = self.profile[field]
                 .as_u64()
@@ -364,6 +392,32 @@ impl Desktop {
             }
             if ui.button("None").clicked() {
                 self.selected.clear();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (label, preset) in [
+                ("Shootable", "shootable"),
+                ("Small only", "shootable-small"),
+                ("Open souls", "souls"),
+                ("Events", "events"),
+            ] {
+                if ui.button(label).clicked() {
+                    self.selected = crate::targets::preset(preset).expect("known preset");
+                }
+            }
+            if ui.button("Exclude large").clicked() {
+                self.selected.retain(|k| !crate::targets::large(k));
+            }
+        });
+        ui.collapsing("State support · 6965 / 27678042", |ui| {
+            let spec = crate::targets::contract();
+            for text in spec["events"]
+                .as_object()
+                .unwrap()
+                .values()
+                .chain(spec["unsupported"].as_array().unwrap())
+            {
+                ui.label(text.as_str().unwrap());
             }
         });
         ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Find entity"));
@@ -505,6 +559,50 @@ impl Desktop {
                 }
                 cmd.spawn()?;
             }
+            if ui.button("Expand IDs").clicked() {
+                ensure!(!self.job.as_os_str().is_empty(), "Choose a job");
+                let p = self.config()?;
+                let job = self.job.clone();
+                self.launch(&ctx, move || {
+                    let tmp = tempfile::tempdir()?;
+                    let profile = tmp.path().join("expand.json");
+                    save(&profile, &p)?;
+                    Ok(Finished::Job(crate::ledger::expand(&profile, &job)?))
+                });
+            }
+            if ui.button("Coverage report").clicked() {
+                ensure!(!self.job.as_os_str().is_empty(), "Choose a job");
+                let job = self.job.clone();
+                self.launch(&ctx, move || {
+                    let stats = crate::coverage::report(
+                        &job,
+                        None,
+                        &crate::coverage::Goals {
+                            positives: 1500,
+                            instances: 10000,
+                        },
+                    )?;
+                    let path = job.join("coverage.json");
+                    crate::ledger::replace(&path, &stats)?;
+                    Ok(Finished::Status(format!(
+                        "Goals met: {} · {}",
+                        stats["complete"],
+                        path.display()
+                    )))
+                });
+            }
+            if ui.button("Detection ZIP").clicked()
+                && let Some(path) = FileDialog::new().set_file_name("dataset.zip").save_file()
+            {
+                ensure!(!self.job.as_os_str().is_empty(), "Choose a job");
+                let job = self.job.clone();
+                self.launch(&ctx, move || {
+                    Ok(Finished::Status(format!(
+                        "Packaged {} images",
+                        crate::platform::package(&job, &path)?
+                    )))
+                });
+            }
             if ui.button("Verify").clicked() {
                 ensure!(!self.job.as_os_str().is_empty(), "Choose a job");
                 let dir = crate::data::dataset(&self.job);
@@ -551,7 +649,11 @@ impl Desktop {
             .default_width(243.)
             .show(ctx, |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    if let Err(e) = self.sources(ui) {
+                    if let Err(e) = egui::ScrollArea::vertical()
+                        .id_salt("library-options")
+                        .show(ui, |ui| self.sources(ui))
+                        .inner
+                    {
                         self.message = e.to_string()
                     }
                 });

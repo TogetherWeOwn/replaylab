@@ -20,6 +20,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    States {
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long, default_value_t = 6965)]
+        client: u64,
+        #[arg(long, default_value_t = 27678042)]
+        build: u64,
+    },
+    Coverage {
+        folder: PathBuf,
+        #[command(flatten)]
+        goals: crate::coverage::Goals,
+    },
+    Collect(crate::coverage::Collect),
     Player(crate::player::Player),
     Gui {
         #[arg(long)]
@@ -211,6 +225,23 @@ pub fn run(args: &[OsString]) -> Result<()> {
     let cli =
         Cli::parse_from(std::iter::once(OsString::from("studio")).chain(args.iter().cloned()));
     match cli.action {
+        Action::States {
+            preset,
+            client,
+            build,
+        } => println!(
+            "{}",
+            serde_json::to_string_pretty(&crate::targets::describe(
+                preset.as_deref(),
+                client,
+                build
+            )?)?
+        ),
+        Action::Coverage { folder, goals } => println!(
+            "{}",
+            serde_json::to_string_pretty(&crate::coverage::report(&folder, None, &goals)?)?
+        ),
+        Action::Collect(action) => println!("{}", serde_json::to_string_pretty(&action.run()?)?),
         Action::Player(request) => request.render()?,
         Action::Gui { profile, dataset } => crate::desktop::open(profile, dataset)?,
         Action::Plan { profile } => {
