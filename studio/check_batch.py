@@ -365,6 +365,45 @@ def check():
         assert not (root / "discarded").exists()
         run("platform", mixed, root / "unconfirmed.zip", valid=False)
         assert not (root / "unconfirmed.zip").exists()
+        report_path = mixed / "report.json"
+        event_path = mixed / "events.json"
+        first = read(event_path)[0]
+        png = mixed / "events" / first["split"] / (first["id"] + ".png")
+
+        def rejected():
+            run("verify", mixed, valid=False)
+            run("run", profile, mixed.parent, valid=False)
+            try:
+                dataset.verify(mixed)
+            except ValueError:
+                return
+            raise AssertionError("Python accepted an inconsistent event inventory")
+
+        original = {f: f.read_bytes() for f in (report_path, event_path, png)}
+        for problem in ("count", "missing", "extra", "partial", "legacy"):
+            extra = png.with_name("untracked.json")
+            if problem == "count":
+                png.write_bytes(b"corrupt")
+                report = read(report_path)
+                del report["proposals"]
+                save(report_path, report)
+            elif problem == "missing":
+                event_path.unlink()
+            elif problem == "extra":
+                extra.write_text("{}")
+            else:
+                rows = read(event_path)
+                del rows[0]["view"]
+                rows[0]["serial"] += 1
+                save(event_path, rows)
+                if problem == "legacy":
+                    report = read(report_path)
+                    report.pop("event_schema", None)
+                    save(report_path, report)
+            rejected()
+            extra.unlink(missing_ok=True)
+            for path, blob in original.items():
+                path.write_bytes(blob)
         for path, field in [
             (mixed / "events.json", "serial"),
             (mixed / "events.json", "tick"),
