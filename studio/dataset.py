@@ -770,7 +770,14 @@ def verify_event(job, out, row, path, recordings):
             for s in (source["unit"], frame["frame"]["subjects"][1])
         )
         and all(
-            row.get(k, v) == v
+            row.get(k) == v
+            or (
+                "render_classes" not in inputs
+                and "event_schema" not in read(out / "report.json")
+                and set(row).isdisjoint(
+                    {"view", "recording", "tick", "engine", "target", "serial"}
+                )
+            )
             for k, v in dict(
                 view=view,
                 recording=digest,
@@ -834,10 +841,36 @@ def verify(out, index=None, *, job_root=None):
             if index is not None:
                 index.add(r, offset, line)
             offset += len(line)
-    if "proposals" in report:
+    events_dir = out / "events"
+    present = (out / "events.json").exists()
+    require(
+        present == ("proposals" in report)
+        and (present or (not events_dir.exists() and "event_holds" not in report)),
+        "Event inventory changed",
+    )
+    if present:
         recordings = {}
         rows = read(out / "events.json")
-        require(len(rows) == report["proposals"], "Missing proposals")
+        require(
+            isinstance(rows, list)
+            and type(report["proposals"]) is int
+            and len(rows) == report["proposals"],
+            "Missing proposals",
+        )
+        files = list(events_dir.rglob("*"))
+        require(
+            not events_dir.is_symlink()
+            and all(
+                not f.is_symlink()
+                and (
+                    f.is_file()
+                    or (f.parent == events_dir and f.name in ("train", "val", "test"))
+                )
+                for f in files
+            )
+            and sum(f.is_file() for f in files) == 2 * len(rows),
+            "Untracked event file",
+        )
         for row in rows:
             split, mid, key = row["split"], row["match"], row["class"]
             require(
@@ -942,6 +975,7 @@ def generate(config, root):
                     for hold in event_holds:
                         print(json.dumps(hold), file=log)
                 report["event_holds"] = len(event_holds)
+                report["event_schema"] = 2
                 report["proposals"] = proposals
                 save(stage / "report.json", report)
             require(doctor(c["build"])[1] == source, "Game updated during export")

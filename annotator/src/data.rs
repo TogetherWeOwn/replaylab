@@ -322,7 +322,13 @@ impl Project {
                     evidence: row.mask.map(|mask| Evidence::Measured { mask }),
                 });
             }
-            if p.root.join("events.json").is_file() {
+            let report_path = p.root.join("report.json");
+            let report: Value = if report_path.try_exists()? {
+                serde_json::from_slice(&fs::read(report_path)?)?
+            } else {
+                Value::Null
+            };
+            if let Some(rows) = events::inventory(&p.root, &report)? {
                 let mut splits = BTreeMap::new();
                 let mut ids = BTreeSet::new();
                 p.review_manifest = Some(hash(&serde_json::to_vec(&(
@@ -336,13 +342,6 @@ impl Project {
                             .is_none_or(|s| s == f.split),
                         "Mixed split for a replay"
                     );
-                }
-                let rows: Vec<Value> =
-                    serde_json::from_slice(&fs::read(p.root.join("events.json"))?)?;
-                if p.root.join("report.json").is_file() {
-                    let report: Value =
-                        serde_json::from_slice(&fs::read(p.root.join("report.json"))?)?;
-                    ensure!(report["proposals"] == rows.len(), "Event count changed");
                 }
                 for row in rows {
                     let id = row["id"].as_str().context("Missing event ID")?;
@@ -1238,6 +1237,10 @@ mod tests {
             "launch":9,"start":30.0,"open":31.0,"close":33.0,"first_net":2000,"last_net":2140}}}});
         let publish = |v: &Value| -> Result<()> {
             let bytes = original(&image, "soul_ready", v)?;
+            fs::write(
+                root.join("report.json"),
+                r#"{"proposals":1,"event_schema":2}"#,
+            )?;
             fs::write(image.with_extension("json"), &bytes)?;
             fs::write(
                 root.join("events.json"),
@@ -1283,8 +1286,12 @@ mod tests {
         let bytes = original(&skull, "deadhead", &deadhead)?;
         fs::write(skull.with_extension("json"), &bytes)?;
         let mut rows = fixture_json(&root.join("events.json"))?;
-        rows.as_array_mut().unwrap().push(json!({"id":"m18-deadhead-0","split":"val","match":18,"class":"deadhead","image":skull_hash,"receipt":hash(&bytes)}));
+        rows.as_array_mut().unwrap().push(json!({"id":"m18-deadhead-0","split":"val","match":18,"view":0,"tick":2000,"recording":"d".repeat(64),"engine":2100,"target":15,"serial":7,"class":"deadhead","image":skull_hash,"receipt":hash(&bytes)}));
         fs::write(root.join("events.json"), serde_json::to_vec(&rows)?)?;
+        fs::write(
+            root.join("report.json"),
+            r#"{"proposals":2,"event_schema":2}"#,
+        )?;
         let mut p = Project::open(root)?;
         assert!(p.frames[0].boxes.is_empty());
         assert_eq!(p.suggest()?, 1);
@@ -1329,6 +1336,19 @@ mod tests {
             assert!(Project::open(root).is_err(), "saved {field}");
         }
         fs::write(&state, saved.to_string())?;
+        let manifest = root.join("events.json");
+        let original_manifest = fs::read(&manifest)?;
+        for corrupt in [false, true] {
+            let mut rows = fixture_json(&manifest)?;
+            rows[0].as_object_mut().unwrap().remove("view");
+            if corrupt {
+                rows[0]["serial"] = json!(9);
+            }
+            fs::write(&manifest, rows.to_string())?;
+            assert!(Project::open(root).is_err());
+            assert!(p.export(&out).is_err());
+            fs::write(&manifest, &original_manifest)?;
+        }
         for (file, pointer, bad) in [
             (root.join("events.json"), "/0/tick", json!(2001)),
             (root.join("events.json"), "/0/serial", json!(9)),
