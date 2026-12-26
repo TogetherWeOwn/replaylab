@@ -16,3 +16,5 @@ zip = { version = "2.4", default-features = false }
 
 font8x8 = "0.3"
 tempfile = "3"
+clap = { version = "4", features = ["derive"] }
+fs2 = "0.4"
