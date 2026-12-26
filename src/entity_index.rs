@@ -354,28 +354,57 @@ pub(crate) fn compile(paths: &[std::path::PathBuf], out: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn compile_inventory(declared: serde_json::Value, states: serde_json::Value) -> Result<()> {
-        use serde_json::json;
+    use serde_json::{Value, json};
+
+    fn compile_tables(first: Value, second: Value) -> Result<Value> {
         let dir = tempfile::tempdir()?;
-        let data = dir.path().join("observed.json");
-        let schema = dir.path().join("schema.json");
+        let paths = ["first.json", "second.json"].map(|p| dir.path().join(p));
         let out = dir.path().join("catalog.json");
-        for (path, group) in [
-            (&schema, json!({"declared":declared})),
-            (&data, json!({"states":states})),
-        ] {
+        for (path, types) in paths.iter().zip([first, second]) {
             std::fs::write(
                 path,
-                json!({"schema":1,"client":6965,"types":{"Actor":group}}).to_string(),
+                json!({"schema":1,"client":6965,"types":types}).to_string(),
             )?;
         }
-        let result = compile(&[data, schema], &out);
+        let result = compile(&paths, &out);
         assert_eq!(out.exists(), result.is_ok());
-        result
+        result?;
+        crate::read(&out)
     }
+
+    fn compile_inventory(declared: Value, states: Value) -> Result<Value> {
+        compile_tables(
+            json!({"Actor":{"states":states}}),
+            json!({"Actor":{"declared":declared}}),
+        )
+    }
+
+    #[test]
+    fn numeric_states_require_a_declaration_for_the_same_class() -> Result<()> {
+        let schema = json!({
+            "Actor":{"declared":{"m_bArmed":"bool"}},
+            "Other":{"declared":{"m_lifeState":"uint8"}}
+        });
+        for field in ["m_lifeState", "m_eMissingState"] {
+            let data = json!({"Actor":{"states":{(field):{"2":7}}},"Other":{}});
+            assert!(compile_tables(data.clone(), schema.clone()).is_err());
+            assert!(compile_tables(schema.clone(), data).is_err());
+        }
+        let data = json!({
+            "Actor":{"states":{"m_pChoreoComponent":{"1":9}}},
+            "Other":{"states":{"m_lifeState":{"2":7}}}
+        });
+        let expected = json!({
+            "Actor":{"m_bArmed":[0,1],"m_pChoreoComponent":[1]},
+            "Other":{"m_lifeState":[2]}
+        });
+        assert_eq!(compile_tables(data.clone(), schema.clone())?, expected);
+        assert_eq!(compile_tables(schema, data)?, expected);
+        Ok(())
+    }
+
     #[test]
     fn a_boolean_state_cannot_acquire_a_third_value() {
-        use serde_json::json;
         let declared = json!({"m_bState":"bool"});
         assert!(compile_inventory(declared.clone(), json!({"m_bState":{"0":6,"1":9}})).is_ok());
         for number in ["2", "-1"] {
@@ -384,14 +413,12 @@ mod tests {
     }
     #[test]
     fn observed_health_is_not_a_selectable_state() {
-        use serde_json::json;
         let declared = json!({"m_bActive":"bool","m_eSkullState":"int32"});
         assert!(compile_inventory(declared.clone(), json!({"m_eSkullState":{"2":7}})).is_ok());
         assert!(compile_inventory(declared, json!({"m_iHealth":{"52":7}})).is_err());
     }
     #[test]
     fn observed_flags_and_unsigned_states_must_fit_their_types() {
-        use serde_json::json;
         let declared = json!({"m_bActive":"bool","m_lifeState":"uint8"});
         assert!(
             compile_inventory(
