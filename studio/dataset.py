@@ -1,0 +1,656 @@
+"""Automatic free-camera labels. Original game renders and review decisions stay separate."""
+
+import contextlib
+import json
+import os
+import shutil
+import tempfile
+import time
+from collections import Counter, deque
+from pathlib import Path
+
+from library import (
+    CLASSES,
+    LIB,
+    STORE,
+    atomic,
+    doctor,
+    fetch,
+    ingest,
+    local,
+    native,
+    read,
+    require,
+    save,
+    sha,
+)
+
+DEFAULT = {
+    "matches": [],
+    "files": [],
+    "build": "installed",
+    "download": False,
+    "budget_gib": 48,
+    "classes": ["*"],
+    "encounters": "all",
+    "max_views": 8,
+    "study_stride": 1,
+    "min_gap": 64,
+    "start": 0,
+    "stop": 2**32 - 1,
+    "size": 640,
+    "validation": [],
+    "test": [],
+    "views": {},
+    "plans": {},
+    "reserve_gib": 5,
+}
+
+
+def selected(names):
+    if names == ["*"]:
+        return list(CLASSES)
+    require(
+        isinstance(names, list)
+        and names
+        and len(names) == len(set(names))
+        and set(names) <= set(CLASSES),
+        "Select distinct names from classes.json",
+    )
+    return [name for name in CLASSES if name in names]
+
+
+def check(cfg):
+    require(
+        isinstance(cfg, dict) and set(cfg) <= set(DEFAULT),
+        "Unknown configuration field",
+    )
+    c = DEFAULT | cfg
+    require(
+        all(type(v) is type(DEFAULT[k]) for k, v in c.items()), "Invalid option type"
+    )
+    require(c["matches"] or c["files"], "Select replays first")
+    require(
+        all(
+            type(i) is int and 0 < i < 2**32
+            for k in ("matches", "validation", "test")
+            for i in c[k]
+        ),
+        "Invalid match ID",
+    )
+    require(
+        0 <= c["start"] < c["stop"] < 2**32
+        and c["min_gap"] >= 0
+        and c["max_views"] >= 0
+        and 1 <= c["study_stride"] <= 65535
+        and c["size"] in (320, 640, 1280)
+        and c["budget_gib"] > 0
+        and c["reserve_gib"] >= 1,
+        "Check ticks, storage budget, view limit and size",
+    )
+    require(
+        c["encounters"] in ("all", "neutrals", "summons", "troopers"),
+        "Unknown encounter type",
+    )
+    require(not set(c["validation"]) & set(c["test"]), "Conflicting holdout matches")
+    require(all(isinstance(x, str) and x for x in c["files"]), "Enter replay filenames")
+    c["files"] = [str(Path(f).resolve()) for f in c["files"]]
+    c["plans"] = {
+        mid: str(Path(folder).resolve()) for mid, folder in c["plans"].items()
+    }
+    selected(c["classes"])
+    return c
+
+
+def label(index, bounds, size):
+    l, t, r, b = bounds
+    require(0 <= l < r <= 1280 and 0 <= t < b <= 720, "Box outside image")
+    pad = 0 if size == 1280 else 280
+    h = 720 if size == 1280 else 1280
+    return f"{index} {(l + r) / 2560:.9f} {(t + b + 2 * pad) / (2 * h):.9f} {(r - l) / 1280:.9f} {(b - t) / h:.9f}"
+
+
+def hold(study):
+    if study["ivy"]:
+        return "Ivy form needs visual review"
+    boxes = {o["id"]: o["bbox"] for o in study["objects"]}
+    for p in study.get("color_patches") or []:
+        if p["entity"] not in boxes:
+            return "Color only, no confirmed body"
+        l, t, r, b = boxes[p["entity"]]
+        x, y, u, v = p["bbox"]
+        if not (l <= x < u <= r and t <= y < v <= b):
+            return "Effect outside the body box"
+    return ""
+
+
+def sample(batch, row, source, recording, size):
+    mid, view = row["match"], row["view"]
+    root = batch / str(mid) / f"view-{view:06}"
+    require(read(root / "result.json") == row, "Changed batch result")
+    if row["status"] not in ("awaiting_visual_review", "review_color_effects"):
+        return None, row.get("reason", row["status"])
+    review = root / "review"
+    capture = root / "capture"
+    require(sha(review / "client.json") == row["sha256"], "Changed review")
+    doc = read(review / "client.json")
+    s = doc["study"]
+    require(
+        sha(capture / "frame.json") == row["capture_sha256"] == s["capture"]["sha256"]
+        and sha(review / "ids.png") == doc["mask"],
+        "Changed capture or mask",
+    )
+    f = read(capture / "frame.json")
+    origin = f["source"]
+    require(
+        s["source"] == [1280, 720]
+        and s["group"] == f"match-{mid}"
+        and s["recording"] == recording == origin["recording"]
+        and origin["match"] == mid
+        and origin["build"] == source["build"]
+        and origin["version"] == source["client"]
+        and origin["view"] == view
+        and origin["tick"] == row["tick"] == s["tick"]
+        and s["camera"] == f["frame"]["camera"]
+        and s["practice"] is None
+        and sha(capture / "frame.png") == s["image"] == f["png_sha256"]
+        and sha(capture / "visibility.json") == f["visibility_sha256"],
+        "Frame identity changed",
+    )
+    proof = read(capture / "visibility.json")
+    require(
+        all(
+            proof["display"].get(k) is True
+            for k in ("citadel_player_glow_disabled", "citadel_trooper_glow_disabled")
+        ),
+        "Spectator highlights must be off",
+    )
+    require(
+        s["objects"]
+        and all(o["class"] in CLASSES and o["pixels"] > 0 for o in s["objects"]),
+        "Unexpected visible class or empty scene",
+    )
+    reason = hold(s)
+    if reason:
+        return None, reason
+    image = review / ("frame.png" if size == 1280 else f"frame.{size}.png")
+    digest = s["image"] if size == 1280 else doc["views"][[320, 640].index(size)]
+    require(sha(image) == digest, "Changed training image")
+    return (s, image, digest, doc["mask"]), ""
+
+
+def choose(views, cfg, mid, queue=()):
+    explicit = cfg["views"].get(str(mid))
+    if explicit is not None:
+        require(
+            isinstance(explicit, list)
+            and explicit
+            and len(set(explicit)) == len(explicit)
+            and all(type(i) is int and 0 <= i < len(views) for i in explicit),
+            "Invalid explicit view list",
+        )
+        return explicit
+    candidates = [
+        i
+        for i, v in enumerate(views)
+        if cfg["start"] <= v["tick"] < cfg["stop"] and 0 not in v.get("rays", [])
+    ]
+    preferred = selected(cfg["classes"])
+    candidates.sort(
+        key=lambda i: (views[i]["class"] not in preferred, views[i]["tick"])
+    )
+    groups = {}
+    for i in candidates:
+        v = views[i]
+        groups.setdefault((v["class"], v["zone"]), deque()).append(i)
+    choices = []
+    last = {}
+    while groups:
+        for key in list(groups):
+            i = groups[key].popleft()
+            if not groups[key]:
+                del groups[key]
+            t = views[i]["tick"]
+            if t - last.get(key, -(2**32)) < cfg["min_gap"]:
+                continue
+            last[key] = t
+            choices.append(i)
+    ranked = set(queue)
+    choices.sort(key=lambda i: (views[i]["class"] not in preferred, i not in ranked))
+    distinct = []
+    extra = []
+    seen = set()
+    for i in choices:
+        tick = views[i]["tick"]
+        (extra if tick in seen else distinct).append(i)
+        seen.add(tick)
+    return (distinct + extra)[: cfg["max_views"] or None]
+
+
+def chunks(ids):
+    for i in range(0, len(ids), 32):
+        yield ids[i : i + 32]
+
+
+@contextlib.contextmanager
+def lock(path):
+    path.mkdir(parents=True, exist_ok=True)
+    with (path / ".studio.lock").open("a+b") as f:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def resolve(c):
+    _, source = doctor(c["build"])
+    if c["download"]:
+        fetch(c["matches"], c["build"], c["budget_gib"])
+    mids = sorted(
+        set(c["matches"]) | set(ingest(c["files"], c["build"], c["budget_gib"]))
+    )
+    require(
+        set(c["validation"] + c["test"]) <= set(mids)
+        and set(c["plans"]) | set(c["views"]) <= set(map(str, mids)),
+        "Extra match in config",
+    )
+    library = {r["match_id"]: r for r in local()}
+    records = {}
+    for mid in mids:
+        require(
+            mid in library, f"Missing replay {mid}. Fetch it or set download to true."
+        )
+        r = library[mid]
+        require(
+            r["client"] == source["client"],
+            f"Match {mid} needs client {r['client']}, got {source['client']}",
+        )
+        require(
+            sha(LIB / str(mid) / f"{mid}.dem") == r["sha256"], f"Replay {mid} changed"
+        )
+        records[mid] = r["sha256"]
+    return source, records
+
+
+def plan_for(mid, c, source, digest):
+    if str(mid) in c["plans"]:
+        folder = Path(c["plans"][str(mid)]).resolve()
+    else:
+        folder = (
+            STORE
+            / "plans"
+            / str(source["build"])
+            / f"{mid}-{c['encounters']}-{digest[:12]}"
+        )
+        stride = c["study_stride"]
+        extra = []
+        if stride > 1:
+            folder = folder.with_name(folder.name + f"-stride{stride}")
+            extra = ["--study-part", f"1/{stride}"]
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        if not folder.exists():
+            print("Planning", mid, flush=True)
+            native(
+                "offline-plan",
+                mid,
+                folder,
+                "--encounters",
+                c["encounters"],
+                *extra,
+                build=c["build"],
+                quiet=True,
+            )
+    q = read(folder / "queue.json")
+    require(
+        q["source"] == source and q["demo"] == digest and q["match_id"] == mid,
+        "Plan belongs to a different replay or build",
+    )
+    return folder, choose(
+        read(folder / "views.json"), c, mid, [r["study_view"] for r in q["rows"]]
+    )
+
+
+def batches(c, source, records, work):
+    for mid, digest in records.items():
+        plan, ids = plan_for(mid, c, source, digest)
+        camera_file = work / f"cameras-{mid}.json"
+        if camera_file.exists():
+            prior = read(camera_file)
+            require(
+                prior["plan"] == sha(plan / "views.json")
+                and prior["queue"] == sha(plan / "queue.json"),
+                "Camera plan changed",
+            )
+            ids = prior["ids"]
+        else:
+            save(
+                camera_file,
+                {
+                    "ids": ids,
+                    "plan": sha(plan / "views.json"),
+                    "queue": sha(plan / "queue.json"),
+                },
+            )
+        print(f"Match {mid} · {len(ids)} cameras", flush=True)
+        for part, views in enumerate(chunks(ids)):
+            require(
+                shutil.disk_usage(work).free
+                > (c["reserve_gib"] * 2**30 + len(views) * 32 * 2**20),
+                "Free space below reserve. Resume after freeing space.",
+            )
+            folder = work / f"{mid}-{part:05}"
+            args = [
+                "--plan",
+                plan,
+                "--views",
+                ",".join(map(str, views)),
+                "--no-spectator-glow",
+            ]
+            if (folder / "batch.json").exists():
+                require(
+                    read(folder / "batch.json")["client"]["views"] == views,
+                    "Changed view order",
+                )
+                args = ["--resume"]
+            elif folder.exists() and any(folder.iterdir()):
+                folder.rename(work / f"incomplete-{mid}-{time.time_ns()}")
+            print(f"Checking {mid}, batch {part + 1}, views {views}", flush=True)
+            with lock(STORE / "render"):
+                native("client-batch", folder, *args, build=c["build"], quiet=True)
+            doc = read(folder / "summary.json")
+            require(
+                doc["matches"] == [mid]
+                and doc["source"] == source
+                and [v["view"] for v in doc["views"]] == views,
+                "Incomplete batch",
+            )
+            yield folder, doc["views"]
+            if (work.parent / "pause.request").is_file():
+                raise RuntimeError(
+                    "Paused at a batch boundary. Resume with the same job."
+                )
+
+
+def split_for(c, mid):
+    return "val" if mid in c["validation"] else "test" if mid in c["test"] else "train"
+
+
+def write_yaml(out, counts, names):
+    yaml = [
+        f"{k}: images/{k}" if counts[k] else f"{k}: null"
+        for k in ("train", "val", "test")
+    ]
+    yaml += ["names:"] + [f"  {v}: {k}" for k, v in names.items()]
+    (out / "data.yaml").write_text("\n".join(yaml) + "\n", encoding="utf-8")
+
+
+def export(c, source, records, streams, out):
+    classes = selected(c["classes"])
+    names = {k: i for i, k in enumerate(classes)}
+    size = c["size"]
+    seen = set()
+    counts = Counter()
+    reasons = Counter()
+    totals = Counter()
+    save(out / "classes.json", classes)
+    with (
+        (out / "audit.jsonl").open("w", encoding="utf-8") as audit,
+        (out / "held.jsonl").open("w", encoding="utf-8") as holds,
+    ):
+        for folder, rows in streams:
+            for row in rows:
+                mid = row["match"]
+                split = split_for(c, mid)
+                item, why = sample(folder, row, source, records[mid], size)
+                if item:
+                    s, image, digest, mask = item
+                    objects = [o for o in s["objects"] if o["class"] in names]
+                    key = (tuple(s["camera"]), mask)
+                    if not objects:
+                        why = "No selected class"
+                    elif key in seen or digest in seen:
+                        why = "Repeated frame or mask"
+                if why:
+                    reasons[why] += 1
+                    print(
+                        json.dumps(
+                            {
+                                "match": mid,
+                                "tick": row["tick"],
+                                "view": row["view"],
+                                "reason": why,
+                            }
+                        ),
+                        file=holds,
+                    )
+                    continue
+                seen.update([key, digest])
+                stem = f"m{mid}-t{s['tick']}-v{row['view']}"
+                target = out / "images" / split / (stem + ".png")
+                labels = out / "labels" / split / (stem + ".txt")
+                for path in (target, labels):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    require(not path.exists(), "Duplicate frame name")
+                shutil.copyfile(image, target)
+                require(sha(target) == digest, "Image copy failed")
+                lines = [label(names[o["class"]], o["bbox"], size) for o in objects]
+                labels.write_bytes(("\n".join(lines) + "\n").encode())
+                counts[split] += 1
+                totals.update(o["class"] for o in objects)
+                print(
+                    json.dumps(
+                        {
+                            "id": stem,
+                            "match": mid,
+                            "split": split,
+                            "tick": s["tick"],
+                            "view": row["view"],
+                            "camera": s["camera"],
+                            "objects": objects,
+                            "recording": records[mid],
+                            "image": digest,
+                            "mask": mask,
+                            "labels": sha(labels),
+                            "review": row["sha256"],
+                            "patches": s["color_patches"],
+                        }
+                    ),
+                    file=audit,
+                )
+            print(
+                f"Exported {sum(counts.values())} images, held or skipped {sum(reasons.values())}",
+                flush=True,
+            )
+    write_yaml(out, counts, names)
+    report = {
+        "source": source,
+        "mode": "automatic_free_camera",
+        "size": size,
+        "images": dict(counts),
+        "boxes": dict(totals),
+        "skipped": dict(reasons),
+        "reviewed_by_person": False,
+    }
+    save(out / "report.json", report)
+    return report
+
+
+def verify(out):
+    classes = read(out / "classes.json")
+    require(classes == selected(classes), "Incorrect class order")
+    report = read(out / "report.json")
+    mids = {}
+    ids = set()
+    counts = Counter()
+    boxes = Counter()
+    expected = [
+        f"{k}: images/{k}" if report["images"].get(k) else f"{k}: null"
+        for k in ("train", "val", "test")
+    ]
+    expected += ["names:"] + [f"  {v}: {k}" for v, k in enumerate(classes)]
+    require(
+        (out / "data.yaml").read_text().splitlines() == expected,
+        "Incorrect class mapping or split",
+    )
+    with (out / "audit.jsonl").open(encoding="utf-8") as audit:
+        for line in audit:
+            r = json.loads(line)
+            stem, split = r["id"], r["split"]
+            require(
+                all(type(r[k]) is int and r[k] >= 0 for k in ("match", "tick", "view"))
+                and stem == f"m{r['match']}-t{r['tick']}-v{r['view']}"
+                and stem not in ids
+                and split in ("train", "val", "test")
+                and mids.setdefault(r["match"], split) == split,
+                "Repeated frame or match across splits",
+            )
+            ids.add(stem)
+            img = out / "images" / split / (stem + ".png")
+            txt = out / "labels" / split / (stem + ".txt")
+            require(
+                sha(img) == r["image"] and sha(txt) == r["labels"],
+                f"Changed pair {stem}",
+            )
+            expected = [
+                label(classes.index(o["class"]), o["bbox"], report["size"])
+                for o in r["objects"]
+            ]
+            require(
+                expected and txt.read_text().splitlines() == expected,
+                "Incorrect bounding boxes",
+            )
+            counts[split] += 1
+            boxes.update(o["class"] for o in r["objects"])
+    for kind in ("labels", "images"):
+        require(
+            sum(p.is_file() for p in (out / kind).rglob("*")) == len(ids),
+            "Untracked dataset file",
+        )
+    require(
+        dict(counts) == report["images"] and dict(boxes) == report["boxes"],
+        "Incorrect counts",
+    )
+    return report
+
+
+def generate(config, root):
+    started = time.perf_counter()
+    c = check(config)
+    root = Path(root).resolve()
+    work = root / "work"
+    dest = root / "dataset"
+    with lock(root):
+        if (root / "job.json").exists():
+            require(
+                check(read(root / "job.json")) == c,
+                "Options changed. Choose a new output folder.",
+            )
+        else:
+            require(not work.exists() and not dest.exists(), "Choose a new folder")
+            save(root / "job.json", c)
+        if dest.exists():
+            report = verify(dest)
+            require(
+                report["size"] == c["size"]
+                and read(dest / "classes.json") == selected(c["classes"]),
+                "This export belongs to a different profile",
+            )
+            return report
+        work.mkdir(exist_ok=True)
+        (root / "pause.request").unlink(missing_ok=True)
+        if c["build"] != "installed":
+            from library import verify_build
+
+            verify_build(c["build"])
+        source, records = resolve(c)
+        identity = {
+            "source": source,
+            "recordings": {str(k): v for k, v in records.items()},
+        }
+        stamp = work / "inputs.json"
+        if stamp.exists():
+            require(read(stamp) == identity, "Game or replays changed")
+        else:
+            save(stamp, identity)
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            stage = Path(tmp) / "dataset"
+            stage.mkdir()
+            report = export(
+                c, source, records, batches(c, source, records, work), stage
+            )
+            require(doctor(c["build"])[1] == source, "Game updated during export")
+            verify(stage)
+            if not report["images"]:
+                save(root / "no-frames.json", report)
+                atomic(root / "held.jsonl", (stage / "held.jsonl").read_bytes())
+                raise ValueError(f"No training images. See {root / 'held.jsonl'}")
+            stage.rename(dest)
+        print(
+            f"Completed in {time.perf_counter() - started:.1f} s including native capture and verification."
+        )
+        return report
+
+
+def refilter(root, output, names):
+    root, output = Path(root).resolve(), Path(output).resolve()
+    require(
+        not output.exists() and not output.is_relative_to(root),
+        "Select a new output outside the original dataset",
+    )
+    report = verify(root)
+    available = read(root / "classes.json")
+    classes = selected(names)
+    require(set(classes) <= set(available), "This dataset lacks the requested classes")
+    indices = {k: i for i, k in enumerate(classes)}
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        stage = Path(tmp) / "filtered"
+        stage.mkdir()
+        counts = Counter()
+        totals = Counter()
+        ignored = 0
+        with (
+            (root / "audit.jsonl").open(encoding="utf-8") as rows,
+            (stage / "audit.jsonl").open("w", encoding="utf-8") as audit,
+        ):
+            for line in rows:
+                row = json.loads(line)
+                stem, split = row["id"], row["split"]
+                objects = [o for o in row["objects"] if o["class"] in indices]
+                if not objects:
+                    ignored += 1
+                    continue
+                image = Path("images") / split / (stem + ".png")
+                dest = stage / "labels" / split / (stem + ".txt")
+                (stage / image).parent.mkdir(parents=True, exist_ok=True)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(root / image, stage / image)
+                dest.write_bytes(
+                    "".join(
+                        label(indices[o["class"]], o["bbox"], report["size"]) + "\n"
+                        for o in objects
+                    ).encode()
+                )
+                row.update(objects=objects, labels=sha(dest))
+                print(json.dumps(row), file=audit)
+                totals.update(o["class"] for o in objects)
+                counts[split] += 1
+        require(counts, "No images contain the requested classes")
+        save(stage / "classes.json", classes)
+        write_yaml(stage, counts, indices)
+        report.update(
+            images=dict(counts),
+            boxes=dict(totals),
+            filtered_out=ignored,
+            parent=sha(root / "audit.jsonl"),
+        )
+        save(stage / "report.json", report)
+        shutil.copyfile(root / "held.jsonl", stage / "held.jsonl")
+        verify(stage)
+        stage.rename(output)
+        return report

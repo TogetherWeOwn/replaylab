@@ -52,3 +52,9 @@
 !/docs/client-dataset.md
 !/docs/client-batch.md
 !/docs/hero-follow.md
+
+!/studio/
+!/studio/*.py
+!/studio/*.cmd
+!/studio/*.md
+!/studio/*.json
