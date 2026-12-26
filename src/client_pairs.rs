@@ -233,6 +233,60 @@ impl<'a> Assets<'a> {
     }
 }
 
+fn check_localization(game: &Path, saved: &Path) -> Result<()> {
+    ensure!(
+        sha(&game.join(roster::HERO_NAMES))? == sha(&saved.join(roster::HERO_NAMES))?,
+        "Installed hero names changed during review"
+    );
+    Ok(())
+}
+
+pub(crate) struct BatchReview<'a> {
+    home: &'a Path,
+    source: &'a install::Source,
+    assets: Option<Assets<'a>>,
+}
+
+impl<'a> BatchReview<'a> {
+    pub(crate) fn new(home: &'a Path, source: &'a install::Source) -> Self {
+        Self {
+            home,
+            source,
+            assets: None,
+        }
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        capture: &Path,
+        out: &Path,
+    ) -> Result<(tempfile::TempDir, Value)> {
+        let assets = match &mut self.assets {
+            Some(assets) => assets,
+            slot @ None => {
+                let assets = Assets::open(self.home, LabelOptions::default())?;
+                ensure!(
+                    &assets.units.source == self.source,
+                    "Game changed during capture"
+                );
+                slot.insert(assets)
+            }
+        };
+        let staged = match stage_review(assets, capture, out, None) {
+            Err(err) if !err.is::<UnusableView>() => return Err(err),
+            result => result,
+        };
+        let Origin::Installed(set) = &assets.origin else {
+            anyhow::bail!("Client batch requires installed labels");
+        };
+        let (game, source) = install::identity()?;
+        ensure!(&source == self.source, "Game changed during review");
+        ensure!(set.check()? == source, "Label source changed");
+        check_localization(&game, &set.dir)?;
+        staged
+    }
+}
+
 pub(crate) struct Checked<'a> {
     assets: Assets<'a>,
     samples: Vec<Sample>,
@@ -433,7 +487,19 @@ pub fn prepare(
         "Choose an unused review folder"
     );
     let assets = Assets::open(home, labels)?;
-    let scene = reconstruct(&assets, &source.join("frame.json"), practice)?;
+    let (stage, summary) = stage_review(&assets, source, out, practice)?;
+    assets.check()?;
+    fs::rename(stage.path(), out)?;
+    Ok(summary)
+}
+
+fn stage_review(
+    assets: &Assets<'_>,
+    source: &Path,
+    out: &Path,
+    practice: Option<&Path>,
+) -> Result<(tempfile::TempDir, Value)> {
+    let scene = reconstruct(assets, &source.join("frame.json"), practice)?;
     let parent = out
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -479,9 +545,7 @@ pub fn prepare(
     if !study.glass.is_empty() {
         summary["glass"] = json!(study.glass);
     }
-    assets.check()?;
-    fs::rename(path, out)?;
-    Ok(summary)
+    Ok((stage, summary))
 }
 
 #[derive(Deserialize)]
@@ -710,6 +774,81 @@ pub fn export(
         evidence,
         &digest,
     )
+}
+
+#[test]
+fn installed_hero_names_must_still_match_the_saved_copy() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let game = temp.path().join("game");
+    let saved = temp.path().join("saved");
+    for dir in [&game, &saved] {
+        let names = dir.join(roster::HERO_NAMES);
+        fs::create_dir_all(names.parent().unwrap())?;
+        fs::write(names, "Ivy")?;
+    }
+    check_localization(&game, &saved)?;
+    let names = game.join(roster::HERO_NAMES);
+    fs::write(&names, "Vyi")?;
+    assert!(check_localization(&game, &saved).is_err());
+    fs::remove_file(names)?;
+    assert!(check_localization(&game, &saved).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed game, REPLAYLAB_HOME and REPLAYLAB_REVIEW_FIXTURES capture paths"]
+fn batch_reviews_match_individual_reviews() -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let home = crate::home()?;
+    let fixtures = std::env::var_os("REPLAYLAB_REVIEW_FIXTURES").context("Missing captures")?;
+    let (_, source) = install::identity()?;
+    let mut batch = BatchReview::new(&home, &source);
+    let (mut single_time, mut batch_time) = (Duration::ZERO, Duration::ZERO);
+    let (mut accepted, mut held) = (0, 0);
+    for capture in std::env::split_paths(&fixtures) {
+        let tmp = tempfile::tempdir()?;
+        let single = tmp.path().join("single");
+        let shared = tmp.path().join("batch");
+        let start = Instant::now();
+        let original = prepare(&home, &capture, &single, None, LabelOptions::default());
+        single_time += start.elapsed();
+        let start = Instant::now();
+        let reused = batch.stage(&capture, &shared).and_then(|(stage, summary)| {
+            fs::rename(stage.path(), &shared)?;
+            Ok(summary)
+        });
+        batch_time += start.elapsed();
+        match (original, reused) {
+            (Ok(mut first), Ok(second)) => {
+                assert_eq!(first["selection"], json!(single.join("client.json")));
+                first["selection"] = json!(shared.join("client.json"));
+                assert_eq!(first, second);
+                for name in [
+                    "frame.png",
+                    "ids.png",
+                    "frame.320.png",
+                    "frame.640.png",
+                    "client.json",
+                ] {
+                    assert_eq!(sha(&single.join(name))?, sha(&shared.join(name))?, "{name}");
+                }
+                accepted += 1;
+            }
+            (Err(a), Err(b)) if a.is::<UnusableView>() && b.is::<UnusableView>() => {
+                assert_eq!(a.to_string(), b.to_string());
+                assert!(!single.exists() && !shared.exists());
+                held += 1;
+            }
+            (a, b) => anyhow::bail!("{}: single {a:?}, batch {b:?}", capture.display()),
+        }
+    }
+    ensure!(
+        accepted > 0 && accepted + held > 1,
+        "Supply multiple captures including a reviewable frame"
+    );
+    eprintln!("accepted={accepted} held={held} single={single_time:?} batch={batch_time:?}");
+    Ok(())
 }
 
 #[test]
