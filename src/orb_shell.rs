@@ -139,11 +139,15 @@ pub(crate) fn hold_reason(
         image.dimensions() == (1280, 720),
         "Orb frame dimensions changed"
     );
-    Ok(match (key, bounds(&image, center)) {
-        ("soul_ready", None) => Some("No visible open shell at the recorded position"),
-        ("soul_closed", Some(_)) => Some("An open shell is visible in the closed interval"),
+    Ok(phase_hold(key, bounds(&image, center).is_some()))
+}
+
+pub(crate) fn phase_hold(key: &str, open: bool) -> Option<&'static str> {
+    match (key, open) {
+        ("soul_ready", false) => Some("No visible open shell at the recorded position"),
+        ("soul_closed", true) => Some("An open shell is visible in the closed interval"),
         _ => None,
-    })
+    }
 }
 
 #[cfg(test)]

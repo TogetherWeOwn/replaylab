@@ -36,7 +36,7 @@ mod start;
 mod surface;
 mod view;
 pub(crate) use capture::{CaptureJob, check_orb_history, render_worker};
-pub(crate) use plan::orb_seek;
+pub(crate) use plan::{orb_seek, prepare_orbs};
 pub(crate) use view::Held;
 fn stage(task: &str, key: &str) {
     if std::env::var_os("REPLAYLAB_DIAGNOSTICS").is_some() {

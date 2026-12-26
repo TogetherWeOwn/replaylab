@@ -305,6 +305,56 @@ pub fn inventory(root: &Path, report: &Value) -> Result<Option<Vec<Value>>> {
     Ok(Some(rows))
 }
 
+fn verify_history(plan: &Value, result: &Value, frame: &Value, capture: &Path) -> Result<()> {
+    const LEAD: u64 = 275;
+    let source = &frame["source"];
+    let state = &frame["frame"];
+    let unit = &source["unit"];
+    if plan.get("orb_history").is_none() {
+        ensure!(
+            plan.get("orb_diagnostic").is_none()
+                && unit.get("seek_tick").is_none()
+                && frame.get("arrival_sha256").is_none()
+                && state.get("orb_first_seen_engine_tick").is_none()
+                && result.get("history").is_none(),
+            "Orb playback plan missing"
+        );
+        return Ok(());
+    }
+    let history = &result["history"];
+    let request = &result["receipt"]["requested"];
+    let first = state["orb_first_seen_engine_tick"]
+        .as_u64()
+        .context("Missing orb launch")?;
+    let indexed = request["event"]["launch"]["first_net"]
+        .as_u64()
+        .context("Missing indexed launch")?;
+    let engine = request["engine"].as_u64().context("Missing engine tick")?;
+    let tick = request["tick"].as_u64().context("Missing demo tick")?;
+    let arrival = capture.join("arrival.png");
+    ensure!(
+        plan["orb_history"] == 1
+            && plan["orb_diagnostic"] == false
+            && plan["options"]["kind"] == "orb"
+            && (plan.get("render_classes").is_none() || plan["orb_evidence"] == 1)
+            && source["build"] == 27678042
+            && source["version"] == 6965
+            && engine >= tick
+            && tick > LEAD + 1
+            && unit["seek_tick"] == tick - LEAD
+            && history["seek_tick"] == unit["seek_tick"]
+            && history["client_first_net"] == first
+            && history["index_first_net"] == indexed
+            && (engine - LEAD..=engine).contains(&indexed)
+            && (engine - LEAD..=indexed).contains(&first)
+            && arrival.symlink_metadata()?.is_file()
+            && frame["arrival_sha256"] == crate::data::hash(&fs::read(&arrival)?)
+            && image::image_dimensions(arrival)? == (1280, 720),
+        "Orb playback or arrival image changed"
+    );
+    Ok(())
+}
+
 /// Tie a Studio proposal to the original batch, not just its adjacent JSON copy.
 pub fn verify_job(
     job: &Path,
@@ -442,6 +492,7 @@ pub fn verify_job(
             && row["image"] == crate::data::hash(&fs::read(capture.join("frame.png"))?),
         "Original event capture changed"
     );
+    verify_history(&plan, &result, &frame, &capture)?;
     if let Some(version) = plan.get("orb_evidence") {
         let bytes = fs::read(capture.join("visibility.json"))?;
         let proof: Value = serde_json::from_slice(&bytes)?;
@@ -632,6 +683,45 @@ pub fn review_hint(path: &Path) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn orb_arrival_must_match_the_seek_and_reach_the_client_by_the_indexed_launch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("arrival.png");
+        RgbImage::new(1280, 720).save(&path)?;
+        let plan = json!({"orb_history":1,"orb_diagnostic":false,"options":{"kind":"orb"},
+            "render_classes":["soul_ready"],"orb_evidence":1});
+        let mut result = json!({"history":{"seek_tick":5173,"client_first_net":9188,"index_first_net":9189},
+            "receipt":{"requested":{"tick":5448,"engine":9237,"event":{"launch":{"first_net":9189}}}}});
+        let mut frame = json!({"source":{"build":27678042,"version":6965,"unit":{"seek_tick":5173}},
+            "frame":{"orb_first_seen_engine_tick":9188},"arrival_sha256":crate::data::hash(&fs::read(&path)?)});
+        let check = |p: &Value, r: &Value, f: &Value| verify_history(p, r, f, dir.path());
+        check(&plan, &result, &frame)?;
+        check(&json!({}), &json!({}), &json!({}))?;
+        assert!(check(&json!({}), &result, &frame).is_err());
+        for (field, value) in [
+            ("orb_history", json!(2)),
+            ("orb_diagnostic", json!(true)),
+            ("orb_evidence", json!(null)),
+        ] {
+            let mut changed = plan.clone();
+            changed[field] = value;
+            assert!(check(&changed, &result, &frame).is_err());
+        }
+        for first in [8961, 9190, 9238, 9189] {
+            result["history"]["client_first_net"] = json!(first);
+            frame["frame"]["orb_first_seen_engine_tick"] = json!(first);
+            assert_eq!(check(&plan, &result, &frame).is_ok(), first == 9189);
+        }
+        let mut changed = frame.clone();
+        changed["source"]["unit"]["seek_tick"] = json!(5440);
+        assert!(check(&plan, &result, &changed).is_err());
+        fs::write(&path, b"changed")?;
+        assert!(check(&plan, &result, &frame).is_err());
+        fs::remove_file(path)?;
+        assert!(check(&plan, &result, &frame).is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "Set REPLAYLAB_ORB_PAIRS to the extracted two-launch study"]

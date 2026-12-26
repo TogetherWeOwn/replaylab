@@ -858,7 +858,7 @@ mod tests {
 
 #[derive(Args)]
 pub(crate) struct EventBatch {
-    /// Diagnose orb playback from the stock camera seek. Save arrival.png and hold all results.
+    /// Keep diagnostic orb captures out of proposals, even when the shell is visible.
     #[arg(long)]
     orb_history: bool,
     /// Sample the intact soul shell before it can be shot.
@@ -946,11 +946,8 @@ impl EventBatch {
             "Event index changed"
         );
         plan["status"] = json!("studio_event_review");
-        if self.orb_history {
-            plan["orb_history"] = json!(1);
-            for row in plan["rows"].as_array().context("Missing event rows")? {
-                crate::offline::orb_seek(&plan, row)?;
-            }
+        if self.kind == Kind::Orb {
+            crate::offline::prepare_orbs(&mut plan, self.orb_history)?;
         }
         plan["interval"] = json!([self.start, self.stop]);
         plan["producer_sha256"] = json!(sha(&std::env::current_exe()?)?);
@@ -1075,11 +1072,11 @@ impl EventBatch {
                     data["unit"].get("seek_tick") == seek.map(Value::from).as_ref(),
                     "Changed replay history"
                 );
-                let hold = if let Some(start) = seek {
+                if let Some(start) = seek {
                     crate::offline::check_orb_history(
                         &capture,
                         &frame,
-                        &serde_json::from_value(proof)?,
+                        &serde_json::from_value(proof.clone())?,
                         start,
                     )?;
                     let center = serde_json::from_value(row["center"].clone())?;
@@ -1095,7 +1092,14 @@ impl EventBatch {
                         "settled_open_shell":shell("frame.png")?,
                         "files_readable":frame["orb_files_readable"]
                     });
+                }
+                let hold = if self.orb_history {
                     Some("Orb playback diagnostic only")
+                } else if seek.is_some()
+                    && number(&frame["frame"]["orb_first_seen_engine_tick"])?
+                        > number(&row["event"]["launch"]["first_net"])?
+                {
+                    Some("Orb appeared after the first indexed observation")
                 } else if let Some(units) = &skull_units {
                     let proof = serde_json::from_value(proof)?;
                     match crate::event_mask::deadhead(&capture, &frame, &proof, row, units)? {
@@ -1112,6 +1116,11 @@ impl EventBatch {
                         target.key(),
                         &capture.join("frame.png"),
                     )?
+                } else if seek.is_some() {
+                    crate::orb_shell::phase_hold(
+                        target.key(),
+                        !item["history"]["settled_open_shell"].is_null(),
+                    )
                 } else {
                     None
                 };

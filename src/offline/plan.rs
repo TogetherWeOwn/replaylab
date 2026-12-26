@@ -52,6 +52,20 @@ impl Shot {
     }
 }
 
+pub(crate) fn prepare_orbs(plan: &mut Value, diagnostic: bool) -> Result<()> {
+    let profile = &plan["source"];
+    if profile["build"] != 27678042 || profile["client"] != 6965 {
+        ensure!(!diagnostic, "Unverified orb playback profile");
+        return Ok(());
+    }
+    plan["orb_history"] = json!(1);
+    plan["orb_diagnostic"] = json!(diagnostic);
+    for row in plan["rows"].as_array().context("Missing event rows")? {
+        orb_seek(plan, row)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn orb_seek(plan: &Value, row: &Value) -> Result<Option<u32>> {
     let Some(mode) = plan.get("orb_history") else {
         return Ok(None);
@@ -319,12 +333,15 @@ mod tests {
     }
 
     #[test]
-    fn orb_history_requires_explicit_selection_and_starts_before_first_packet() -> Result<()> {
+    fn new_orb_batches_replay_both_phases_from_before_launch_without_changing_old_plans()
+    -> Result<()> {
         let mut plan = study();
         let short = plan.shot(0)?;
         assert_eq!(short.lead(), 8);
         assert!(json!(short)["unit"].get("seek_tick").is_none());
-        plan.source["orb_history"] = json!(1);
+        plan.source["source"] = json!(plan.profile);
+        prepare_orbs(&mut plan.source, false)?;
+        assert_eq!(plan.source["orb_diagnostic"], false);
         for id in ["orb_window", "orb_closed"] {
             plan.source["rows"][0]["identity"] = json!(id);
             let long = plan.shot(0)?;
@@ -332,6 +349,24 @@ mod tests {
             assert_eq!(json!(long)["unit"]["seek_tick"], 2725);
             assert_eq!(long.pose, short.pose);
             assert_eq!(long.tick, short.tick);
+        }
+        prepare_orbs(&mut plan.source, true)?;
+        assert_eq!(plan.source["orb_diagnostic"], true);
+        assert_eq!(plan.shot(0)?.lead(), 275);
+        Ok(())
+    }
+
+    #[test]
+    fn other_builds_keep_the_short_seek_and_cannot_request_the_orb_diagnostic() -> Result<()> {
+        for profile in [
+            json!({"build":27678042,"client":6964}),
+            json!({"build":27678041,"client":6965}),
+        ] {
+            let mut plan = study();
+            plan.source["source"] = profile;
+            prepare_orbs(&mut plan.source, false)?;
+            assert_eq!(plan.shot(0)?.lead(), 8);
+            assert!(prepare_orbs(&mut plan.source, true).is_err());
         }
         Ok(())
     }
