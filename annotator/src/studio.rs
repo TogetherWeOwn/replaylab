@@ -137,6 +137,9 @@ enum Action {
     Annotate {
         folder: Option<PathBuf>,
     },
+    /// Connect to Ultralytics using the key saved by the Windows Platform panel.
+    #[command(subcommand)]
+    Cloud(crate::cloud_cli::Command),
     Platform {
         folder: PathBuf,
         zip: PathBuf,
@@ -523,6 +526,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             save(&profile, &value)?;
         }
         Action::Annotate { folder } => gui::gui(folder)?,
+        Action::Cloud(action) => println!("{}", action.run()?),
         Action::Platform { folder, zip } => println!(
             "Packaged {} images for Ultralytics Platform.",
             platform::package(&folder, &zip)?

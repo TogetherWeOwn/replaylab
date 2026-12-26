@@ -12,6 +12,7 @@ mod batch;
 #[path = "../../src/client_depth.rs"]
 mod client_depth;
 mod cloud;
+mod cloud_cli;
 mod cloud_gui;
 mod coverage;
 mod dataset;
