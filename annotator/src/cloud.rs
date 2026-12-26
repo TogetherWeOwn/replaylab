@@ -179,6 +179,39 @@ impl Session<'_> {
             created["owner"] == f.owner && created["dataset"] == f.dataset,
             "Wrong dataset created"
         );
+        // A compact 201 is only an identifier. Read back the workspace resource
+        // before asking storage for any capability. Reject contradictory echoes.
+        let expected = json!({"id":id,"owner":f.owner,"dataset":f.dataset,
+            "task":"detect","visibility":"private","classNames":m.classes});
+        let verify = |d: &Value| -> Result<()> {
+            ensure!(
+                expected
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .all(|(k, v)| d[k] == *v)
+                    && d["metadata"]["replaylabFingerprint"] == m.fingerprint
+                    && d.get("format").is_none_or(|v| v == "yolo")
+                    && d.get("name").is_none_or(|v| v == &f.dataset),
+                "Private detection dataset and evidence could not be verified"
+            );
+            Ok(())
+        };
+        if [
+            "visibility",
+            "task",
+            "classNames",
+            "metadata",
+            "name",
+            "format",
+        ]
+        .iter()
+        .any(|k| created.get(*k).is_some())
+        {
+            verify(&created)?;
+        }
+        let current = self.api.api(&self.dataset_path(), None)?;
+        verify(&current["dataset"])?;
         let body = send_file(self.api, &zip, id)?;
         let ingest = self
             .api

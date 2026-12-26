@@ -8,6 +8,9 @@ struct Fake {
     calls: RefCell<Vec<(String, Option<Value>)>>,
     remote: RefCell<Value>,
     multipart: Cell<bool>,
+    compact: Cell<bool>,
+    change: RefCell<Option<(&'static str, Value)>>,
+    puts: Cell<usize>,
     uploaded: RefCell<Vec<u8>>,
     fail: Cell<&'static str>,
     cents: Cell<u64>,
@@ -35,7 +38,24 @@ impl Transport for Fake {
                 assert_eq!(b["task"], "detect");
                 let mut d = self.remote.borrow_mut();
                 *d = json!({"owner":"lab","dataset":"demo","id":"d1","visibility":"private","task":"detect","classNames":b["classNames"],"metadata":b["metadata"],"status":"processing","updatedAt":"t1","splits":{"train":1,"val":1,"test":0,"labeled":2},"annotationCount":2,"imageCount":2});
-                d.clone()
+                if let Some((key, value)) = self.change.borrow().as_ref() {
+                    if value.is_null() {
+                        d.as_object_mut().unwrap().remove(*key);
+                    } else {
+                        d[key] = value.clone();
+                    }
+                }
+                if self.compact.get()
+                    || self
+                        .change
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(k, _)| *k == "id")
+                {
+                    json!({"owner":"lab","dataset":"demo","id":"d1","region":"us"})
+                } else {
+                    d.clone()
+                }
             }
             "upload/signed-url" => {
                 assert_eq!(b["assetId"], "d1");
@@ -80,6 +100,7 @@ impl Transport for Fake {
         mut body: Box<dyn Read + Send>,
         size: u64,
     ) -> Result<Option<String>> {
+        self.puts.set(self.puts.get() + 1);
         assert!(!headers.contains_key("authorization"));
         if !self.multipart.get() {
             assert_eq!(headers["if-none-match"], "*");
@@ -388,5 +409,38 @@ fn replay_reassignment_invalidates_reuse_with_unchanged_pixels() -> Result<()> {
     platform::inspect(&f.form.folder)?;
     assert!(f.run(Action::Check).is_err());
     assert_eq!(f.api.count("datasets"), 1);
+    Ok(())
+}
+
+#[test]
+fn private_detection_evidence_precedes_every_transfer() -> Result<()> {
+    for compact in [false, true] {
+        for (key, bad) in [
+            ("visibility", json!("public")),
+            ("visibility", Value::Null),
+            ("task", json!("segment")),
+            ("task", Value::Null),
+            ("owner", json!("other")),
+            ("id", json!("wrong")),
+            ("dataset", json!("elsewhere")),
+            ("classNames", json!(["hero_1", "walker"])),
+            ("metadata", json!({})),
+            ("format", json!("raw")),
+            ("name", json!("other")),
+        ] {
+            let f = Fixture::new()?;
+            f.api.compact.set(compact);
+            *f.api.change.borrow_mut() = Some((key, bad));
+            assert!(f.run(Action::Upload).is_err(), "{key}");
+            assert_eq!(f.api.count("upload/signed-url"), 0, "{key}");
+            assert_eq!(f.api.puts.get(), 0);
+            assert_eq!(f.api.count("upload/complete"), 0);
+            assert_eq!(f.api.count("datasets/lab/demo/ingest"), 0);
+        }
+    }
+    let f = Fixture::new()?;
+    f.api.compact.set(true);
+    f.run(Action::Upload)?;
+    assert_eq!(f.api.puts.get(), 1);
     Ok(())
 }
