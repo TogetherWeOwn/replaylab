@@ -444,8 +444,28 @@ class TestStudio(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "original recording"):
                             ds.generate(job, dest)
                     lib.save(manifest, rows)
+                    incomplete = dict(rows[0])
+                    del incomplete["view"]
+                    for serial in [5, 6]:
+                        lib.save(manifest, [{**incomplete, "serial": serial}])
+                        with self.assertRaises(ValueError):
+                            ds.generate(job, dest)
+                    lib.save(manifest, rows)
+                    extra = review / "events/val/extra.json"
+                    extra.write_text("{}")
+                    with self.assertRaisesRegex(ValueError, "Untracked event"):
+                        ds.generate(job, dest)
+                    extra.unlink()
                     image = next((review / "events/val").glob("*.png"))
                     image.write_bytes(b"changed")
+                    saved_report = lib.read(review / "report.json")
+                    lib.save(
+                        review / "report.json",
+                        {k: v for k, v in saved_report.items() if k != "proposals"},
+                    )
+                    with self.assertRaisesRegex(ValueError, "Event inventory"):
+                        ds.generate(job, dest)
+                    lib.save(review / "report.json", saved_report)
                     with self.assertRaisesRegex(ValueError, "Changed event pair"):
                         ds.generate(job, dest)
 
