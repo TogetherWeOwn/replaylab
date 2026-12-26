@@ -60,7 +60,11 @@ fn main() -> Result<()> {
                         .iter()
                         .filter(|b| p.selected.contains(&b.key))
                         .count(),
-                    if f.confirmed { "confirmed" } else { "pending" },
+                    match f.decision() {
+                        data::Decision::Confirmed => "confirmed",
+                        data::Decision::Excluded => "excluded",
+                        data::Decision::Pending => "pending",
+                    },
                     events::review_hint(&f.path)?.unwrap_or_default()
                 );
             }

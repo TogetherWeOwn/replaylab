@@ -335,7 +335,7 @@ impl<'a> Export<'a> {
             report["proposals"] = json!(self.events.len());
         }
         self.audit.sync_all()?;
-        crate::ledger::write(self.root, &self.keys, false)?;
+        crate::ledger::write(self.root, &self.keys, false, None)?;
         save(&self.root.join("report.json"), &report)?;
         drop(self);
         Ok(report)
@@ -346,6 +346,42 @@ fn rows(root: &Path) -> Result<impl Iterator<Item = Result<Value>>> {
     Ok(BufReader::new(fs::File::open(root.join("audit.jsonl"))?)
         .lines()
         .map(|line| Ok(serde_json::from_str(&line?)?)))
+}
+
+pub(crate) fn draw_preview(
+    root: &Path,
+    split: &str,
+    id: &str,
+    marks: &[preview::Label],
+    keys: &[String],
+) -> Result<()> {
+    let image = root.join(format!("images/{split}/{id}.png"));
+    let dir = root.join("previews");
+    fs::create_dir_all(&dir)?;
+    ensure!(
+        dir.canonicalize()? == root.canonicalize()?.join("previews"),
+        "Invalid previews folder"
+    );
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    preview::draw(image::open(image)?.to_rgb8(), marks, keys, keys)
+        .write_to(&mut tmp, image::ImageFormat::Png)?;
+    tmp.persist(dir.join(format!("{split}-{id}.png")))?;
+    Ok(())
+}
+pub(crate) fn check_pair_inventory(root: &Path, count: usize) -> Result<()> {
+    for name in ["images", "labels"] {
+        let dir = root.join(name);
+        let mut n = 0;
+        if dir.try_exists()? {
+            for split in fs::read_dir(dir)? {
+                let split = split?;
+                ensure!(split.file_type()?.is_dir(), "Unexpected file");
+                n += fs::read_dir(split.path())?.count();
+            }
+        }
+        ensure!(n == count, "Untracked pair")
+    }
+    Ok(())
 }
 
 pub fn verify(root: &Path, draw: bool) -> Result<Value> {
@@ -408,16 +444,7 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
                 .lines()
                 .map(|line| preview::Label::parse(line, keys.len()))
                 .collect::<Result<Vec<_>>>()?;
-            let dir = root.join("previews");
-            fs::create_dir_all(&dir)?;
-            ensure!(
-                dir.canonicalize()? == root.canonicalize()?.join("previews"),
-                "Invalid previews folder"
-            );
-            let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-            preview::draw(image::open(image)?.to_rgb8(), &marks, &keys, &keys)
-                .write_to(&mut tmp, image::ImageFormat::Png)?;
-            tmp.persist(dir.join(format!("{split}-{id}.png")))?;
+            draw_preview(root, split, &id, &marks, &keys)?;
         }
     }
     let splits = counts.keys().map(String::as_str).collect();
@@ -428,18 +455,7 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
                 == data::source_yaml(&keys, &splits),
         "Inconsistent dataset report"
     );
-    for name in ["images", "labels"] {
-        let dir = root.join(name);
-        let mut n = 0;
-        if dir.try_exists()? {
-            for split in fs::read_dir(dir)? {
-                let split = split?;
-                ensure!(split.file_type()?.is_dir(), "Unexpected file");
-                n += fs::read_dir(split.path())?.count();
-            }
-        }
-        ensure!(n == seen.len(), "Untracked pair")
-    }
+    check_pair_inventory(root, seen.len())?;
     if let Some(entries) = crate::events::inventory(root, &report)? {
         let mut recordings = BTreeMap::new();
         for row in &entries {

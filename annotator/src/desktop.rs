@@ -637,12 +637,18 @@ impl Desktop {
             }
             if ui.button("Verify").clicked() {
                 ensure!(!self.job.as_os_str().is_empty(), "Choose a job");
-                let dir = crate::data::dataset(&self.job);
+                let dir = self.job.clone();
                 self.launch(&ctx, move || {
-                    let report = crate::dataset::verify(&dir, false)?;
+                    let report = crate::ledger::inspect(&dir, false)?;
                     Ok(Finished::Status(format!(
-                        "Verified images {}  ·  boxes {}",
-                        report["images"], report["boxes"]
+                        "Verified images {}  ·  boxes {}{}",
+                        report["images"],
+                        report["boxes"],
+                        if report["review_required"] == true {
+                            " · review pending"
+                        } else {
+                            ""
+                        }
                     )))
                 });
             }
