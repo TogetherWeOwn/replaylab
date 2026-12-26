@@ -57,3 +57,32 @@ Open `heatmap.svg` to inspect where heroes went and the directions they faced. P
 Use `examples.json` for synthetic camera planning. Keep a sampled position and its angles together. A measured camera contains X, Y, Z, pitch, yaw, roll and field of view, in that order. Validate collisions and visibility in the new scene. Change `--samples` and `--seed` to choose another reproducible set.
 
 In `distribution.json`, each match has equal total weight. Each `joint_weights` row holds the hero's three cell indices, the lower yaw and pitch bounds in degrees, and the weight. Cells span 512 world units. Bins span 30 degrees of yaw and 10 degrees of pitch. Positive pitch points down. Use the complete observations when a cell contains several directions.
+
+## Move a measured view to a practice replay
+
+Use a camera map from `hero-heatmap --captures` and a [local practice recording](local-practice.md). The distribution from the aim map has no measured field of view or camera position. The planner refuses it. The practice recording and camera examples must use the installed client version.
+
+```powershell
+$practice = "$work\practice"
+$map = "$work\cameras"
+& $lab practice-cameras $practice $map "$work\ideas"
+if ($LASTEXITCODE) { throw 'No plan' }
+$plan = Get-Content "$work\ideas\plan.json" -Raw | ConvertFrom-Json
+$plan.views | Select-Object -First 5 tick, players, pose, score
+```
+
+The planner samples practice every 16 ticks. It checks the replay tick and the hero's identity against the recorded server roster. The camera travels with the same hero. It rotates the horizontal offset by the change in aim and preserves the difference between the recorded aim and spectator angles. It keeps the height relative to the hero. An example must fit the practice camera's zero roll and 106.26° field of view within 0.05°.
+
+Each suggestion has an opponent near the proposed view. The search uses nearby positions within 2,400 world units and 200 vertical units. It limits pitch changes to 18°. The other player must be 180 to 1,350 horizontal units away, within 40° horizontally and 24° vertically of the view center. These are selection heuristics. Walls, geometry fades and effects can still hide a player.
+
+Lower scores favor similar locations, smaller rotations and a centered opponent. The list keeps one choice per one-second time bin. An empty list means no example met the criteria. Collect more camera views or try another practice match.
+
+If the list has a first entry, render it in a fresh directory. Ranks start at 1. The command recomputes the plan, holds the clock and renders twice. Both draws must agree on camera placement, visibility, field of view and tick. Color can vary.
+
+```powershell
+& $lab practice-cameras $practice $map "$work\pick" --render 1
+if ($LASTEXITCODE) { throw 'No verified pair' }
+& $lab client-review "$work\pick\capture\view-000" "$work\inspection" --practice $practice
+```
+
+Open `capture/view-000/frame.png` beside `capture/view-001/frame.png`. Read `plan.json` for the practice tick, two entity numbers, requested pose and the original camera example. Use the existing [review process](client-dataset.md) to check visible targets. Neither planning nor rendering approves a label.

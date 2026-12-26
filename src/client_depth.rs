@@ -22,7 +22,7 @@ pub(super) fn check_timeline(schema: u32, passes: &[Pass], checks: usize) -> Res
     let first = match schema {
         1 => 16,
         2..=6 => 40,
-        7 | 8 => 72,
+        7..=9 => 72,
         _ => anyhow::bail!("Unknown visibility schema"),
     };
     ensure!(
@@ -295,6 +295,7 @@ mod tests {
         assert!(check_timeline(6, &passes, 197).is_err());
         assert!(check_timeline(7, &passes, 198).is_err());
         assert!(check_timeline(8, &passes, 198).is_err());
+        assert!(check_timeline(9, &passes, 198).is_err());
         assert!(check_timeline(2, &[], 198).is_err());
         passes[2].step += 1;
         assert!(check_timeline(2, &passes, 198).is_err());
@@ -308,12 +309,16 @@ mod tests {
         }
         check_timeline(7, &passes, 262)?;
         check_timeline(8, &passes, 262)?;
-        assert!(check_timeline(9, &passes, 262).is_err());
+        check_timeline(9, &passes, 262)?;
+        assert!(check_timeline(10, &passes, 262).is_err());
+        assert!(check_timeline(9, &passes, 261).is_err());
+        assert!(check_timeline(9, &passes, 263).is_err());
         assert!(check_timeline(7, &passes, 261).is_err());
         assert!(check_timeline(6, &passes, 262).is_err());
         passes[2].step += 1;
         assert!(check_timeline(7, &passes, 262).is_err());
         assert!(check_timeline(8, &passes, 262).is_err());
+        assert!(check_timeline(9, &passes, 262).is_err());
         Ok(())
     }
 

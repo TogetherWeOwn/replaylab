@@ -85,6 +85,8 @@ enum Action {
     /// Plot hero movement with recorded aim or measured spectator cameras.
     #[command(disable_help_flag = true)]
     HeroHeatmap(engine::batch::HeroArgs),
+    /// Place measured spectator angles behind the matching hero in a local practice replay.
+    PracticeCameras(engine::batch::PracticeCameras),
     /// Plan verified recordings, render HUD-free encounters and prepare an empty review.
     EngineBatch(engine::batch::Batch),
     /// Capture verified public recordings in the installed replay client for visual review.
@@ -766,6 +768,7 @@ fn main() -> Result<()> {
         }
         Action::HeroBatch(a) => a.batch(&dir)?,
         Action::HeroHeatmap(a) => a.heatmap(&dir)?,
+        Action::PracticeCameras(a) => a.run()?,
         Action::Index {
             input,
             out,

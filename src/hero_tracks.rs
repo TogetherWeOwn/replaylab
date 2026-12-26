@@ -127,6 +127,37 @@ impl Observer for Tracks {
     }
 }
 
+pub(crate) fn practice_aim(folder: &Path, dest: &Path) -> Result<()> {
+    let path = folder.join("practice.dem");
+    let receipt: serde_json::Value = crate::read(&folder.join("match.json"))?;
+    let digest = crate::install::sha(&path)?;
+    ensure!(
+        receipt["source"] == "valve_local_practice"
+            && receipt["map"] == "dl_midtown"
+            && receipt["tick_rate"] == 64
+            && receipt["replay_sha256"] == digest
+            && path.metadata()?.len() < 1 << 29,
+        "Expected an intact local practice recording"
+    );
+    let mut parser = Parser::from_reader(BufReader::new(File::open(&path)?))?;
+    let tracks = parser.add_observer(Tracks {
+        stride: 16,
+        offset: 8,
+        ..Tracks::default()
+    });
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.run_to_end()))
+        .map_err(|_| anyhow::anyhow!("Unrecognized practice encoding"))??;
+    let data = tracks.borrow();
+    ensure!(
+        !data.frames.is_empty() && crate::install::sha(&path)? == digest,
+        "Missing practice observations or changed recording"
+    );
+    crate::write(
+        dest,
+        &serde_json::json!({"recording":digest, "frames":data.frames}),
+    )
+}
+
 pub(crate) fn write(
     home: &Path,
     mid: u32,

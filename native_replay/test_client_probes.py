@@ -238,6 +238,48 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify(schema=7, checks=262, source=source)
 
+    def test_practice_control_needs_both_switches_and_the_full_extended_schedule(self):
+        source = {
+            "match": None,
+            "version": 6965,
+            "build": 27678042,
+            "original": "a",
+            "recording": "a",
+        }
+        display = {
+            "citadel_player_glow_disabled": True,
+            "citadel_trooper_glow_disabled": True,
+        }
+        valid = {
+            "schema": 9,
+            "source": source,
+            "display": display,
+            "no_glow": True,
+            "checks": 262,
+        }
+        with self.assertRaises(ValueError):
+            self.verify(**valid)
+        for sample in self.rows:
+            sample["step"] += 32
+        self.verify(**valid)
+        for wrong in [
+            {"schema": 8},
+            {"schema": 5},
+            {"no_glow": False},
+            {"checks": 198},
+            {"source": source | {"match": 3}},
+            {"source": source | {"recording": "b"}},
+            {"source": source | {"build": 27671643}},
+            {"display": None},
+            {"display": display | {"citadel_player_glow_disabled": False}},
+            {"with_color": False},
+        ]:
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                self.verify(**(valid | wrong))
+        self.rows[-1]["step"] -= 1
+        with self.assertRaises(ValueError):
+            self.verify(**valid)
+
     def test_public_controls_must_match_the_mode_and_the_measured_schedule(self):
         display = {
             "citadel_player_glow_disabled": True,

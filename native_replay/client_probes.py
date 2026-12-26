@@ -13,11 +13,12 @@ from practice_config import GLOW_SETTINGS
 
 STRIDE = 8
 FIRST = WARMUP + 4 * STRIDE
-PUBLIC_FIRST = WARMUP + 8 * STRIDE
+EXTENDED_FIRST = WARMUP + 8 * STRIDE
 SCHEMA = 4
 NO_GLOW_SCHEMA = 5
 PUBLIC_SCHEMA = 7
 PUBLIC_NO_GLOW_SCHEMA = 8
+PRACTICE_NO_GLOW_SCHEMA = 9
 
 
 def omissions(count):
@@ -40,10 +41,23 @@ def delta(a, b):
 
 
 class Measurements:
-    def __init__(self, game, destination, check_display=None, *, public_camera=None):
+    def __init__(
+        self,
+        game,
+        destination,
+        check_display=None,
+        *,
+        public_camera=None,
+        practice=False,
+    ):
         self.layout = measurement_layout(game)
         self.public_camera = public_camera
-        self.first = PUBLIC_FIRST if public_camera is not None else FIRST
+        self.settled_practice = practice and check_display is not None
+        self.first = (
+            EXTENDED_FIRST
+            if public_camera is not None or self.settled_practice
+            else FIRST
+        )
         self.check_display = check_display
         self.directory = destination / "depth"
         self.directory.mkdir()
@@ -144,6 +158,8 @@ class Measurements:
             record["schema"] = (
                 PUBLIC_NO_GLOW_SCHEMA if self.check_display else PUBLIC_SCHEMA
             )
+        elif self.settled_practice:
+            record["schema"] = PRACTICE_NO_GLOW_SCHEMA
         return record
 
 
@@ -157,7 +173,21 @@ def verify_probe(directory, receipt, *, no_glow=False):
     if "glass" in record:
         schema = client_glass.SCHEMA
     start_step = FIRST
-    if rear or record["schema"] in (PUBLIC_SCHEMA, PUBLIC_NO_GLOW_SCHEMA):
+    if record["schema"] == PRACTICE_NO_GLOW_SCHEMA:
+        source = receipt.get("source", {})
+        require(
+            no_glow
+            and not rear
+            and "match" in source
+            and source["match"] is None
+            and supports_extended(source.get("build"), source.get("version"))
+            and source.get("original")
+            and source["original"] == source.get("recording"),
+            "Expected an unmodified local practice recording with verified display controls",
+        )
+        schema = PRACTICE_NO_GLOW_SCHEMA
+        start_step = EXTENDED_FIRST
+    elif rear or record["schema"] in (PUBLIC_SCHEMA, PUBLIC_NO_GLOW_SCHEMA):
         source = receipt.get("source", {})
         require(
             source.get("match") is not None
@@ -177,7 +207,7 @@ def verify_probe(directory, receipt, *, no_glow=False):
             "Unverified public recording or off-camera group",
         )
         schema = PUBLIC_NO_GLOW_SCHEMA if no_glow else PUBLIC_SCHEMA
-        start_step = PUBLIC_FIRST
+        start_step = EXTENDED_FIRST
     require(
         record["schema"] == schema
         and 0 < len(actors) <= 1024

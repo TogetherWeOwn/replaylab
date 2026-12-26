@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 #[path = "client_batch.rs"]
 mod client;
-pub(crate) use client::{ClientBatch, HeroArgs};
+pub(crate) use client::{ClientBatch, HeroArgs, PracticeCameras};
 
 #[derive(Args)]
 pub(crate) struct Batch {
