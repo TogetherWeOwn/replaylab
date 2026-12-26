@@ -367,7 +367,7 @@ fn pickup_at_partially_occluded_corner_needs_review() {
 
 pub fn run(home: &Path, a: Events) -> Result<()> {
     ensure!(!a.out.exists(), "Use a fresh destination");
-    let queue = sample(home, &a, None)?;
+    let queue = sample(home, &a, None, None)?;
     let count = queue["rows"].as_array().context("Missing rows")?.len();
     println!(
         "{count} proposed views from {} eligible event snapshots. {} camera searches. No labels.",
@@ -387,7 +387,7 @@ pub(crate) fn check_queue(
     let mut args: Events = serde_json::from_value(q["options"].clone())
         .context("Regenerate this queue with events before checking it")?;
     args.index = index.to_path_buf();
-    let expected = sample(home, &args, Some(play))?;
+    let expected = sample(home, &args, Some(play), None)?;
     check_reproduction(q, &expected)
 }
 
@@ -401,7 +401,12 @@ fn check_reproduction(q: &Value, expected: &Value) -> Result<()> {
     Ok(())
 }
 
-fn sample(home: &Path, a: &Events, play: Option<replay::play::Play>) -> Result<Value> {
+pub(crate) fn sample(
+    home: &Path,
+    a: &Events,
+    play: Option<replay::play::Play>,
+    studio: Option<std::ops::Range<u32>>,
+) -> Result<Value> {
     ensure!(
         (1..=128).contains(&a.limit) && !(a.before && a.paired),
         "Invalid event count or mode"
@@ -454,9 +459,21 @@ fn sample(home: &Path, a: &Events, play: Option<replay::play::Play>) -> Result<V
     } else {
         None
     };
+    let evidence = if studio.is_some() && a.kind == Kind::Deadhead {
+        let report: replay::evidence::Report = read(&a.index.join("event-evidence.json"))?;
+        report.check_source(&idx)?;
+        Some(report)
+    } else {
+        None
+    };
     let mut candidates = Vec::new();
     for f in &idx.frames {
-        if f.tick < 1920 || a.tick.is_some_and(|t| f.tick != t) {
+        if studio
+            .as_ref()
+            .is_some_and(|range| !range.contains(&f.tick))
+            || f.tick < 1920
+            || a.tick.is_some_and(|t| f.tick != t)
+        {
             continue;
         }
         let Some(now) = idx.seconds(f) else { continue };
@@ -504,13 +521,21 @@ fn sample(home: &Path, a: &Events, play: Option<replay::play::Play>) -> Result<V
                 && x.skull.is_some()
                 && a.state.is_none_or(|s| Some(s) == x.skull)
             {
-                candidates.push((
-                    f,
-                    x,
-                    "deadhead",
-                    f.tick - 128,
-                    json!({"clock_seconds":now,"state":x.skull,"hp":x.hp,"research_only":true}),
-                ));
+                let mut event =
+                    json!({"clock_seconds":now,"state":x.skull,"hp":x.hp,"research_only":true});
+                if let Some(report) = &evidence {
+                    let Some(life) = report.for_actor(x) else {
+                        continue;
+                    };
+                    let life = json!(life);
+                    if !event["state"].as_u64().is_some_and(|state| {
+                        crate::transient::bullet(&life, x.entity, x.serial, state)
+                    }) {
+                        continue;
+                    }
+                    event["lifetime"] = life;
+                }
+                candidates.push((f, x, "deadhead", f.tick - 128, event));
             }
         }
     }
@@ -553,6 +578,30 @@ fn sample(home: &Path, a: &Events, play: Option<replay::play::Play>) -> Result<V
         let Some((mut shot, others, control)) = camera(&map, f, x, id, a.isolated, pair) else {
             continue;
         };
+        if studio.is_some() {
+            let Ok(previous) = idx
+                .frames
+                .binary_search_by_key(&(f.tick - 8), |frame| frame.tick)
+            else {
+                continue;
+            };
+            let warmup = &idx.frames[previous];
+            let Some(hero) = f.actors.iter().find(|h| {
+                h.living_hero()
+                    && h.in_stream == Some(true)
+                    && warmup.net.checked_add(8) == Some(f.net)
+                    && warmup.actors.iter().any(|a| {
+                        a.entity == h.entity
+                            && a.serial == h.serial
+                            && a.in_stream == Some(true)
+                            && a.living_hero()
+                    })
+            }) else {
+                continue;
+            };
+            let snapshot = |actor: &Actor| json!({"entity":actor.entity,"serial":actor.serial,"origin":actor.pos,"tick":f.tick,"net":f.net});
+            event["snapshots"] = json!([snapshot(hero), snapshot(x)]);
+        }
         shot.pre_roll = roll;
         if let Some((_, _, open, _, _)) = x.orb {
             // A hint for re-indexing. Actual ticks must pass the launch tests.

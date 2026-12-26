@@ -86,8 +86,134 @@ def needs_review(config):
     return any(k in REVIEW for k in requested(config["classes"]))
 
 
+EVENTS = {"soul_ready": "orb", "deadhead": "deadhead"}
+
+
 def capture_config(config):
-    return config | {"classes": ["all"]} if needs_review(config) else config
+    if not needs_review(config):
+        return config
+    keys = requested(config["classes"])
+    measured = [k for k in keys if k in SELECTABLE]
+    return config | {
+        "classes": measured or ["*"],
+        "events": [k for k in keys if k in EVENTS],
+        "fight_views": any(k not in EVENTS for k in keys),
+    }
+
+
+def review_keys(job):
+    return list(ENTITIES) if job["classes"] == ["everything"] else job["classes"]
+
+
+def event_batches(mid, c, source, digest, work, plan_only=False):
+    keys = c.get("events", [])
+    if not keys:
+        return
+    index = work / f"index-{mid}"
+    if not index.exists():
+        native(
+            "index",
+            LIB / str(mid) / f"{mid}.dem",
+            index,
+            "--npcs",
+            "--event-evidence",
+            "--stride",
+            8,
+            build=c["build"],
+            quiet=True,
+        )
+    for key in keys:
+        folder = work / f"{mid}-{key}"
+        require(
+            shutil.disk_usage(work).free > c["reserve_gib"] * 2**30,
+            "Free space below reserve",
+        )
+        with lock(STORE / "render"):
+            native(
+                "event-batch",
+                index,
+                folder,
+                "--match-id",
+                mid,
+                "--kind",
+                EVENTS[key],
+                "--start",
+                c["start"],
+                "--stop",
+                c["stop"],
+                "--limit",
+                min(c["max_views"] or 128, 128),
+                *(["--plan-only"] if plan_only else []),
+                build=c["build"],
+                quiet=True,
+            )
+        plan = read(folder / "event-plan.json")
+        require(
+            plan["source"] == source
+            and plan["demo"] == digest
+            and plan["match_id"] == mid
+            and plan["options"]["kind"] == EVENTS[key],
+            "Event plan belongs to another replay or target",
+        )
+        print(f"Match {mid} · {len(plan['rows'])} {key} candidates", flush=True)
+        if plan_only:
+            continue
+        doc = read(folder / "summary.json")
+        require(
+            doc["matches"] == [mid]
+            and doc["source"] == source
+            and doc["demo"] == digest
+            and len(doc["views"]) == len(plan["rows"]),
+            "Incomplete event batch",
+        )
+        for i, row in enumerate(doc["views"]):
+            root = folder / f"view-{i:06}"
+            require(
+                row == read(root / "result.json")
+                and row["match"] == mid
+                and row["view"] == i
+                and row["queue"] == sha(folder / "event-plan.json"),
+                "Event result changed",
+            )
+            if row["status"] == "held":
+                print(key, row["reason"], flush=True)
+                continue
+            receipt = row["receipt"]
+            image = root / "capture/frame.png"
+            require(
+                row["class"] == key
+                and receipt["requested"] == plan["rows"][i]
+                and receipt["png_hash"] == sha(image)
+                and receipt["evidence"]["capture"] == sha(image.with_suffix(".json")),
+                "Event capture changed",
+            )
+            yield key, i, image, receipt
+        if (work.parent / "pause.request").is_file():
+            raise RuntimeError("Paused at an event batch boundary")
+
+
+def stage_events(c, source, records, work, stage):
+    rows = []
+    for mid, digest in records.items():
+        for key, i, image, receipt in event_batches(mid, c, source, digest, work):
+            split = split_for(c, mid)
+            name = f"m{mid}-{key}-{i}"
+            target = stage / "events" / split / (name + ".png")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(image, target)
+            save(target.with_suffix(".json"), receipt)
+            rows.append(
+                {
+                    "id": name,
+                    "match": mid,
+                    "split": split,
+                    "class": key,
+                    "image": receipt["png_hash"],
+                    "receipt": sha(target.with_suffix(".json")),
+                }
+            )
+    save(stage / "events.json", rows)
+    return len(rows)
 
 
 def check(cfg):
@@ -361,6 +487,8 @@ def plan_for(mid, c, source, digest):
 
 
 def batches(c, source, records, work):
+    if not c.get("fight_views", True):
+        return
     extras = [k for k in selected(c["classes"]) if k in EXTRA_CLASSES]
     for mid, digest in records.items():
         plan, ids = plan_for(mid, c, source, digest)
@@ -616,9 +744,30 @@ def verify(out, index=None):
             if index is not None:
                 index.add(r, offset, line)
             offset += len(line)
+    if "proposals" in report:
+        rows = read(out / "events.json")
+        require(len(rows) == report["proposals"], "Missing proposals")
+        for row in rows:
+            split, mid, key = row["split"], row["match"], row["class"]
+            require(
+                split in ("train", "val", "test")
+                and mids.setdefault(mid, split) == split
+                and key in EVENTS
+                and row["id"].isascii()
+                and row["id"].replace("-", "").replace("_", "").isalnum()
+                and row["id"] not in ids,
+                "Invalid proposal or mixed split",
+            )
+            path = out / "events" / split / (row["id"] + ".png")
+            require(
+                sha(path) == row["image"]
+                and sha(path.with_suffix(".json")) == row["receipt"],
+                "Changed event pair",
+            )
+            ids.add(row["id"])
     for kind in ("labels", "images"):
         require(
-            sum(p.is_file() for p in (out / kind).rglob("*")) == len(ids),
+            sum(p.is_file() for p in (out / kind).rglob("*")) == sum(counts.values()),
             "Untracked dataset file",
         )
     require(
@@ -645,10 +794,18 @@ def generate(config, root):
         else:
             require(not work.exists() and not dest.exists(), "Choose a new folder")
             save(root / "job.json", job)
+        legacy = (
+            review
+            and (work / "inputs.json").exists()
+            and not (work / "review-targets.json").exists()
+        )
+        if legacy:
+            c = job | {"classes": ["all"]}
         if dest.exists():
             if review:
                 require(
-                    read(dest / "review-classes.json") == requested(job["classes"]),
+                    read(dest / "review-classes.json")
+                    == (requested(job["classes"]) if legacy else review_keys(job)),
                     "Review selection changed",
                 )
             report = verify(dest)
@@ -659,6 +816,8 @@ def generate(config, root):
             )
             return report
         work.mkdir(exist_ok=True)
+        if review and not legacy:
+            save(work / "review-targets.json", review_keys(job))
         (root / "pause.request").unlink(missing_ok=True)
         if c["build"] != "installed":
             from library import verify_build
@@ -677,17 +836,30 @@ def generate(config, root):
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             stage = Path(tmp) / "dataset"
             stage.mkdir()
+            proposals = (
+                stage_events(c, source, records, work, stage) if c.get("events") else 0
+            )
             report = export(
                 c, source, records, batches(c, source, records, work), stage
             )
+            if c.get("events"):
+                report["proposals"] = proposals
+                save(stage / "report.json", report)
             require(doctor(c["build"])[1] == source, "Game updated during export")
             verify(stage)
-            if not report["images"]:
+            if not report["images"] and not report.get("proposals"):
                 save(root / "no-frames.json", report)
                 atomic(root / "held.jsonl", (stage / "held.jsonl").read_bytes())
+                if c.get("events"):
+                    raise ValueError(
+                        f"No eligible captures. Inspect {work} for event plans, bullet evidence and held views."
+                    )
                 raise ValueError(f"No training images. See {root / 'held.jsonl'}")
             if review:
-                save(stage / "review-classes.json", requested(job["classes"]))
+                save(
+                    stage / "review-classes.json",
+                    requested(job["classes"]) if legacy else review_keys(job),
+                )
             stage.rename(dest)
         print(
             f"Completed in {time.perf_counter() - started:.1f} s including native capture and verification."

@@ -168,6 +168,17 @@ def main():
         c = dataset.capture_config(dataset.check(lib.read(args.profile)))
         source, records = dataset.resolve(c)
         for mid, digest in records.items():
+            if c.get("events"):
+                import tempfile
+
+                with tempfile.TemporaryDirectory() as work:
+                    list(
+                        dataset.event_batches(
+                            mid, c, source, digest, Path(work), plan_only=True
+                        )
+                    )
+            if not c.get("fight_views", True):
+                continue
             path, ids = dataset.plan_for(mid, c, source, digest)
             print(mid, path, len(ids), "planned views", ids[:32])
     else:

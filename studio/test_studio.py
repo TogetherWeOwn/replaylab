@@ -190,7 +190,8 @@ class TestStudio(unittest.TestCase):
             job = ds.check({"matches": [1], "classes": [k, "walker"]})
             self.assertTrue(ds.needs_review(job))
             self.assertEqual(ds.requested(job["classes"]), ["walker", k])
-            self.assertEqual(ds.capture_config(job)["classes"], ["all"])
+            self.assertEqual(ds.capture_config(job)["classes"], ["walker"])
+            self.assertEqual(ds.review_keys(job), [k, "walker"])
             self.assertEqual(job["classes"], [k, "walker"])
         self.assertEqual(ds.requested(["everything"]), lib.ENTITIES)
         self.assertEqual(len(set(lib.ENTITIES)), len(lib.ENTITIES))
@@ -243,6 +244,86 @@ class TestStudio(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "objective selection"):
                     run()
                 self.assertEqual(native.call_count, 2)
+
+    def test_event_only_jobs_capture_without_fight_plans_and_resume(self):
+        for key, kind in (("deadhead", "deadhead"), ("soul_ready", "orb")):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                source = {"build": 27678042, "client": 6965}
+                job = {
+                    "matches": [17],
+                    "validation": [17],
+                    "classes": [key],
+                    "start": 2000,
+                    "stop": 3100,
+                }
+
+                def native(command, *args, **kwargs):
+                    if command == "index":
+                        args[1].mkdir()
+                        return
+                    self.assertEqual(command, "event-batch")
+                    self.assertEqual(args[args.index("--kind") + 1], kind)
+                    self.assertEqual(args[args.index("--start") + 1], 2000)
+                    folder = args[1]
+                    capture = folder / "view-000000/capture"
+                    capture.mkdir(parents=True)
+                    (capture / "frame.png").write_bytes(b"synthetic clean capture")
+                    lib.save(capture / "frame.json", {})
+                    target = {"tick": 2304, "serial": 5, "target": 12}
+                    plan = {
+                        "match_id": 17,
+                        "source": source,
+                        "demo": "demo",
+                        "rows": [target],
+                        "options": {"kind": kind},
+                    }
+                    lib.save(folder / "event-plan.json", plan)
+                    receipt = {
+                        "requested": target,
+                        "png_hash": lib.sha(capture / "frame.png"),
+                        "evidence": {"capture": lib.sha(capture / "frame.json")},
+                    }
+                    row = {
+                        "match": 17,
+                        "view": 0,
+                        "status": "proposal",
+                        "class": key,
+                        "receipt": receipt,
+                        "queue": lib.sha(folder / "event-plan.json"),
+                    }
+                    lib.save(capture.parent / "result.json", row)
+                    lib.save(
+                        folder / "summary.json",
+                        {
+                            "matches": [17],
+                            "source": source,
+                            "demo": "demo",
+                            "views": [row],
+                        },
+                    )
+
+                with (
+                    patch.object(ds, "STORE", root),
+                    patch.object(ds, "resolve", return_value=(source, {17: "demo"})),
+                    patch.object(ds, "doctor", return_value=(None, source)),
+                    patch.object(ds, "native", side_effect=native) as worker,
+                    patch.object(
+                        ds, "plan_for", side_effect=AssertionError("fight plan")
+                    ),
+                ):
+                    dest = root / "job"
+                    report = ds.generate(job, dest)
+                    self.assertEqual(report["proposals"], 1)
+                    self.assertEqual(report["boxes"], {})
+                    self.assertEqual(ds.generate(job, dest), report)
+                    self.assertEqual(worker.call_count, 2)
+                    review = dest / "for-review"
+                    self.assertEqual(lib.read(review / "review-classes.json"), [key])
+                    image = next((review / "events/val").glob("*.png"))
+                    image.write_bytes(b"changed")
+                    with self.assertRaisesRegex(ValueError, "Changed event pair"):
+                        ds.generate(job, dest)
 
     def test_exact_native_label(self):
         self.assertEqual(

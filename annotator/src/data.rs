@@ -1,4 +1,4 @@
-use crate::{events, preview};
+use crate::{events, preview, transient::Evidence};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,6 +33,8 @@ pub struct Frame {
     pub split: String,
     group: String,
     hash: String,
+    #[serde(default)]
+    evidence: Option<Evidence>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Project {
@@ -141,6 +143,7 @@ fn scan(root: &Path, frames: &mut Vec<Frame>, depth: usize) -> Result<()> {
             frames.push(Frame {
                 path,
                 hash: digest,
+                evidence: None,
                 group,
                 split,
                 confirmed: false,
@@ -224,7 +227,15 @@ impl Project {
                             .all(|key| p.classes.iter().any(|c| c.key == *key)),
                     "Unknown review class"
                 );
+                p.classes.sort_by_key(|c| {
+                    requested
+                        .iter()
+                        .position(|k| k == &c.key)
+                        .unwrap_or(usize::MAX)
+                });
+                let count = requested.len();
                 p.selected = requested.into_iter().collect();
+                ensure!(count == p.selected.len(), "Duplicate selection");
             }
             let audit = fs::read_to_string(p.root.join("audit.jsonl"))?;
             for line in audit.lines() {
@@ -272,7 +283,64 @@ impl Project {
                     confirmed: false,
                     group,
                     hash: digest,
+                    evidence: row["mask"]
+                        .as_str()
+                        .map(|mask| Evidence::Measured { mask: mask.into() }),
                 });
+            }
+            if p.root.join("events.json").is_file() {
+                let mut splits = BTreeMap::new();
+                for f in &p.frames {
+                    ensure!(
+                        splits
+                            .insert(f.group.clone(), f.split.clone())
+                            .is_none_or(|s| s == f.split),
+                        "Mixed split for a replay"
+                    );
+                }
+                let rows: Vec<Value> =
+                    serde_json::from_slice(&fs::read(p.root.join("events.json"))?)?;
+                for row in rows {
+                    let id = row["id"].as_str().context("Missing event ID")?;
+                    let split = row["split"].as_str().context("Missing split")?;
+                    let group = row["match"]
+                        .as_u64()
+                        .context("Missing recording")?
+                        .to_string();
+                    ensure!(
+                        split_ok(split)
+                            && !id.is_empty()
+                            && id
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                            && splits
+                                .insert(group.clone(), split.into())
+                                .is_none_or(|s| s == split),
+                        "Invalid event ID or split"
+                    );
+                    let path = p.root.join("events").join(split).join(format!("{id}.png"));
+                    let proposal = row["receipt"]
+                        .as_str()
+                        .context("Missing receipt")?
+                        .to_owned();
+                    let kind = events::proposal(&path, &group, &proposal)?;
+                    let digest = hash(&fs::read(&path)?);
+                    ensure!(
+                        row["image"] == digest
+                            && row["class"] == kind.key()
+                            && p.selected.contains(kind.key()),
+                        "Changed event target"
+                    );
+                    p.frames.push(Frame {
+                        path,
+                        hash: digest,
+                        group,
+                        split: split.into(),
+                        confirmed: false,
+                        boxes: vec![],
+                        evidence: Some(Evidence::Manual { proposal }),
+                    });
+                }
             }
         } else {
             scan(&p.root, &mut p.frames, 0)?;
@@ -371,6 +439,12 @@ impl Project {
             for file in [&png, &label] {
                 fs::create_dir_all(file.parent().unwrap())?;
             }
+            let target = match &f.evidence {
+                Some(Evidence::Manual { proposal }) => {
+                    Some(events::proposal(&f.path, &f.group, proposal)?)
+                }
+                _ => None,
+            };
             let mut txt = String::new();
             let mut marks = vec![];
             let mut labels = vec![];
@@ -380,6 +454,11 @@ impl Project {
                 };
                 let [l, t, r, d] = b.bbox;
                 ensure!(l < r && r <= w && t < d && d <= h, "Box outside frame {i}");
+                if matches!(b.key.as_str(), "deadhead" | "soul_ready") && f.evidence.is_some() {
+                    let kind = target.context("Use an event capture for transient labels")?;
+                    ensure!(b.key == kind.key(), "Different event target");
+                    events::validate_box(&f.path, kind, b.bbox, &im)?;
+                }
                 let line = if let Some(raw) = &b.original_xywh {
                     ensure!(!raw.contains(['\r', '\n']), "Invalid imported label");
                     format!("{idx} {raw}")
@@ -417,7 +496,7 @@ impl Project {
             writeln!(
                 audit,
                 "{}",
-                json!({"id":id,"split":s,"group":f.group,"image":hash(&fs::read(png)?),"labels":hash(txt.as_bytes()),"boxes":labels,"reviewed":true})
+                json!({"id":id,"split":s,"group":f.group,"image":hash(&fs::read(png)?),"labels":hash(txt.as_bytes()),"boxes":labels,"reviewed":true,"evidence":f.evidence})
             )?;
             splits.insert(s.as_str());
         }
@@ -521,6 +600,120 @@ mod tests {
         );
         q.frames[0].boxes[0].bbox[0] += 1;
         assert!(q.export(&root.join("inconsistent")).is_err());
+        Ok(())
+    }
+    #[test]
+    fn studio_events_need_pixels_and_a_decision() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let image = root.join("events/train/orb.png");
+        fs::create_dir_all(image.parent().unwrap())?;
+        fs::write(root.join("classes.json"), "[]")?;
+        fs::write(
+            root.join("review-classes.json"),
+            r#"["deadhead","soul_ready","hero_1"]"#,
+        )?;
+        fs::write(root.join("audit.jsonl"), "")?;
+        let mut pixels = image::RgbImage::new(1280, 720);
+        for y in 344..376 {
+            for x in 624..656 {
+                pixels.put_pixel(x, y, image::Rgb([5, 220, 190]));
+            }
+        }
+        pixels.save(&image)?;
+        let digest = hash(&fs::read(&image)?);
+        let receipt = json!({"match_id":17,"demo_sha256":"a".repeat(64),"png_hash":digest,
+            "reported_demo_tick":2000,"reported_engine_tick":2100,"view":"clean","dimensions":[1280,720],
+            "evidence":{"kind":"proposal","queue":"b".repeat(64),"capture":"c".repeat(64)},
+            "requested":{"tick":2000,"engine":2100,"identity":"orb_window","mode":"fly",
+            "target":15,"serial":7,"clear":15,"mask":0,"foreground":0,"other_candidates":0,
+            "center":[0.5,0.5],"event":{"clock_seconds":32.0,"launch":{"entity":15,"serial":7,
+            "launch":9,"start":30.0,"open":31.0,"close":33.0,"first_net":2000,"last_net":2140}}}});
+        let publish = |v: &Value| -> Result<()> {
+            let bytes = serde_json::to_vec(v)?;
+            fs::write(image.with_extension("json"), &bytes)?;
+            fs::write(
+                root.join("events.json"),
+                serde_json::to_vec(
+                    &json!([{"id":"orb","split":"train","match":17,"class":"soul_ready","image":digest,"receipt":hash(&bytes)}]),
+                )?,
+            )?;
+            Ok(())
+        };
+        for (field, bad) in [
+            ("/requested/event/clock_seconds", json!(30.5)),
+            ("/requested/event/clock_seconds", json!(33.0)),
+            ("/requested/event/launch/serial", json!(6)),
+            ("/requested/event/launch/last_net", json!(2101)),
+            ("/requested/foreground", json!(1)),
+            ("/requested/mask", json!(1)),
+            ("/requested/other_candidates", json!(1)),
+        ] {
+            let mut changed = receipt.clone();
+            *changed.pointer_mut(field).unwrap() = bad;
+            publish(&changed)?;
+            assert!(Project::open(root).is_err(), "{field}");
+        }
+        publish(&receipt)?;
+        let skull = root.join("events/val/skull.png");
+        fs::create_dir_all(skull.parent().unwrap())?;
+        let mut pixels = image::RgbImage::new(1280, 720);
+        for x in 626..654 {
+            for y in 346..374 {
+                pixels.put_pixel(x, y, image::Rgb([x as u8, y as u8, 120]));
+            }
+        }
+        pixels.save(&skull)?;
+        let mut deadhead = receipt.clone();
+        let skull_hash = hash(&fs::read(&skull)?);
+        deadhead["png_hash"] = json!(skull_hash);
+        deadhead["match_id"] = json!(18);
+        deadhead["demo_sha256"] = json!("d".repeat(64));
+        deadhead["requested"]["identity"] = json!("deadhead");
+        deadhead["requested"]["event"] = json!({"state":2,"hp":8,"lifetime":{"entity":15,"serial":7,"launch":null,"messages":[{
+            "channel":"damage","in_stream":true,"attacker_kind":"CCitadelPlayerPawn","damage_type":1,
+            "team":2,"attacker_team":3,"skull_state":2,"health_lost":3,"server_net":2101,"callback_net":2100}]}});
+        let bytes = serde_json::to_vec(&deadhead)?;
+        fs::write(skull.with_extension("json"), &bytes)?;
+        let mut rows = read_json(&root.join("events.json"))?;
+        rows.as_array_mut().unwrap().push(json!({"id":"skull","split":"val","match":18,"class":"deadhead","image":skull_hash,"receipt":hash(&bytes)}));
+        fs::write(root.join("events.json"), serde_json::to_vec(&rows)?)?;
+        let mut p = Project::open(root)?;
+        assert!(p.frames[0].boxes.is_empty());
+        assert_eq!(p.suggest()?, 1);
+        let out = root.join("export");
+        assert!(p.export(&out).is_err());
+        p.frames[0].confirmed = true;
+        let shell = p.frames[0].boxes[0].bbox;
+        p.frames[0].boxes[0].bbox = [590, 330, 690, 390];
+        assert!(p.export(&out).is_err());
+        p.frames[0].boxes[0].bbox = shell;
+        p.current = 1;
+        assert_eq!(p.suggest()?, 0);
+        p.frames[1].confirmed = true;
+        p.frames[1].boxes.push(Label {
+            key: "deadhead".into(),
+            bbox: [10, 10, 20, 20],
+            source: "manual".into(),
+            original_xywh: None,
+        });
+        assert!(p.export(&out).is_err());
+        p.frames[1].boxes[0].bbox = [626, 346, 654, 374];
+        p.save()?;
+        let p = Project::open(root)?;
+        assert_eq!(p.export(&out)?, 2);
+        assert_eq!(
+            read_json(&out.join("classes.json"))?,
+            json!(["deadhead", "soul_ready", "hero_1"])
+        );
+        assert!(fs::read_to_string(out.join("labels/train/review-000000.txt"))?.starts_with("1 "));
+        assert_eq!(
+            hash(&fs::read(out.join("images/train/review-000000.png"))?),
+            digest
+        );
+        assert_eq!(crate::platform::package(&out, &root.join("review.zip"))?, 2);
+        fs::write(image.with_extension("json"), "{}")?;
+        assert!(p.export(&root.join("changed")).is_err());
         Ok(())
     }
     #[test]

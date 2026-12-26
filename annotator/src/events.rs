@@ -1,4 +1,5 @@
 //! Review suggestions only. A replay projection is not a visible silhouette.
+use crate::transient::{Evidence, Target as Kind, bullet};
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
 use serde::Deserialize;
@@ -16,6 +17,7 @@ struct Capture {
     dimensions: Option<[u32; 2]>,
     view: Option<String>,
     requested: Target,
+    evidence: Option<Evidence>,
 }
 
 #[derive(Deserialize)]
@@ -121,7 +123,8 @@ fn capture(path: &Path) -> Result<Option<(Capture, Vec<u8>)>> {
         c.png_hash == hash
             && t.tick == c.reported_demo_tick
             && c.reported_engine_tick.is_none_or(|v| v == t.engine)
-            && c.dimensions.is_none_or(|v| v == [2560, 1440])
+            && c.dimensions
+                .is_none_or(|v| v == [2560, 1440] || (v == [1280, 720] && c.evidence.is_some()))
             && t.mode == "fly"
             && c.view.as_deref().is_none_or(|v| v == "clean")
             && t.center.iter().all(|v| (0.0..1.0).contains(v)),
@@ -204,6 +207,23 @@ pub fn suggest(path: &Path) -> Result<Vec<(String, [u32; 4])>> {
         return Ok(vec![]);
     }
     let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.into_rgb8();
+    if c.dimensions == Some([1280, 720]) {
+        ensure!(
+            image.dimensions() == (1280, 720),
+            "Event dimensions changed"
+        );
+        let enlarged =
+            image::imageops::resize(&image, 2560, 1440, image::imageops::FilterType::Nearest);
+        return Ok(shell(&enlarged, c.requested.center)
+            .map(|[l, t, r, b]| {
+                (
+                    "soul_ready".into(),
+                    [l / 2, t / 2, r.div_ceil(2), b.div_ceil(2)],
+                )
+            })
+            .into_iter()
+            .collect());
+    }
     ensure!(
         image.dimensions() == (2560, 1440),
         "Expected original 2560 by 1440 event capture"
@@ -234,28 +254,72 @@ fn bullet_hit(c: &Capture, report: &Value, state: u64) -> bool {
                 && frame["engine"] == t.engine
                 && frame["event"]["state"] == state
                 && frame["event"]["hp"] == t.event["hp"]
-                && life["entity"] == t.target
-                && life["serial"] == t.serial
-                && life["launch"].is_null()
-                && life["messages"].as_array().is_some_and(|messages| {
-                    messages.iter().any(|m| {
-                        m["channel"] == "damage"
-                            && m["in_stream"] == true
-                            && m["attacker_kind"] == "CCitadelPlayerPawn"
-                            && m["damage_type"] == 1
-                            && matches!(m["attacker_team"].as_u64(), Some(2 | 3))
-                            && matches!(m["team"].as_u64(), Some(2 | 3))
-                            && m["team"] != m["attacker_team"]
-                            && m["skull_state"] == state
-                            && m["health_lost"].as_i64().is_some_and(|n| n > 0)
-                            && m["server_net"]
-                                .as_u64()
-                                .zip(m["callback_net"].as_u64())
-                                .is_some_and(|(a, b)| a.abs_diff(b) <= 1)
-                    })
-                })
+                && bullet(life, t.target, t.serial, state)
         })
     })
+}
+
+pub fn proposal(path: &Path, group: &str, digest: &str) -> Result<Kind> {
+    ensure!(
+        crate::data::hash(&fs::read(path.with_extension("json"))?) == digest,
+        "Event receipt changed"
+    );
+    let (c, _) = capture(path)?.context("Missing event receipt")?;
+    let t = &c.requested;
+    let kind: Kind = serde_json::from_value(Value::String(t.identity.clone()))?;
+    ensure!(
+        matches!(c.evidence,Some(Evidence::Proposal{queue,capture}) if queue.len()==64 && capture.len()==64)
+            && c.match_id.is_some_and(|m| m.to_string() == group)
+            && c.demo_sha256.is_some_and(|v| v.len() == 64)
+            && c.reported_engine_tick == Some(t.engine)
+            && c.view.as_deref() == Some("clean")
+            && c.dimensions == Some([1280, 720])
+            && image::image_dimensions(path)? == (1280, 720)
+            && t.other_candidates == 0
+            && t.clear == 15
+            && t.foreground == 0
+            && t.mask == 0
+            && match kind {
+                Kind::OrbWindow => t.open(),
+                Kind::Deadhead =>
+                    t.event["hp"].as_i64().is_some_and(|hp| hp > 0)
+                        && t.event["state"].as_u64().is_some_and(|state| bullet(
+                            &t.event["lifetime"],
+                            t.target,
+                            t.serial,
+                            state
+                        )),
+            },
+        "Unverified event identity, visibility or lifetime"
+    );
+    Ok(kind)
+}
+
+pub fn validate_box(path: &Path, kind: Kind, bbox: [u32; 4], im: &RgbImage) -> Result<()> {
+    let [l, t, r, b] = bbox;
+    match kind {
+        Kind::OrbWindow => {
+            let proposals = suggest(path)?;
+            let (_, [x, y, u, v]) = proposals
+                .first()
+                .context("No visible open shell. Exclude this frame.")?;
+            ensure!(
+                l.abs_diff(*x) <= 4
+                    && t.abs_diff(*y) <= 4
+                    && r.abs_diff(*u) <= 4
+                    && b.abs_diff(*v) <= 4,
+                "Trace the shell only, without glow or trail"
+            );
+        }
+        Kind::Deadhead => {
+            let crop = image::imageops::crop_imm(im, l, t, r - l, b - t).to_image();
+            ensure!(
+                crop.pixels().any(|p| p != crop.get_pixel(0, 0)),
+                "No visible skull detail"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The message can come from another tick of this same skull's lifetime.
@@ -277,6 +341,12 @@ pub fn review_hint(path: &Path) -> Result<Option<String>> {
             };
             if !t.event["hp"].as_i64().is_some_and(|n| n > 0) {
                 return Ok(Some("No living Deadhead verified. Skip this frame.".into()));
+            }
+            if bullet(&t.event["lifetime"], t.target, t.serial, state) {
+                return Ok(Some(format!(
+                    "Bullet damage verified for skull #{} in state {state}. Trace only visible body pixels. Exclude hidden or uncertain frames.",
+                    t.target
+                )));
             }
             let dir = path.parent().context("Missing image directory")?;
             for folder in [Some(dir), dir.parent()].into_iter().flatten() {

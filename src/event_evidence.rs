@@ -291,6 +291,16 @@ pub(crate) struct Report {
     held: Vec<Held>,
 }
 impl Report {
+    pub(crate) fn check_source(&self, idx: &Index) -> Result<()> {
+        ensure!(
+            self.client == idx.client
+                && self.match_id == idx.match_id
+                && self.demo_sha256 == idx.demo,
+            "Event evidence belongs to another replay"
+        );
+        Ok(())
+    }
+
     pub(crate) fn for_actor(&self, a: &super::Actor) -> Option<&Lifetime> {
         if a.kind != "CItemXP" && a.kind != "CNecro_HauntingSkullEntity" {
             return None;
