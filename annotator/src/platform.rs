@@ -90,7 +90,10 @@ fn validate(folder: &Path, mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> R
     let mut splits = BTreeSet::new();
     let mut train_labels = 0;
     for line in BufReader::new(fs::File::open(root.join("audit.jsonl"))?).lines() {
-        let row: data::AuditRow = serde_json::from_str(&line?)?;
+        let line = line?;
+        let row: data::AuditRow = serde_json::from_str(&line)?;
+        // Bind reuse to the audit, including reviewed status and receipt digest.
+        digest.update(data::hash(line.as_bytes()));
         let id = row.id.as_str();
         let s = row.split.as_str();
         ensure!(
@@ -115,6 +118,7 @@ fn validate(folder: &Path, mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> R
             "Cannot package an event proposal"
         );
         replay.merge(claim)?;
+        digest.update(serde_json::to_vec(&replay)?);
         identities.push((replay, group));
         frame_splits.push(s.to_owned());
         let im = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.to_rgb8();

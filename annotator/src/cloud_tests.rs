@@ -329,3 +329,64 @@ fn retraining_revalidates_current_content_and_remote_identity() -> Result<()> {
     assert_eq!(f.api.count("training/start"), 1);
     Ok(())
 }
+
+#[test]
+fn proposals_and_wrong_replay_claims_block_upload_and_reuse() -> Result<()> {
+    for mutate in ["manifest", "audit", "sidecar", "recording", "classes"] {
+        let f = Fixture::new()?;
+        f.ready()?;
+        let quote = f.quote()?;
+        let root = &f.form.folder;
+        let audit = root.join("audit.jsonl");
+        let mut rows = fs::read_to_string(&audit)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<Vec<Value>>>()?;
+        match mutate {
+            "manifest" => library::save(&root.join("events.json"), &json!([{"id":"a0"}]))?,
+            "audit" => {
+                rows[0]["evidence"] =
+                    json!({"kind":"proposal","queue":"a".repeat(64),"capture":"b".repeat(64)});
+                rows[0]["reviewed"] = json!(true);
+            }
+            "sidecar" => library::save(
+                &root.join("images/train/a0.json"),
+                &json!({"png_hash":rows[0]["image"],"requested":{"identity":"orb_window"},"evidence":{"kind":"proposal"}}),
+            )?,
+            "recording" => rows[1]["match"] = json!(1),
+            "classes" => fs::write(root.join("classes.json"), r#"["hero_1","walker"]"#)?,
+            _ => unreachable!(),
+        };
+        fs::write(&audit, format!("{}\n{}\n", rows[0], rows[1]))?;
+        assert!(f.run(Action::Check).is_err(), "{mutate}");
+        assert!(f.run(Action::Start(quote)).is_err(), "{mutate}");
+        let other = f.state.join("fresh");
+        let fresh = Session {
+            api: &f.api,
+            form: &f.form,
+            state: &other,
+        };
+        assert!(fresh.run(Action::Upload).is_err(), "{mutate}");
+        assert_eq!(f.api.count("datasets"), 1);
+        assert_eq!(f.api.count("upload/signed-url"), 1);
+        assert_eq!(f.api.count("training/start"), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_reassignment_invalidates_reuse_with_unchanged_pixels() -> Result<()> {
+    let f = Fixture::new()?;
+    f.ready()?;
+    let audit = f.form.folder.join("audit.jsonl");
+    let mut rows = fs::read_to_string(&audit)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<Vec<Value>>>()?;
+    rows[0]["match"] = json!(99);
+    fs::write(&audit, format!("{}\n{}\n", rows[0], rows[1]))?;
+    platform::inspect(&f.form.folder)?;
+    assert!(f.run(Action::Check).is_err());
+    assert_eq!(f.api.count("datasets"), 1);
+    Ok(())
+}
