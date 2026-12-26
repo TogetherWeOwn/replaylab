@@ -1,0 +1,495 @@
+use crate::{events, preview};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+const STATE: &str = "replaylab-review.json";
+#[derive(Serialize, Deserialize)]
+pub struct Class {
+    pub key: String,
+    pub name: String,
+    pub group: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Label {
+    pub key: String,
+    pub bbox: [u32; 4],
+    pub source: String,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Frame {
+    pub path: PathBuf,
+    pub boxes: Vec<Label>,
+    pub confirmed: bool,
+    pub split: String,
+    group: String,
+    hash: String,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Project {
+    #[serde(skip)]
+    pub root: PathBuf,
+    pub classes: Vec<Class>,
+    pub frames: Vec<Frame>,
+    pub selected: BTreeSet<String>,
+    pub current: usize,
+}
+pub fn valid(key: &str) -> bool {
+    key.len() <= 96
+        && key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        && !matches!(key, "true" | "false" | "null" | "yes" | "no" | "on" | "off")
+}
+pub fn hash(b: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(b))
+}
+pub fn catalogue() -> Result<Vec<Class>> {
+    let keys: Vec<String> = serde_json::from_str(include_str!("../../studio/classes.json"))?;
+    let titles: BTreeMap<String, String> =
+        serde_json::from_str(include_str!("../../studio/titles-6965.json"))?;
+    let mut list = Vec::new();
+    for k in keys {
+        let group = match k.split('_').next() {
+            Some("hero") => "Heroes",
+            Some("trooper") => "Troopers",
+            Some("summon") => "Summons",
+            _ => "Neutrals",
+        };
+        list.push(Class {
+            name: titles[&k].clone(),
+            key: k,
+            group: group.into(),
+        });
+    }
+    list.extend(serde_json::from_str::<Vec<Class>>(include_str!(
+        "../../studio/catalog.json"
+    ))?);
+    Ok(list)
+}
+fn read_json(path: &Path) -> Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+fn scan(root: &Path, frames: &mut Vec<Frame>, depth: usize) -> Result<()> {
+    ensure!(depth < 20, "Choose the image or dataset folder directly");
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if !matches!(
+                entry.file_name().to_str(),
+                Some(
+                    "previews"
+                        | "labels"
+                        | "work"
+                        | "depth"
+                        | "capture"
+                        | "review"
+                        | "target"
+                        | ".git"
+                )
+            ) {
+                scan(&path, frames, depth + 1)?;
+            }
+        } else if kind.is_file()
+            && matches!(
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "png" | "jpg" | "jpeg"
+            )
+        {
+            let file = entry.file_name().to_string_lossy().to_lowercase();
+            if file == "ids.png" || file.starts_with("frame.") && file != "frame.png" {
+                continue;
+            }
+            let mut group = String::new();
+            let pending = path.with_file_name("pending.json");
+            if file == "frame.png" && pending.exists() {
+                let meta = read_json(&pending)?;
+                if let Some(id) = meta["match_id"].as_u64() {
+                    group = id.to_string()
+                }
+            }
+            let split = path
+                .ancestors()
+                .filter_map(|p| p.file_name()?.to_str())
+                .find(|s| matches!(*s, "train" | "val" | "test"))
+                .unwrap_or("train")
+                .to_string();
+            let digest = hash(&fs::read(&path)?);
+            let manifest = path.with_file_name("orb-shots.json");
+            if group.is_empty() && manifest.is_file() {
+                group = hash(&fs::read(manifest)?);
+            }
+            if group.is_empty() {
+                group = digest.clone()
+            }
+            frames.push(Frame {
+                path,
+                hash: digest,
+                group,
+                split,
+                confirmed: false,
+                boxes: vec![],
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn split_ok(s: &str) -> bool {
+    matches!(s, "train" | "val" | "test")
+}
+pub fn dataset(root: &Path) -> PathBuf {
+    if root.join("for-review/review-classes.json").is_file() {
+        root.join("for-review")
+    } else if root.join("dataset/classes.json").is_file() {
+        root.join("dataset")
+    } else {
+        root.to_owned()
+    }
+}
+impl Project {
+    pub fn open(root: &Path) -> Result<Self> {
+        let root = dataset(root).canonicalize()?;
+        let state = root.join(STATE);
+        if state.exists() {
+            let mut p: Self = serde_json::from_slice(&fs::read(state)?)?;
+            p.root = root;
+            ensure!(p.current < p.frames.len(), "Invalid saved frame");
+            let keys = p
+                .classes
+                .iter()
+                .map(|k| k.key.clone())
+                .collect::<BTreeSet<_>>();
+            ensure!(
+                keys.len() == p.classes.len()
+                    && keys.iter().all(|k| valid(k))
+                    && p.selected.is_subset(&keys),
+                "Invalid saved classes"
+            );
+            for f in &p.frames {
+                let (w, h) = image::image_dimensions(&f.path)?;
+                for item in &f.boxes {
+                    let [l, t, r, b] = item.bbox;
+                    ensure!(
+                        keys.contains(&item.key) && l < r && t < b && r <= w && b <= h,
+                        "Invalid saved box"
+                    );
+                }
+                ensure!(
+                    f.path.canonicalize()?.starts_with(&p.root) && split_ok(&f.split),
+                    "Invalid saved path or split"
+                );
+            }
+            return Ok(p);
+        }
+        let mut p = Self {
+            root,
+            classes: catalogue()?,
+            frames: vec![],
+            selected: BTreeSet::new(),
+            current: 0,
+        };
+        if p.root.join("classes.json").exists() {
+            let names: Vec<String> =
+                serde_json::from_slice(&fs::read(p.root.join("classes.json"))?)?;
+            for key in &names {
+                if !p.classes.iter().any(|c| c.key == *key) {
+                    p.add_class(key)?;
+                }
+                ensure!(p.selected.insert(key.clone()), "Duplicate class")
+            }
+            let choice = p.root.join("review-classes.json");
+            if choice.is_file() {
+                let requested: Vec<String> = serde_json::from_slice(&fs::read(choice)?)?;
+                ensure!(
+                    !requested.is_empty()
+                        && requested
+                            .iter()
+                            .all(|key| p.classes.iter().any(|c| c.key == *key)),
+                    "Unknown review class"
+                );
+                p.selected = requested.into_iter().collect();
+            }
+            let audit = fs::read_to_string(p.root.join("audit.jsonl"))?;
+            for line in audit.lines() {
+                let row: Value = serde_json::from_str(line)?;
+                let split = row["split"].as_str().context("Missing split")?;
+                let id = row["id"].as_str().context("Missing id")?;
+                ensure!(
+                    split_ok(split)
+                        && !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+                    "Bad image ID"
+                );
+                let path = p.root.join("images").join(split).join(format!("{id}.png"));
+                let label = p.root.join("labels").join(split).join(format!("{id}.txt"));
+                let txt = fs::read_to_string(label)?;
+                let digest = hash(&fs::read(&path)?);
+                ensure!(
+                    row["image"] == digest && row["labels"] == hash(txt.as_bytes()),
+                    "Changed pair {id}"
+                );
+                let (w, h) = image::image_dimensions(&path)?;
+                let mut boxes = vec![];
+                for l in txt.lines() {
+                    let item = preview::Label::parse(l, names.len())?;
+                    boxes.push(Label {
+                        key: names[item.cls].clone(),
+                        bbox: item.rect(w, h),
+                        source: "imported".into(),
+                    })
+                }
+                let group = row["match"]
+                    .as_u64()
+                    .map(|m| m.to_string())
+                    .or_else(|| row["group"].as_str().map(String::from))
+                    .context("Missing match")?;
+                p.frames.push(Frame {
+                    path,
+                    boxes,
+                    split: split.into(),
+                    confirmed: false,
+                    group,
+                    hash: digest,
+                });
+            }
+        } else {
+            scan(&p.root, &mut p.frames, 0)?;
+            p.frames.sort_by(|a, b| a.path.cmp(&b.path));
+            p.selected
+                .extend(["soul_ready".to_owned(), "deadhead".to_owned()]);
+        }
+        ensure!(!p.frames.is_empty(), "No clean PNG or JPEG images found");
+        Ok(p)
+    }
+    pub fn save(&self) -> Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
+        serde_json::to_writer(&mut tmp, self)?;
+        tmp.flush()?;
+        tmp.persist(self.root.join(STATE))?;
+        Ok(())
+    }
+    pub fn add_class(&mut self, key: &str) -> Result<()> {
+        ensure!(valid(key), "Use a lowercase class key, e.g. summon_drone");
+        ensure!(
+            !self.classes.iter().any(|c| c.key == key),
+            "Class already listed"
+        );
+        self.classes.push(Class {
+            key: key.into(),
+            name: key.replace('_', " "),
+            group: "Custom".into(),
+        });
+        Ok(())
+    }
+    pub fn set_split(&mut self, split: &str) {
+        let group = self.frames[self.current].group.clone();
+        for f in self.frames.iter_mut().filter(|f| f.group == group) {
+            f.split = split.into()
+        }
+    }
+    pub fn suggest(&mut self) -> Result<usize> {
+        let f = &mut self.frames[self.current];
+        let n = f.boxes.len();
+        for (key, bbox) in events::suggest(&f.path)? {
+            if self.selected.contains(&key)
+                && !f.boxes.iter().any(|b| b.key == key && b.bbox == bbox)
+            {
+                f.boxes.push(Label {
+                    key,
+                    bbox,
+                    source: "suggested".into(),
+                });
+                f.confirmed = false;
+            }
+        }
+        Ok(f.boxes.len() - n)
+    }
+    pub fn export(&self, out: &Path) -> Result<usize> {
+        ensure!(!out.exists(), "Choose a new export folder");
+        let keys = self
+            .classes
+            .iter()
+            .filter(|c| self.selected.contains(&c.key))
+            .map(|c| c.key.clone())
+            .collect::<Vec<_>>();
+        ensure!(
+            !keys.is_empty() && keys.iter().all(|k| valid(k)),
+            "Select at least one class"
+        );
+        let stage = tempfile::tempdir_in(
+            out.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
+        let dest = stage.path();
+        let mut audit = fs::File::create(dest.join("audit.jsonl"))?;
+        let mut seen = BTreeSet::new();
+        let mut groups = BTreeMap::new();
+        let mut splits = BTreeSet::new();
+        fs::create_dir(dest.join("previews"))?;
+        for (i, f) in self.frames.iter().enumerate().filter(|(_, f)| f.confirmed) {
+            let s = &f.split;
+            ensure!(
+                split_ok(s) && groups.insert(&f.group, s).is_none_or(|old| old == s),
+                "Mixed split for a replay"
+            );
+            let bytes = fs::read(&f.path)?;
+            ensure!(hash(&bytes) == f.hash, "Changed image {}", f.path.display());
+            let im = image::load_from_memory(&bytes)?.to_rgb8();
+            let (w, h) = im.dimensions();
+            ensure!(
+                seen.insert(hash(im.as_raw())),
+                "Repeated image {}",
+                f.path.display()
+            );
+            let id = format!("review-{i:06}");
+            let png = dest.join("images").join(s).join(format!("{id}.png"));
+            let label = dest.join("labels").join(s).join(format!("{id}.txt"));
+            for file in [&png, &label] {
+                fs::create_dir_all(file.parent().unwrap())?;
+            }
+            let mut txt = String::new();
+            let mut marks = vec![];
+            let mut labels = vec![];
+            for b in &f.boxes {
+                let Some(idx) = keys.iter().position(|k| *k == b.key) else {
+                    continue;
+                };
+                let [l, t, r, d] = b.bbox;
+                ensure!(l < r && r <= w && t < d && d <= h, "Box outside frame {i}");
+                let line = format!(
+                    "{idx} {:.10} {:.10} {:.10} {:.10}",
+                    (r as f64 + l as f64) / (2. * w as f64),
+                    (d as f64 + t as f64) / (2. * h as f64),
+                    (r - l) as f64 / w as f64,
+                    (d - t) as f64 / h as f64
+                );
+                ensure!(
+                    !txt.lines().any(|s| s == line),
+                    "Duplicate label in frame {i}"
+                );
+                marks.push(preview::Label::parse(&line, keys.len())?);
+                txt.push_str(&line);
+                txt.push('\n');
+                labels.push(b);
+            }
+            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                fs::write(&png, bytes)?
+            } else {
+                im.save(&png)?
+            }
+            fs::write(label, &txt)?;
+            preview::draw(im, &marks, &keys, &keys)
+                .save(dest.join(format!("previews/{s}-{id}.png")))?;
+            writeln!(
+                audit,
+                "{}",
+                json!({"id":id,"split":s,"group":f.group,"image":hash(&fs::read(png)?),"labels":hash(txt.as_bytes()),"boxes":labels,"reviewed":true})
+            )?;
+            splits.insert(s.as_str());
+        }
+        drop(audit);
+        ensure!(!seen.is_empty(), "Confirm frames before export");
+        fs::write(dest.join("classes.json"), serde_json::to_vec_pretty(&keys)?)?;
+        fs::write(dest.join("data.yaml"), yaml(&keys, &splits))?;
+        fs::rename(dest, out)?;
+        Ok(seen.len())
+    }
+}
+pub fn yaml(keys: &[String], splits: &BTreeSet<&str>) -> String {
+    let mut y = String::new();
+    for s in ["train", "val", "test"] {
+        if splits.contains(s) {
+            y.push_str(&format!("{s}: images/{s}\n"))
+        }
+    }
+    y.push_str("names:\n");
+    for (i, k) in keys.iter().enumerate() {
+        y.push_str(&format!("  {i}: '{k}'\n"))
+    }
+    y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reopen_select_and_export() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let src = root.join("skull.png");
+        image::RgbImage::new(240, 160).save(&src)?;
+        let mut p = Project::open(root)?;
+        p.selected = ["deadhead".into()].into();
+        p.frames[0].boxes = vec![
+            Label {
+                key: "deadhead".into(),
+                bbox: [60, 40, 180, 120],
+                source: "manual".into(),
+            },
+            Label {
+                key: "hero_1".into(),
+                bbox: [0, 0, 80, 40],
+                source: "manual".into(),
+            },
+        ];
+        let out = root.join("export");
+        assert!(p.export(&out).is_err());
+        assert!(!out.exists());
+        p.frames[0].confirmed = true;
+        p.save()?;
+        let p = Project::open(root)?;
+        assert_eq!(p.export(&out)?, 1);
+        assert_eq!(
+            fs::read_to_string(out.join("labels/train/review-000000.txt"))?,
+            "0 0.5000000000 0.5000000000 0.5000000000 0.5000000000\n"
+        );
+        assert_eq!(
+            fs::read(&src)?,
+            fs::read(out.join("images/train/review-000000.png"))?
+        );
+        assert_ne!(
+            fs::read(&src)?,
+            fs::read(out.join("previews/train-review-000000.png"))?
+        );
+        assert_eq!(Project::open(&out)?.frames[0].boxes.len(), 1);
+        fs::write(&src, "changed")?;
+        assert!(p.export(&root.join("changed")).is_err());
+        Ok(())
+    }
+    #[test]
+    fn no_unknown_keys() -> Result<()> {
+        let keys = catalogue()?;
+        let set = keys.iter().map(|c| c.key.as_str()).collect::<BTreeSet<_>>();
+        assert_eq!(keys.len(), set.len());
+        assert!(set.iter().all(|k| valid(k)));
+        for k in [
+            "soul_ready",
+            "deadhead",
+            "walker",
+            "neutral_midboss",
+            "summon_bishop",
+            "hero_81",
+        ] {
+            assert!(set.contains(k))
+        }
+        Ok(())
+    }
+}

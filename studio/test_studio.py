@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import dataset as ds
@@ -151,6 +152,97 @@ class TestStudio(unittest.TestCase):
                 original.write_bytes(b"changed")
                 with self.assertRaises(ValueError):
                     lib.batch_program(p, ["--resume"])
+
+    def test_studio_objectives_need_a_compatible_renderer(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            original = root / "replaylab.exe"
+            original.write_bytes(b"first")
+            options = ["--extra-targets", "walker"]
+            with patch.object(lib, "BIN", original):
+                with self.assertRaisesRegex(ValueError, "replaylab-entities"):
+                    lib.batch_program(root, options)
+                extended = root / "replaylab-entities.exe"
+                extended.write_bytes(b"objectives")
+                self.assertEqual(lib.batch_program(root, options), extended)
+                self.assertEqual(lib.batch_program(root, []), original)
+                lib.save(root / "batch.json", {"producer_sha256": lib.sha(extended)})
+                self.assertEqual(lib.batch_program(root, ["--resume"]), extended)
+
+    def test_objective_selection_preserves_the_original_profile(self):
+        old = ds.selected(["*"])
+        self.assertEqual(old, lib.CLASSES)
+        self.assertEqual(len(old), 63)
+        self.assertEqual(ds.selected(["all"]), old + list(lib.EXTRA_CLASSES))
+        self.assertEqual(set(old) & set(lib.EXTRA_CLASSES), set())
+        self.assertEqual(
+            ds.selected(["walker", "hero_1", "guardian_amber"]),
+            ["hero_1", "guardian_amber", "walker"],
+        )
+        for bad in [["walker", "walker"], ["all", "walker"], ["unknown_class"]]:
+            with self.assertRaises(ValueError):
+                ds.check({"matches": [1], "classes": bad})
+
+    def test_review_selection_is_separate_from_automatic_classes(self):
+        for k in ("deadhead", "summon_bishop", "soul_ready"):
+            with self.assertRaises(ValueError):
+                ds.selected([k])
+            job = ds.check({"matches": [1], "classes": [k, "walker"]})
+            self.assertTrue(ds.needs_review(job))
+            self.assertEqual(ds.requested(job["classes"]), ["walker", k])
+            self.assertEqual(ds.capture_config(job)["classes"], ["all"])
+            self.assertEqual(job["classes"], [k, "walker"])
+        self.assertEqual(ds.requested(["everything"]), lib.ENTITIES)
+        self.assertEqual(len(set(lib.ENTITIES)), len(lib.ENTITIES))
+        self.assertFalse(ds.needs_review({"classes": ["all"]}))
+        for invalid in [["deadhead", "deadhead"], ["soul_ready", "unknown"]]:
+            with self.assertRaises(ValueError):
+                ds.check({"matches": [1], "classes": invalid})
+
+    def test_batch_forwards_only_selected_objectives_and_refuses_a_changed_resume(self):
+        source = {"build": 27678042, "client": 6965}
+        config = ds.check(
+            {"matches": [1], "classes": ["walker", "hero_1", "guardian_amber"]}
+        )
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            lib.save(root / "views.json", [{"tick": 100}])
+            lib.save(root / "queue.json", {})
+
+            def capture(command, folder, *args, **kwargs):
+                self.assertEqual(command, "client-batch")
+                if args == ("--resume",):
+                    return
+                extras = args[args.index("--extra-targets") + 1].split(",")
+                self.assertEqual(extras, ["guardian_amber", "walker"])
+                folder.mkdir()
+                client = {"views": [0], "extra_targets": extras}
+                lib.save(folder / "batch.json", {"client": client})
+                lib.save(
+                    folder / "summary.json",
+                    {"matches": [1], "source": source, "views": [{"view": 0}]},
+                )
+
+            def run():
+                return list(ds.batches(config, source, {1: "demo"}, root))
+
+            with (
+                patch.object(ds, "STORE", root),
+                patch.object(ds, "plan_for", return_value=(root, [0])),
+                patch.object(ds, "native", side_effect=capture) as native,
+                patch.object(
+                    ds.shutil,
+                    "disk_usage",
+                    return_value=SimpleNamespace(free=100 * 2**30),
+                ),
+            ):
+                first = run()
+                self.assertEqual(first, run())
+                self.assertEqual(native.call_args.args[2:], ("--resume",))
+                config["classes"] = ["guardian_amber"]
+                with self.assertRaisesRegex(ValueError, "objective selection"):
+                    run()
+                self.assertEqual(native.call_count, 2)
 
     def test_exact_native_label(self):
         self.assertEqual(

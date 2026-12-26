@@ -42,6 +42,12 @@ LIB = HOME / "library"
 STORE = HOME / "Studio"
 BUILDS = STORE / "builds"
 CLASSES = json.loads((HERE / "classes.json").read_bytes())
+EXTRA_CLASSES = json.loads((HERE / "extra-classes.json").read_bytes())
+SELECTABLE = CLASSES + list(EXTRA_CLASSES)
+CATALOG = json.loads((HERE / "catalog.json").read_bytes())
+REVIEW = {r["key"]: r["name"] for r in CATALOG if r["key"] not in SELECTABLE}
+ENTITIES = SELECTABLE + list(REVIEW)
+EDITOR = HERE.parent / "replaylab-annotate.exe"
 REGIONAL_PACKAGES = tuple(
     Path(f"citadel_{language}", filename)
     for language in (
@@ -78,16 +84,26 @@ def sha(path):
 
 
 def batch_program(folder, options):
+    extended = BIN.with_name("replaylab-entities.exe")
     current = BIN.with_name("replaylab-studio.exe")
     fast = BIN.with_name("replaylab-batch.exe")
     if "--resume" in options:
         expected = read(Path(folder) / "batch.json")["producer_sha256"]
-        for binary in (current, fast, BIN, BIN.with_name("replaylab-previous.exe")):
+        for binary in (
+            extended,
+            current,
+            fast,
+            BIN,
+            BIN.with_name("replaylab-previous.exe"),
+        ):
             if binary.is_file() and sha(binary) == expected:
                 return binary
         raise ValueError(
             "Restore the exact ReplayLab executable that began this batch."
         )
+    if "--extra-targets" in options:
+        require(extended.is_file(), f"Install {extended} to capture objectives")
+        return extended
     if current.is_file():
         return current
     if "--share-scene" in options and fast.is_file():
@@ -219,7 +235,8 @@ def regional_packages(game):
             except (FileNotFoundError, NotADirectoryError):
                 break
             if stat.S_ISLNK(info.st_mode) or (
-                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                getattr(info, "st_file_attributes", 0)
+                & stat.FILE_ATTRIBUTE_REPARSE_POINT
             ):
                 break
         else:

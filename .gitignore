@@ -59,3 +59,10 @@
 !/studio/*.cmd
 !/studio/*.md
 !/studio/*.json
+
+!/annotator/
+!/annotator/Cargo.toml
+!/annotator/Cargo.lock
+!/annotator/src/
+!/annotator/src/*.rs
+!/annotator/src/*.json

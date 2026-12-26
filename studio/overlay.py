@@ -25,6 +25,16 @@ def unit_classes():
         "trooper_medic": "trooper_medic",
         "npc_shielded_sentry": "summon_turret",
         "npc_necro_skele": "summon_skeleton",
+        "npc_boss_tier1": "guardian_amber",
+        "alt_npc_boss_tier1": "guardian_sapphire",
+        "npc_barrack_boss_amber": "base_guardian_amber",
+        "npc_barrack_boss_sapphire": "base_guardian_sapphire",
+        "npc_boss_tier2": "walker_amber",
+        "alt_npc_boss_tier2": "walker_sapphire",
+        "npc_boss_tier2_weak": "walker_amber",
+        "alt_npc_boss_tier2_weak": "walker_sapphire",
+        "npc_boss_tier3": "patron_amber",
+        "alt_npc_boss_tier3": "patron_sapphire",
         "neutral_library_weak": "neutral_bookmoth",
         "neutral_library_normal": "neutral_library_watcher",
         "neutral_library_strong": "neutral_library_watcher",
@@ -51,6 +61,12 @@ def category(actor):
     if name and name.startswith("trooper_"):
         side = {2: "amber", 3: "sapphire"}.get(actor.team)
         return name + "_" + side if side else None
+    if name and name.endswith(("_amber", "_sapphire")):
+        side = {2: "amber", 3: "sapphire"}.get(actor.team)
+        if not side or not name.endswith("_" + side):
+            return None
+        if name.startswith("walker_"):
+            return "walker"
     return name
 
 

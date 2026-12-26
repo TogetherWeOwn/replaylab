@@ -134,6 +134,8 @@ class Studio:
             self.player.change_game()
         self.active_game = key, chosen
         self.names.clear()
+        self.names.update(lib.EXTRA_CLASSES)
+        self.names.update(lib.REVIEW)
         self.names.update(self.catalogs.get(key, {}))
         self.client_info.set(
             f"Client {chosen['client']}   /   {chosen['build']}"
@@ -193,7 +195,7 @@ class Studio:
                 )
             else:
                 self.note(
-                    f"{len(self.records)} local replays   ·   {len(lib.CLASSES)} classes   ·   Choose a match to begin."
+                    f"{len(self.records)} local replays   ·   {len(lib.ENTITIES)} classes   ·   Choose a match to begin."
                 )
 
         self.background("Reading local library", load, display)

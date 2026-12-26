@@ -230,6 +230,17 @@ class OverlayTests(unittest.TestCase):
         self.assertIsNone(category(actor(9, 4, token=1773848083)))
         self.assertIsNone(category(actor(1, token=17)))
 
+    def test_objective_previews_use_the_unit_token_and_team(self):
+        guardian = unit_token("npc_boss_tier1")
+        self.assertEqual(category(actor(1, 2, token=guardian)), "guardian_amber")
+        self.assertIsNone(category(actor(1, 3, token=guardian)))
+        for key, team in [("npc_boss_tier2", 2), ("alt_npc_boss_tier2_weak", 3)]:
+            self.assertEqual(category(actor(1, team, token=unit_token(key))), "walker")
+            self.assertIsNone(category(actor(1, 5 - team, token=unit_token(key))))
+        self.assertIsNone(
+            category(actor(1, 3, token=unit_token("neutral_sinners_sacrifice")))
+        )
+
     def test_only_visible_bodies(self):
         records = identify(self.codes, self.actors, 10, 3)
         self.assertEqual(

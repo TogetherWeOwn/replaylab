@@ -39,6 +39,14 @@ def trial(app, root, job, native, public):
     lib.require(len(app.classes()) == 44, "Unexpected hero list")
     app.jobs.group("npc")
     lib.require(len(app.classes()) == 19, "Unexpected NPC list")
+    app.jobs.group("objectives")
+    lib.require(app.classes() == list(lib.EXTRA_CLASSES), "Wrong objective selection")
+    app.jobs.group("auto")
+    lib.require(app.jobs.profile()["classes"] == ["all"], "Auto changed")
+    app.jobs.group("")
+    lib.require(
+        app.jobs.profile()["classes"] == ["everything"], "Incomplete All profile"
+    )
     app.jobs.load_profile(job / "job.json")
     lib.require(app.jobs.profile() == source, "GUI changed the CLI profile")
     app.jobs.shared.set(not source["share_scene"])
