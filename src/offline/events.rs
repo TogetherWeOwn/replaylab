@@ -1,0 +1,199 @@
+//! The game's client replay events and its original local-only end-of-frame callbacks.
+use super::{ffi::*, player::World, start::Runtime, surface::shown};
+use anyhow::{Result, ensure};
+use std::collections::BTreeSet;
+
+#[repr(align(16))]
+struct Event([u8; 144]);
+impl Event {
+    fn new() -> Self {
+        Self([0; 144])
+    }
+}
+
+macro_rules! event{
+    ($payload:ident, $world:expr,$rva:expr $(,$t:ty=>$value:expr)* $(,)?)=>{
+        let mut $payload=Event::new();
+        let data=out(&mut $payload.0);
+        ensure!(call!($world.player.rt.base+$rva,P,P=>data,P=>$world.ctx() $(,$t=>$value)*)==data,"Invalid client event");
+    }
+}
+impl World<'_> {
+    fn dispatch<T>(&self, rva: P, payload: &mut T, expected: &str) -> Result<()> {
+        let p = &self.player;
+        let base = p.rt.base;
+        let token = ptr(base + rva);
+        ensure!(
+            token != 0 && cstring(ptr(base + rva + 8))? == expected,
+            "Unregistered event {expected}"
+        );
+        ensure!(
+            call!(base+0x46b20,B,P=>p.dispatcher,P=>out(payload),P=>0,P=>token)
+                && !shown(p.rt.target()?.hwnd),
+            "Client stopped during {expected}"
+        );
+        Ok(())
+    }
+    fn advance_event(&self) -> Event {
+        let mut event = Event::new();
+        event.0[..40].copy_from_slice(&copy::<40>(self.ctx()));
+        event.0[40..42].fill(1);
+        event
+    }
+    pub fn simulate(&self, interval: f32) -> Result<()> {
+        let p = &self.player;
+        let base = p.rt.base;
+        let ns = p.rt.host.get("NetworkClientService_001")?;
+        p.verify()?;
+        ensure!(slot(p.local, 75) == base + 0x67010, "Tick binding changed");
+        let synced = method!(p.local,75,I,I=>int(p.local+0x3a0),I=>0);
+        ensure!(synced as u32 == p.tick(), "Clock mismatch");
+        let mut advance = self.advance_event();
+        write(&mut advance.0, 48, [synced, 0, 1, method!(ns, 57, I) + 1]);
+        self.dispatch(0x5b88b0, &mut advance, "EventClientAdvanceTick_t")?;
+        let mut sim = self.advance_event();
+        self.dispatch(0x5b9410, &mut sim, "EventClientPreSimulate_t")?;
+        self.dispatch(0x5b9480, &mut sim, "EventClientSimulate_t")?;
+        self.dispatch(0x5b91e0, &mut sim, "EventClientPostSimulate_t")?;
+        self.dispatch(0x5b8920, &mut advance, "EventClientPostAdvanceTick_t")?;
+        ensure!(
+            ptr(base + 0x62f858) == p.rt.host.get("Source2ClientPrediction001")?,
+            "Prediction not registered"
+        );
+        p.verify()?;
+        ensure!(
+            slot(p.local, 25) == base + 0x659d0,
+            "Invalid playback routine"
+        );
+        self.simulate_frame(interval)?;
+        ensure!(!flag(ns + 0x6a), "Pending client change");
+        Ok(())
+    }
+    pub fn simulate_frame(&self, interval: f32) -> Result<()> {
+        event!(simulate,self,0x21d660,f32=>interval,f32=>0.,B=>false);
+        self.dispatch(0x5b8d80, &mut simulate, "EventClientFrameSimulate_t")
+    }
+    fn time(&self) -> f32 {
+        float(self.player.local + 0xc0)
+    }
+    pub fn pre_output(&self, step: I, interval: f32) -> Result<()> {
+        let dt = f64::from(interval);
+        event!(time,self,0x21d500,I=>step+1,f64=>dt,f64=>self.time().into(),f64=>dt,f64=>dt,f64=>0.,f64=>0.);
+        self.dispatch(0x5b85a0, &mut time, "EventSetTime_t")?;
+        event!(pre,self,0x21d590,f64=>self.time().into(),f64=>dt,f64=>dt,f32=>interval,B=>false);
+        self.dispatch(0x5b83e0, &mut pre, "EventClientPreOutput_t")?;
+        self.dispatch(
+            0x5b8290,
+            &mut pre,
+            "EventClientPreOutputParallelWithServer_t",
+        )
+    }
+    pub fn change_thread(&self, mut active: bool) -> Result<()> {
+        self.dispatch(
+            0x5b8300,
+            &mut active,
+            "EventClientSceneSystemThreadStateChange_t",
+        )
+    }
+    pub fn output(&self, interval: f32) -> Result<()> {
+        self.change_thread(true)?;
+        event!(frame,self,0x21d5e0,f32=>self.time(),f32=>interval,f32=>interval,B=>false);
+        self.dispatch(0x5b8df0, &mut frame, "EventClientOutput_t")?;
+        event!(post,self,0x21d620,f64=>self.time().into(),f32=>interval,f32=>interval,B=>false);
+        self.dispatch(0x5b8e60, &mut post, "EventClientPostOutput_t")
+    }
+    pub fn advance_without_drawing(&self) -> Result<()> {
+        self.dispatch(0x5b8d10, &mut 0i32, "EventClientAdvanceNonRenderedFrame_t")
+    }
+}
+const FRAME_SLOT: P = 48;
+const FRAME_LISTENERS: [&str; 9] = [
+    "CCitadelVScriptGameSystem@@",
+    "CBodyGameSystem@@",
+    "CPhysicsGameSystem@@",
+    "CSparseShadowTreeGameSystem@@",
+    "CGameJobSystem@@",
+    "CSpawnGroupMgrGameSystem@@",
+    "C_Peer2PeerInit@@",
+    "CCitadelClientGCSystem@@",
+    "CCitadelSteamInputHandler@@",
+];
+fn local_clients(entries: &[(String, P)]) -> Result<Vec<usize>> {
+    let names: BTreeSet<_> = entries.iter().map(|(name, _)| name.as_str()).collect();
+    let pointers: BTreeSet<_> = entries.iter().map(|(_, object)| *object).collect();
+    ensure!(
+        names == BTreeSet::from(FRAME_LISTENERS)
+            && names.len() == entries.len()
+            && pointers.len() == names.len()
+            && !pointers.contains(&0),
+        "Unrecognized frame listeners"
+    );
+    Ok(entries
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| FRAME_LISTENERS[..6].contains(&r.0.as_str()))
+        .map(|(i, _)| i)
+        .collect())
+}
+impl Runtime {
+    pub fn end_frame(&self, interval: f32) -> Result<()> {
+        let c = &self.client;
+        ensure!(
+            (49..=256).contains(&int(c.system_event_count))
+                && int(c.boundary_index) == FRAME_SLOT as i32,
+            "Frame boundary registration changed"
+        );
+        let table = ptr(c.system_event_table);
+        ensure!(table != 0, "Client event table unavailable");
+        let entry = table + FRAME_SLOT * 24;
+        let data = ptr(entry + 8);
+        let count = int(entry);
+        ensure!(
+            count as usize == FRAME_LISTENERS.len() && data != 0,
+            "Unexpected frame listener count"
+        );
+        let registered: Vec<_> = (0..count as usize)
+            .map(|i| {
+                let obj = ptr(data + 8 * i);
+                Ok((self.class_id(obj)?, obj))
+            })
+            .collect::<Result<_>>()?;
+        let render = self.host.get("RenderService_001")?;
+        ensure!(render == self.base + 0x8b4670, "Unexpected render service");
+        let client = self.host.module("client")?;
+        for i in local_clients(&registered)? {
+            let (name, obj) = &registered[i];
+            ensure!(
+                ptr(c.system_event_table) == table
+                    && int(entry) == count
+                    && ptr(entry + 8) == data
+                    && ptr(data + 8 * i) == *obj
+                    && self.class_id(*obj)? == *name
+                    && (client.base + 1..client.base + client.len)
+                        .contains(&slot(*obj, FRAME_SLOT)),
+                "Frame listener changed during rendering"
+            );
+            method!(*obj,FRAME_SLOT,(),P=>at(&interval));
+        }
+        call!(self.base+0x1e62f0,(),P=>render,P=>at(&interval));
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_known_local_callbacks_in_registration_order() {
+        let mut entries: Vec<_> = FRAME_LISTENERS
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(i, n)| (n.to_string(), i + 1))
+            .collect();
+        assert_eq!(local_clients(&entries).unwrap(), [3, 4, 5, 6, 7, 8]);
+        entries[0].0 = String::from("unknown");
+        assert!(local_clients(&entries).is_err());
+        entries[0] = (FRAME_LISTENERS[8].to_string(), 2);
+        assert!(local_clients(&entries).is_err());
+    }
+}

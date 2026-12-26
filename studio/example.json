@@ -1,0 +1,12 @@
+{
+  "matches": [160831735, 160831926],
+  "validation": [160831926],
+  "build": "installed",
+  "classes": ["*"],
+  "size": 640,
+  "encounters": "all",
+  "max_views": 3,
+  "study_stride": 16,
+  "min_gap": 64,
+  "download": false
+}

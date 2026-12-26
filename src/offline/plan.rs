@@ -1,0 +1,251 @@
+use super::document;
+use crate::{
+    client_receipt::valid_hash,
+    install::{PACKAGES, Source, sha},
+};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::path::Path;
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub(super) struct Subject {
+    pub entity: u16,
+    pub serial: u32,
+    pub origin: [f64; 3],
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub event: Option<Event>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub(super) struct Event {
+    pub identity: String,
+    pub tick: u32,
+    pub engine_tick: u32,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub(super) struct Shot {
+    #[serde(rename = "match")]
+    pub match_id: Option<u32>,
+    pub view: Option<u32>,
+    pub tick: u32,
+    pub engine_tick: u32,
+    pub pose: [f64; 6],
+    pub hero: Subject,
+    pub unit: Subject,
+    pub original: String,
+    pub recording: String,
+    pub version: u32,
+    pub build: u64,
+}
+
+pub(super) fn vector<const N: usize>(v: &Value) -> Result<[f64; N]> {
+    let a = v
+        .as_array()
+        .filter(|a| a.len() == N)
+        .context("Bad vector size")?;
+    let mut result = [0.; N];
+    for (out, x) in result.iter_mut().zip(a) {
+        *out = x
+            .as_f64()
+            .filter(|n| n.is_finite() && n.abs() <= 65536.)
+            .context("Bad vector component")?;
+    }
+    Ok(result)
+}
+pub(super) fn natural(v: &Value) -> Result<u32> {
+    v.as_u64()
+        .filter(|n| *n < 1 << 31)
+        .map(|n| n as u32)
+        .context("Expected a non-negative 31-bit integer")
+}
+pub(super) fn confirm_pose(camera: &[f64; 7], pose: &[f64; 6]) -> Result<()> {
+    let distance = camera[..3]
+        .iter()
+        .zip(pose)
+        .map(|(x, y)| (x - y).powi(2))
+        .sum::<f64>();
+    ensure!(
+        camera.iter().all(|n| n.is_finite())
+            && camera[6] > 0.
+            && camera[6] < 179.
+            && camera[..3].iter().any(|n| *n != 0.)
+            && distance < 0.03 * 0.03
+            && (3..6).all(|i| ((camera[i] - pose[i] + 180.).rem_euclid(360.) - 180.).abs() < 0.05),
+        "Camera differs from requested pose"
+    );
+    Ok(())
+}
+
+pub(super) struct Study {
+    source: Value,
+    views: Option<Value>,
+    recording: String,
+    original: String,
+    profile: Source,
+}
+impl Study {
+    pub fn open(plan: &Path, game: &Path, demo: &Path, rewrite: Option<&Value>) -> Result<Self> {
+        let events = plan.join("event-plan.json");
+        let (source, views) = if events.try_exists()? {
+            let v = document(&events)?;
+            ensure!(
+                v["status"] == "studio_event_review" && v["rows"].is_array() && rewrite.is_none(),
+                "Invalid event plan"
+            );
+            (v, None)
+        } else {
+            let views = document(&plan.join("views.json"))?;
+            let motion = document(&plan.join("motion.json"))?;
+            ensure!(
+                motion["frame"] == "native"
+                    && motion["schema"] == 12
+                    && views.is_array()
+                    && motion["cameras"].is_array()
+                    && views.as_array().unwrap().len()
+                        == motion["cameras"].as_array().unwrap().len(),
+                "Expected a native camera study"
+            );
+            (motion, Some(views))
+        };
+        ensure!(
+            source["labels_produced"] == 0 && natural(&source["match_id"])? > 0,
+            "Unexpected study or match ID"
+        );
+        let profile: Source = serde_json::from_value(source["source"].clone())?;
+        ensure!(
+            profile.revision == 1 && profile.client < 1 << 31 && profile.build < 1 << 31,
+            "Unknown source profile"
+        );
+        for name in PACKAGES {
+            ensure!(
+                profile.hashes.get(name) == Some(&sha(&game.join("citadel").join(name))?),
+                "Regenerate the study for {name}"
+            );
+        }
+        let recording = sha(demo)?;
+        let original = source["demo"]
+            .as_str()
+            .filter(|h| valid_hash(h))
+            .context("Invalid source recording hash")?
+            .to_owned();
+        if let Some(audit) = rewrite {
+            ensure!(
+                audit["source_sha256"] == original && audit["output_sha256"] == recording,
+                "Unrelated rewrite receipt"
+            );
+        } else {
+            ensure!(recording == original, "The study belongs to another replay");
+        }
+        Ok(Self {
+            source,
+            views,
+            recording,
+            original,
+            profile,
+        })
+    }
+
+    pub fn shot(&self, view: u32) -> Result<Shot> {
+        let i = view as usize;
+        let s = &self.source;
+        let (row, snapshots, pose, hero, unit) = if let Some(views) = &self.views {
+            let row = views.get(i).context("Camera index outside study")?;
+            ensure!(
+                s["cameras"][i]
+                    == json!({"tick":row["tick"],"engine":row["engine"],"pose":row["pose"]}),
+                "Camera changed"
+            );
+            (
+                row,
+                &s["snapshots"],
+                vector(&row["pose"])?,
+                row["hero"].clone(),
+                row["unit"].clone(),
+            )
+        } else {
+            let row = s["rows"]
+                .get(i)
+                .context("Camera index outside event plan")?;
+            let frames = &row["event"]["snapshots"];
+            ensure!(
+                frames.as_array().is_some_and(|p| p.len() == 2)
+                    && matches!(
+                        row["identity"].as_str(),
+                        Some("orb_window" | "orb_closed" | "deadhead")
+                    )
+                    && row["mode"] == "fly"
+                    && row["clear"] == 15
+                    && ["mask", "foreground", "other_candidates"]
+                        .iter()
+                        .all(|k| row[k] == 0)
+                    && row["target"] == frames[1]["entity"]
+                    && row["serial"] == frames[1]["serial"],
+                "Invalid event target"
+            );
+            let [x, y, z] = vector(&row["position"])?;
+            let [pitch, yaw] = vector(&row["angles"])?;
+            let pair = |j: usize| json!([frames[j]["entity"], frames[j]["serial"]]);
+            (row, frames, [x, y, z, pitch, yaw, 0.], pair(0), pair(1))
+        };
+        let tick = natural(&row["tick"])?;
+        let net = natural(&row["engine"])?;
+        ensure!(tick > 9 && net >= tick, "Invalid replay clocks");
+        ensure!(
+            pose[..3].iter().any(|&v| v != 0.)
+                && pose[3].abs() <= 89.
+                && pose[4].abs() <= 360.
+                && pose[5] == 0.,
+            "Unsupported free camera"
+        );
+        let snapshots = snapshots.as_array().context("Missing subjects")?;
+        let subject = |pair: Value| -> Result<Subject> {
+            let (entity, serial): (u16, u32) = serde_json::from_value(pair)?;
+            ensure!(
+                (1..16384).contains(&entity) && serial < 131072,
+                "Bad entity identity"
+            );
+            let mut matching = snapshots
+                .iter()
+                .filter(|v| v["tick"] == tick && v["entity"] == entity);
+            let one = matching.next().context("Missing entity at tick")?;
+            ensure!(
+                matching.next().is_none() && one["net"] == net && one["serial"] == serial,
+                "Wrong entity, serial or tick"
+            );
+            Ok(Subject {
+                entity,
+                serial,
+                origin: vector(&one["origin"])?,
+                event: None,
+            })
+        };
+        let hero = subject(hero)?;
+        let mut unit = subject(unit)?;
+        ensure!(
+            hero.entity != unit.entity,
+            "Hero and unit share an identity"
+        );
+        if self.views.is_none() {
+            unit.event = Some(Event {
+                identity: row["identity"].as_str().unwrap().to_owned(),
+                tick,
+                engine_tick: net,
+            });
+        }
+        Ok(Shot {
+            match_id: Some(natural(&s["match_id"])?),
+            view: Some(view),
+            tick,
+            engine_tick: net,
+            pose,
+            hero,
+            unit,
+            original: self.original.clone(),
+            recording: self.recording.clone(),
+            version: self.profile.client,
+            build: self.profile.build,
+        })
+    }
+}
