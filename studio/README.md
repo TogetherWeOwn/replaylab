@@ -6,7 +6,7 @@ On Zephyr the tool paths and data library are configured. On a new machine, set 
 
 ## Open Studio
 
-Put replaylab.exe beside the studio and native_replay directories. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
+Put replaylab.exe and replaylab-batch.exe beside the studio and native_replay directories. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
 
 1. In **Replays**, select local recordings with Ctrl or Shift. **Browse public replays** lists recently completed matches. Select one or more and download them. For unavailable recordings try **collect** or import local .dem files. Check the client column and the build picker at the top.
 2. Select **Use in dataset**. The last of multiple selected matches defaults to validation. Adjust the training and holdout sets before starting. The class list controls every visible training label, including bystanders. Start with **None** to pick individual classes. Find class scrolls to the first match.
@@ -21,6 +21,7 @@ When using one recording, leave both holdout fields empty. A training run that r
 Choose one downloaded match and **Open in player**. Select a hero, a tick and **Show frame**. Tick 9 is the earliest possible view. The camera needs the hero to be present. **Next active** finds a later eligible tick. The match timeline runs at 64 ticks per second. It can contain gaps.
 
 - Use **Play**, **Pause**, the timeline and the one-tick buttons. Step is the number of replay ticks per displayed frame. Playback waits for each uncached draw. It can run slower than real time. At 640 pixels, turn off **Boxes** for quicker navigation.
+- For a short run at replay speed, set **Preload** to a frame count and press **Play**. Studio measures that range first, even with boxes hidden. Three frames with Step 16 span half a second at 64 ticks per second. Toggle boxes while playing without a new draw. **Cancel** stops adding frames after the current draw. A missing frame stops the run. Use **Off** for continuous navigation.
 - With the picture focused, Space controls playback and B toggles boxes. The client measures boxes by repeating the same frozen scene. The player remembers up to 150 recent views in memory. Turning boxes back on for an unmeasured frame requests a new draw with its own image and camera.
 - Use **Hide hero** to omit the followed character. The engine remeasures the remaining actors. Preview rectangles use visible depth and the selected classes. They do not certify every effect, alternate form or transparent object. Preview images never enter the training split.
 - Switch to **Free camera** after displaying a frame, or enter X, Y, Z, pitch and yaw. Click the scene, then drag or use the arrow keys to turn, WASD to move, E to rise and Q to descend. The wheel moves forward or backward. Eight ticks is a good starting interval. A short move can require a fresh seek when the engine returns the previous position.
@@ -45,7 +46,7 @@ The example view follows Graves. It needs that match in the local library. The c
 .\replaylab.cmd classes
 ~~~
 
-2. Use the included example for the two local 6965 matches on Zephyr. Change the IDs for a different library. Use a new folder for each set of options.
+2. Use the included example for the two local 6965 matches on Zephyr. It tries three views per recording and reserves the second match for validation. Change the IDs for a different library. Use a new folder for each set of options.
 
 ~~~powershell
 .\replaylab.cmd plan example.json

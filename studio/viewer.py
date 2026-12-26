@@ -6,7 +6,7 @@ import threading
 import time
 import tkinter as tk
 from collections import OrderedDict
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tkinter import filedialog, ttk
 
@@ -25,6 +25,29 @@ from display import (
     short_name,
 )
 from player import Session, View, move
+
+
+@dataclass
+class Preview:
+    """Keep the original receipts and decoded images together until playback ends."""
+
+    views: tuple[View, ...]
+    frames: list[tuple[tuple[dict, bytes], tk.PhotoImage]] = field(default_factory=list)
+    started: float | None = None
+
+    @classmethod
+    def plan(cls, view, step, count):
+        lib.require(1 <= step <= 128 and 2 <= count <= 64, "Invalid preview range.")
+        return cls(
+            tuple(
+                replace(view, tick=tick, boxes=True)
+                for tick in range(view.tick, min(2**32, view.tick + count * step), step)
+            )
+        )
+
+    def delay(self, index, now):
+        elapsed = (self.views[index].tick - self.views[0].tick) / 64
+        return max(1, round(1000 * (self.started + elapsed - now)))
 
 
 class Reader:
@@ -80,6 +103,8 @@ class Replay(ttk.Frame):
         self.hero = tk.StringVar()
         self.tick = tk.StringVar(value="1024")
         self.step = tk.StringVar(value="8")
+        self.preload = tk.StringVar(value="Off")
+        self.preview = None
         self.resolution = tk.StringVar(value="640")
         self.overlay = tk.BooleanVar(value=True)
         self.hidden = tk.BooleanVar()
@@ -100,13 +125,13 @@ class Replay(ttk.Frame):
         self.choose_hero = combo(ribbon, self.hero, (), 18)
         self.choose_match.bind("<<ComboboxSelected>>", lambda _e: self.update_heroes())
         self.choose_hero.bind("<<ComboboxSelected>>", lambda _e: self.change_hero())
-        for title, field in (
+        for title, selector in (
             ("Match", self.choose_match),
             ("Follow", self.choose_hero),
             ("Width", combo(ribbon, self.resolution, ("640", "1280"), 6)),
         ):
             label(ribbon, title, SUB).pack(side="left", padx=(0, 6))
-            field.pack(side="left", padx=(0, 14))
+            selector.pack(side="left", padx=(0, 14))
         self.hide_check = ttk.Checkbutton(
             ribbon, text="Hide hero", variable=self.hidden, command=self.request
         )
@@ -149,6 +174,13 @@ class Replay(ttk.Frame):
         self.position.bind("<Return>", lambda _e: self.apply_pose())
         btn(line, "Go", self.apply_pose, width=4).pack(side="left", padx=(5, 0))
         label(side, "X   Y   Z   Pitch   Yaw", SUB, 9).pack(anchor="w")
+        buffer = ttk.Frame(side)
+        buffer.pack(fill="x", pady=(10, 0))
+        label(buffer, "Preload", SUB).pack(side="left")
+        combo(buffer, self.preload, ("Off", "3", "8", "16", "32", "64"), 4).pack(
+            side="left", padx=6
+        )
+        label(buffer, "frames", SUB).pack(side="left")
         label(side, "Visible objects", INK, 11, True).pack(anchor="w", pady=(14, 4))
         frame = ttk.Frame(side)
         frame.pack(fill="both", expand=True)
@@ -182,7 +214,23 @@ class Replay(ttk.Frame):
         label(self, color=SUB, textvariable=self.status, wraplength=925).grid(
             row=4, column=0, columnspan=2, sticky="w"
         )
+        for value in (
+            self.match,
+            self.hero,
+            self.tick,
+            self.step,
+            self.preload,
+            self.resolution,
+            self.hidden,
+            self.free,
+            self.app.build,
+        ):
+            value.trace_add("write", self.input_changed)
         self.after(30, self.process)
+
+    def input_changed(self, *_):
+        if self.preview and not self.moving_slider:
+            self.pause()
 
     def set_records(self):
         ids = [str(i) for i in self.app.records]
@@ -247,6 +295,7 @@ class Replay(ttk.Frame):
         self.tick.set(str(round(float(value))))
 
     def next_active(self):
+        self.pause()
         view = self.current()
         if view is None:
             return
@@ -297,24 +346,29 @@ class Replay(ttk.Frame):
             self.pause()
             return None
 
-    def request(self):
-        view = self.current()
+    def request(self, view=None):
+        if view is None:
+            if self.preview:
+                self.pause()
+            view = self.current()
         if not view:
             return
         if self.app.running or self.on_closed:
+            self.pause()
             self.status.set(
                 "Finish the current job before opening another replay frame."
             )
-            self.pause()
             return
-        if self.playing:
+        if self.playing and not self.preview:
             self.throttle = time.monotonic() + int(self.step.get()) / 64
         self.desired = view
         self.waiting = None
-        cached = view if view in self.cache else replace(view, boxes=True)
+        measured = replace(view, boxes=True)
+        cached = measured if measured in self.cache else view
         if cached in self.cache:
             self.cache.move_to_end(cached)
-            self.present(cached, self.cache[cached], True)
+            self.desired = None
+            self.received(cached, self.cache[cached], True)
         elif self.busy:
             self.waiting = view
             self.status.set(
@@ -341,12 +395,62 @@ class Replay(ttk.Frame):
                 + ". First load and backward seeks take longer."
             )
             self.reader.queue.put(view)
+        if self.preview and self.desired:
+            self.status.set(
+                f"Preloading frame {len(self.preview.frames) + 1} of {len(self.preview.views)}"
+                f"   ·   tick {view.tick:,}   ·   measuring boxes even when hidden"
+            )
 
-    def present(self, view, packet, cached=False):
+    def received(self, view, packet, cached=False):
+        preview = self.preview
+        if not preview:
+            self.present(view, packet, cached)
+            return
+        try:
+            image = tk.PhotoImage(master=self.canvas, data=packet[1], format="png")
+        except tk.TclError as error:
+            self.pause()
+            self.status.set(f"Cannot open tick {view.tick}. {error}")
+            return
+        preview.frames.append((packet, image))
+        if len(preview.frames) == 1:
+            self.present(view, packet, cached, image)
+            # The first draw can create the track and reveal the actual last tick.
+            last = max(view.tick, int(float(self.scrub["to"])))
+            preview.views = tuple(v for v in preview.views if v.tick <= last)
+        if len(preview.frames) < len(preview.views):
+            self.status.set(
+                f"Preloaded {len(preview.frames)} of {len(preview.views)} measured frames."
+            )
+            self.after_play = self.after(
+                1, self.request, preview.views[len(preview.frames)]
+            )
+        else:
+            self.play_button.configure(text="Pause")
+            preview.started = time.monotonic()
+            self.play_frame(0)
+
+    def play_frame(self, index):
+        self.after_play = None
+        preview = self.preview
+        view = preview.views[index]
+        packet, image = preview.frames[index]
+        self.present(view, packet, True, image)
+        if index + 1 == len(preview.views):
+            self.pause()
+            return
+        delay = preview.delay(index + 1, time.monotonic())
+        self.after_play = self.after(delay, self.play_frame, index + 1)
+
+    def present(self, view, packet, cached=False, image=None):
         data, png = packet
         self.shown, self.packet = view, packet
         self.canvas.show_boxes = self.overlay.get()
-        self.canvas.frame(png, [])
+        if image is None:
+            self.canvas.frame(png, [])
+        else:
+            self.canvas.raw = image
+            self.canvas.photo = None
         self.draw_boxes()
         self.canvas.focus_set()
         cam = data["camera"]
@@ -355,13 +459,15 @@ class Replay(ttk.Frame):
             f"FOV {cam[6]:.1f}°   ·   {view.tick / 64:.2f} s   ·   {view.width} px"
         )
         track = lib.STORE / "tracks" / f"{view.match}.jsonl"
-        if track.exists():
+        if (not self.preview or self.preview.started is None) and track.exists():
             with track.open("rb") as f:
                 self.scrub.configure(
                     to=json.loads(f.readline())["play"]["end_exclusive"] - 1
                 )
         self.moving_slider = True
         try:
+            if self.preview:
+                self.tick.set(str(view.tick))
             self.scrub.set(view.tick)
         finally:
             self.moving_slider = False
@@ -374,7 +480,7 @@ class Replay(ttk.Frame):
             + ("   ·   engine depth" if view.boxes else "   ·   unmeasured")
             + ("   ·   reopened to match pose" if data.get("reopened_for_pose") else "")
         )
-        if self.playing:
+        if self.playing and not self.preview:
             self.schedule()
 
     def process(self):
@@ -403,7 +509,9 @@ class Replay(ttk.Frame):
                     while len(self.cache) > 150:
                         self.cache.popitem(last=False)
                     if subject == self.desired and not self.on_closed:
-                        self.present(subject, packet)
+                        self.desired = None
+                        self.waiting = None
+                        self.received(subject, packet)
                 elif subject == self.desired:
                     self.pause()
                     if not self.packet:
@@ -423,8 +531,7 @@ class Replay(ttk.Frame):
                     )
                     self.app.log(failure)
                 if self.waiting and not self.on_closed:
-                    self.waiting = None
-                    self.request()
+                    self.request(self.waiting)
         finally:
             self.after(25, self.process)
 
@@ -444,7 +551,11 @@ class Replay(ttk.Frame):
     def toggle(self):
         self.canvas.show_boxes = self.overlay.get()
         self.canvas.refresh()
-        if self.overlay.get() and (not self.shown or not self.shown.boxes or self.busy):
+        if (
+            not self.preview
+            and self.overlay.get()
+            and (not self.shown or not self.shown.boxes or self.busy)
+        ):
             self.request()
 
     def jump(self, delta):
@@ -456,6 +567,15 @@ class Replay(ttk.Frame):
         self.request()
 
     def pause(self):
+        if self.preview:
+            if self.preview.started is None:
+                self.status.set("Preload cancelled. Completed frames are cached.")
+                if not self.packet:
+                    self.canvas.empty = "Preload cancelled. Press Play to start again."
+                    self.canvas.refresh()
+                self.app.note("Press Play to start again from the selected tick.")
+            self.preview = None
+            self.desired = self.waiting = None
         self.playing = False
         self.play_button.configure(text="Play")
         if self.after_play:
@@ -466,9 +586,16 @@ class Replay(ttk.Frame):
         if self.playing:
             self.pause()
             return
+        view = self.current()
+        if not view:
+            return
+        if self.preload.get() != "Off":
+            self.preview = Preview.plan(
+                view, int(self.step.get()), int(self.preload.get())
+            )
         self.playing = True
-        self.play_button.configure(text="Pause")
-        self.request()
+        self.play_button.configure(text="Cancel" if self.preview else "Pause")
+        self.request(self.preview.views[0] if self.preview else view)
 
     def schedule(self):
         if self.after_play:

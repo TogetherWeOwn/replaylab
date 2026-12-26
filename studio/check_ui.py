@@ -98,16 +98,65 @@ def trial(app, root, job, native, public):
         )
         print("PASS Watcher overlay", player.status.get(), flush=True)
         player.overlay_check.invoke()
+        player.step.set("16")
+        player.preload.set("3")
+        played = []
+
+        def watch_frame(*_):
+            if player.preview and player.preview.started is not None:
+                data = player.packet[0]
+                selected = [o for o in data["objects"] if o["class"] in app.classes()]
+                played.append(
+                    (
+                        player.shown.tick,
+                        data["tick"],
+                        player.canvas.objects == selected,
+                        len(player.canvas.find_withtag("rect")),
+                        len(selected) if player.overlay.get() else 0,
+                        time.monotonic(),
+                    )
+                )
+
+        watch = player.tick.trace_add("write", watch_frame)
+        player.play_button.invoke()
+        yield lambda: played or not player.playing
+        lib.require(played and not player.busy, player.status.get())
+        first = player.packet
+        player.overlay_check.invoke()
+        lib.require(
+            player.packet is first
+            and len(player.canvas.find_withtag("rect")) == 4
+            and not player.busy,
+            "Toggling a preloaded frame changed the image or requested another draw",
+        )
+        yield lambda: not player.playing
+        player.tick.trace_remove("write", watch)
+        lib.require(
+            [row[0] for row in played] == [37120, 37136, 37152]
+            and all(
+                a == b and aligned and n == expected
+                for a, b, aligned, n, expected, _ in played
+            )
+            and not player.busy,
+            f"Preloaded playback mismatch {played} {player.status.get()}",
+        )
+        elapsed = played[-1][-1] - played[0][-1]
+        lib.require(
+            0.4 <= elapsed < 1, f"Expected 0.5 s of playback, got {elapsed:.3f} s"
+        )
+        print("PASS preloaded playback and boxes", played, flush=True)
+        player.preload.set("Off")
+        player.overlay_check.invoke()
         player.step.set("1")
         player.play_button.invoke()
         yield (
             lambda: (
-                player.shown.tick >= 37123 or (not player.playing and not player.busy)
+                player.shown.tick >= 37155 or (not player.playing and not player.busy)
             )
         )
         player.pause()
         yield lambda: not player.busy
-        lib.require(player.shown.tick >= 37123, player.status.get())
+        lib.require(player.shown.tick >= 37155, player.status.get())
         old = player.shown.tick
         player.jump(-1)
         yield lambda: not player.busy
