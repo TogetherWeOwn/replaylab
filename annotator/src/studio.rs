@@ -71,12 +71,7 @@ enum Action {
         folder: PathBuf,
     },
     Player(crate::player::Player),
-    Gui {
-        #[arg(long)]
-        profile: Option<PathBuf>,
-        #[arg(long)]
-        dataset: Option<PathBuf>,
-    },
+    Gui(crate::desktop::Launch),
     Plan {
         profile: PathBuf,
     },
@@ -274,6 +269,45 @@ pub fn import(root: &Path, build: &str, items: &[PathBuf], budget: u32) -> Resul
     Ok(ids)
 }
 
+pub fn download(items: &[u32], build: &str, budget_gib: u32) -> Result<Vec<Recording>> {
+    ensure!(
+        !items.is_empty() && items.iter().all(|id| *id > 0) && budget_gib > 0,
+        "Invalid match or budget"
+    );
+    let root = home()?;
+    let known = local(&root)?;
+    let pending = items
+        .iter()
+        .copied()
+        .filter(|id| !known.iter().any(|r| r.match_id == *id))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    for ids in pending.chunks(100) {
+        let names = ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        crate::batch::run(native(&root, build)?.args([
+            "fetch",
+            "--ids",
+            &names,
+            "--npcs",
+            "--count",
+            &ids.len().to_string(),
+            "--max-lookups",
+            &ids.len().to_string(),
+            "--budget-gib",
+            &budget_gib.to_string(),
+        ]))?;
+    }
+    let records = local(&root)?;
+    ensure!(
+        items
+            .iter()
+            .all(|id| records.iter().any(|r| r.match_id == *id)),
+        "Not downloaded or incompatible"
+    );
+    Ok(records)
+}
+
 pub fn run(args: &[OsString]) -> Result<()> {
     let mut args = args.to_vec();
     if args.first().is_some_and(|s| s == "collect")
@@ -305,41 +339,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             build,
             budget_gib,
         } => {
-            ensure!(
-                items.iter().all(|id| *id > 0) && budget_gib > 0,
-                "Invalid match or budget"
-            );
-            let root = home()?;
-            let known = local(&root)?;
-            let pending = items
-                .iter()
-                .copied()
-                .filter(|id| !known.iter().any(|r| r.match_id == *id))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            for ids in pending.chunks(100) {
-                let names = ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-                crate::batch::run(native(&root, &build)?.args([
-                    "fetch",
-                    "--ids",
-                    &names,
-                    "--npcs",
-                    "--count",
-                    &ids.len().to_string(),
-                    "--max-lookups",
-                    &ids.len().to_string(),
-                    "--budget-gib",
-                    &budget_gib.to_string(),
-                ]))?;
-            }
-            let records = local(&root)?;
-            ensure!(
-                items
-                    .iter()
-                    .all(|id| records.iter().any(|r| r.match_id == *id)),
-                "Not downloaded or incompatible"
-            );
+            download(&items, &build, budget_gib)?;
             println!("Available {items:?}");
         }
         Action::CollectCount {
@@ -408,7 +408,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             }
         }
         Action::Player(request) => request.render()?,
-        Action::Gui { profile, dataset } => crate::desktop::open(profile, dataset)?,
+        Action::Gui(launch) => launch.open()?,
         Action::Plan { profile } => {
             crate::batch::execute(&profile, None, false)?;
         }

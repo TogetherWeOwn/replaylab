@@ -1,41 +1,31 @@
 # Generate a Deadlock YOLO dataset
 
-Use Windows x64, a supported Direct3D 11 adapter, Python 3.11 or later with Tk, Steam, Source2Viewer-CLI and the stock game. Close Deadlock. Keep Steam available for the offline renderer. Run these commands in PowerShell from the studio folder beside replaylab.exe.
+Use Windows x64, a Direct3D 11 adapter, Steam, Source2Viewer-CLI and a supported installation of Deadlock. Close the game. Keep Steam available for the offline renderer. Run the PowerShell examples from the studio folder. Studio, the CLI, the renderer and the annotation editor run in Rust.
 
-On Zephyr the tool paths and data library are configured. On a new machine, set REPLAYLAB_HOME to the data folder and REPLAYLAB_VRF to the full path of Source2Viewer-CLI.exe. The build picker uses the game installed by Steam or a saved local copy. Check the game with the builds command before planning. A new game installation can require a lengthy first extraction.
+Keep replaylab.exe, replaylab-previews.exe and replaylab-annotate.exe one directory above studio. Keep older binaries with the jobs they produced. On Zephyr the library and game paths are configured. On a new machine, set REPLAYLAB_HOME to the replay data folder and REPLAYLAB_VRF to the full path of Source2Viewer-CLI.exe. Check the installed or saved game with the builds command before planning.
 
 ## Open Studio
 
-Keep the executables beside the studio and native_replay directories. The replaylab-previews.exe helper draws saved labels without launching the game. New targeted batches call replaylab.exe with the resolved class list. Keep the prior replaylab-studio.exe, replaylab-entities.exe and replaylab-batch.exe binaries for jobs pinned to those producers. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
+Double-click studio.cmd. The rust-studio.cmd shortcut opens the same program. Use replaylab.cmd or rust.cmd for the CLI.
 
-1. In **Replays**, select local recordings with Ctrl or Shift. **Browse public replays** lists recently completed matches. Select one or more and download them. For unavailable recordings try **collect** or import local .dem files. Check the client column and the build picker at the top.
-2. Select **Use in dataset**. The last of multiple selected matches defaults to validation. Adjust the training and holdout sets before starting. The class list controls every visible training label, including bystanders. Start with **None** to pick individual classes. Find class scrolls to the first match.
-3. **Plan cameras** reports attempts in Activity. **Generate / resume** captures, filters and verifies the dataset. A job folder belongs to a single profile. Choose a new folder for different options. **Pause after batch** finishes the current group of up to 32 cameras. Browse to that job to reload job.json and resume.
-4. **Review** shows exported images without the padding, the label rectangles and the entity IDs. Click a rectangle or a name to inspect its visible pixel count and source bounds. **Verify** checks the exported files. In **Dataset**, choose the matching job and use **Check masks** to compare each box with the renderer's saved visible pixels. The PNG files used for training remain clean.
-5. For a smaller class list in an existing dataset, select the classes and use **Filter export** with a new folder. The subset has its own class numbering. Keep the matching data.yaml with every dataset.
-
-When using one recording, leave both holdout fields empty. A training run that requires independent validation needs another match. When the game updates, use **Save build** before the old files are replaced if you still need them. Pick the saved build by number in the top bar.
+1. Choose **Refresh library** to list local recordings. Use **Import recording** for local .dem files. **Browse public replays** lists recent matches. Select the ones to fetch, then choose **Download selected**. The library budget limits downloads.
+2. Select local matches and set each to **Train**, **Val** or **Test**. Reserve a separate match for validation. A single training recording has no independent holdout.
+3. Choose **Small + souls** for gun-damage targets and open soul orbs without large objectives. **Small only** leaves the reward orbs out. **Toggle shootable** changes only gun-damage targets. **Exclude large** removes large targets from the current selection. **All** adds the entire catalogue, including definitions that have no visible body.
+4. Save the profile, choose **Job folder**, then use **Plan** and **Generate / resume**. **Pause after batch** lets the current batch finish. Reopen the original profile before resuming. Use **Expand IDs** for additional classes in an existing dataset. A separate filtered export has its own numbering.
+5. For a job that needs review, open **Annotate**. Confirm only frames with complete, accurate labels. Use **Verify** and **Coverage report** to check the resulting files and training counts.
 
 ### Inspect a recorded scene
 
-Choose one downloaded match and **Open in player**. Select a hero, a tick and **Show frame**. Tick 9 is the earliest possible view. The camera needs the hero to be present. **Next active** finds a later eligible tick. The match timeline runs at 64 ticks per second. It can contain gaps.
-
-- Use **Play**, **Pause**, the timeline and the one-tick buttons. Step is the number of replay ticks per displayed frame. Playback waits for each uncached draw. It can run slower than real time. At 640 pixels, turn off **Boxes** for quicker navigation.
-- For a short run at replay speed, set **Preload** to a frame count and press **Play**. Studio measures that range first, even with boxes hidden. Three frames with Step 16 span half a second at 64 ticks per second. Toggle boxes while playing without a new draw. **Cancel** stops adding frames after the current draw. A missing frame stops the run. Use **Off** for continuous navigation.
-- With the picture focused, Space controls playback and B toggles boxes. The client measures boxes by repeating the same frozen scene. The player remembers up to 150 recent views in memory. Turning boxes back on for an unmeasured frame requests a new draw with its own image and camera.
-- Click a box or a row in **Visible objects** for the game entity, pixel count and precise bounds. The right and bottom edges are exclusive. In crowds, the smallest box under the pointer wins. Studio skips a caption if it would cover a measured box. The outline and list entry remain available.
-- Use **Hide hero** to omit the followed character. The engine remeasures the remaining actors. Preview rectangles use visible depth and the selected classes. They do not certify every effect, alternate form or transparent object. Preview images never enter the training split.
-- Switch to **Free camera** after displaying a frame, or enter X, Y, Z, pitch and yaw. Click the scene, then drag or use the arrow keys to turn, WASD to move, E to rise and Q to descend. The wheel moves forward or backward. Eight ticks is a good starting interval. A short move can require a fresh seek when the engine returns the previous position.
-- **Save frame** saves the clean PNG and a JSON receipt. **Release player** frees the renderer. It also releases automatically on idle and before a dataset task. Keep the game closed.
+Set **Match**, **Hero**, **Tick**, **Frames** and **Step**. Choose a width and select **Render clip**. A step of one advances one replay tick per frame. The camera needs the followed hero to be present in the recording. The selected entities apply to these clips too. **Hide hero** removes the followed hero even if selected. **Save clean frame and receipt** preserves the current image and its capture record.
 
 ~~~powershell
 .\studio.cmd --view 160831926 76 37120 --hidden --width 1280
 .\studio.cmd --profile example.json
 .\studio.cmd --dataset D:\GameStudio\Datasets\First
-python player.py 160831735 23680 15 D:\GameStudio\Preview --frames 3 --boxes
+.\replaylab.cmd player 160831735 23680 15 D:\GameStudio\Preview --frames 3 --profile example.json
 ~~~
 
-The example view follows Graves. It needs that match in the local library. The center target is a Library Watcher. The three visible Bookmoths have separate boxes.
+The GUI view shortcut takes match, hero, tick. The CLI player takes match, tick, hero and an output path. Supply a profile to restrict the CLI player to the chosen classes. The shortcut starts with the default selection.
 
 ## Start with two recordings
 
@@ -53,7 +43,6 @@ The example view follows Graves. It needs that match in the local library. The c
 .\replaylab.cmd plan example.json
 .\replaylab.cmd run example.json D:\GameStudio\Datasets\First
 .\replaylab.cmd verify D:\GameStudio\Datasets\First\dataset
-python check_export.py D:\GameStudio\Datasets\First
 ~~~
 
 The plan command prepares the camera study. The run command also prepares it if needed. Run the same command after an interruption. Completed exports are verified in place. Incomplete batches go through the native replay checks before reuse.
@@ -132,7 +121,7 @@ Save the current build before a game update. New copies include the installed la
 
 The inspect command shows the client read from each recording and any matching Steam builds known to the renderer. These builds are candidates. Use builds to see which copies are on disk. A matching client number alone cannot certify the game files. Studio checks the selected build and its recorded source before capture.
 
-When Steam is updating or the installed version is unsupported, the desktop starts on the newest readable saved build with a capture profile, if available. The list still shows problems in Activity. An explicit job profile retains its own choice. For example, set "build" to "27678042" to request that saved copy on Zephyr even after an update. Keep different clients in separate jobs.
+Use **Save installed build** before an update to keep a compatible copy. Enter its number in **Installed or saved build ID**, or set `"build": "27678042"` in a profile. Keep different game clients in separate jobs.
 
 ## Check the limits
 
@@ -140,9 +129,9 @@ The automatic export keeps the native measured free-camera checks. A person has 
 
 ## Select individual targets and export for Ultralytics Platform
 
-In **Dataset**, choose **None** and select the classes for this run. Use Ctrl to combine selections. Search by name or key. **Auto** selects measured classes. **All** includes review classes and fine-grained variants. The list includes internal definitions that may have no visible body. Pick one level of detail for a target to avoid labeling it twice. **Annotate** also allows a custom key when a build introduces something new.
+Choose **None** and check the classes for this run. Search by name or key. **Auto** selects measured classes. **All** includes review classes and fine-grained variants. The list includes internal definitions that may have no visible body. Pick one level of detail for a target to avoid labeling it twice. **Annotate** also allows a custom key when a build introduces something new.
 
-Automatic runs save a finished dataset. If any selection says **[review]**, Studio opens Annotate after capture. These jobs store camera candidates in **for-review**. Their measured boxes are filtered to your choices. New jobs with **soul_ready**, **soul_closed** or **deadhead** index the recording every eight ticks. They plan isolated event cameras in the requested interval before any fight cameras. Each event type gets up to max_views attempts per match, capped at 128. Zero uses the cap. Event-only jobs skip fight planning. Explicit fight views still apply only to fights. Event frames stay at the original 1280 by 720 capture size. Resume an older job with its original selection and binaries. Start a new job to use event planning. To review a different source, open a folder of clean screenshots or standalone study captures in Annotate. Keep Studio event proposals with their original job.
+Automatic runs save a finished dataset. If any selection says **review**, choose **Annotate** after capture. These jobs store camera candidates in **for-review**. Their measured boxes are filtered to your choices. New jobs with **soul_ready**, **soul_closed** or **deadhead** index the recording every eight ticks. They plan isolated event cameras in the requested interval before any fight cameras. Each event type gets up to max_views attempts per match, capped at 128. Zero uses the cap. Event-only jobs skip fight planning. Explicit fight views still apply only to fights. Event frames stay at the original 1280 by 720 capture size. Resume an older job with its original selection and binaries. Start a new job to use event planning. To review a different source, open a folder of clean screenshots or standalone study captures in Annotate. Keep Studio event proposals with their original job.
 
 Keep the job profile, work folder and for-review folder together. On reopen and export, Annotate checks each proposal against the planned event, original camera receipt, replay digest and selected class. When the local demo is available it checks the file contents too. Event matches retain their assigned split. Legacy event saves without a decision digest retain their boxes and need confirmation again.
 
@@ -152,7 +141,7 @@ Filtering a completed measured dataset still supports subsets. An unresolved mix
 - Choose **soul_ready** for a visible open shell. Only matching clean event captures with verified timing and a visible turquoise shell can suggest a box. A regular batch image needs manual review. Leave dark launches out.
 - Choose **deadhead** for Graves's visible, damageable skulls. Studio requires a matching serial, living state and enemy bullet health loss for the same skull. A verified repeated depth mask supplies the box. For a proposal, check the visible body and draw the box. A damage event by itself cannot establish the outline.
 - Keep a recording in one split. For loose screenshots, put each match in the correct train, val or test folder before opening it. Use a separate match for validation. The editor saves review progress next to the files. Keep them together in the same location.
-- Use **Export YOLO** to save confirmed images, labels and marked previews in a new folder. Use **Ultralytics ZIP** inside Annotate to package confirmed frames directly. In the Dataset tab the same button packages an already exported dataset, without pending edits.
+- Use **Export YOLO** to save confirmed images, labels and marked previews in a new folder. Use **Ultralytics ZIP** inside Annotate to package confirmed frames directly. Use **Detection ZIP** in Studio to package an already exported dataset.
 
 From the studio folder in PowerShell, use these commands with your own paths.
 
@@ -164,7 +153,7 @@ From the studio folder in PowerShell, use these commands with your own paths.
 
 For a mixed profile, use `"classes": ["walker", "soul_ready", "deadhead"]`. For the complete list use `["everything"]`. The CLI prints the command to continue in Annotate.
 
-Upload the ZIP in the Datasets section of Ultralytics Platform. Check the detection classes and image counts there before starting training. The root data.yaml references only clean images and their matching YOLO labels. The ZIP excludes previews, replay files, review notes and paths on your computer. The ZIP command and **Ultralytics ZIP** button work offline. Neither starts a cloud operation.
+For a manual transfer, upload the ZIP in the Datasets section of Ultralytics Platform. For direct transfer, use **Platform** in Annotate. Check the detection classes and image counts there before starting training. The root data.yaml references only clean images and their matching YOLO labels. The ZIP excludes previews, replay files, review notes and paths on your computer. The ZIP command and **Ultralytics ZIP** button work offline. Neither starts a cloud operation.
 
 To build the Rust editor, run `cargo build --manifest-path annotator/Cargo.toml --release --locked` from the project root. Copy annotator/target/release/replaylab-annotate.exe beside replaylab.exe. The editor and ZIP writer run independently of Python.
 
@@ -172,13 +161,13 @@ To build the Rust editor, run `cargo build --manifest-path annotator/Cargo.toml 
 
 Build the editor with `cargo build --manifest-path annotator/Cargo.toml --release --locked` from the checkout root. Put the resulting replaylab-annotate.exe beside the studio directory in a separate test installation. Keep your previous executables with their jobs.
 
-From the studio directory, `.\rust.cmd` accepts `entities`, `local`, `init`, `inspect`, `builds`, `classes`, `save-build`, `import`, `annotate` and `platform` with the original arguments. The commands run inside the Rust editor. Build identification and import use replaylab.exe beside the editor. The original launchers remain available.
+From the studio directory, `.\rust.cmd` accepts `entities`, `local`, `init`, `inspect`, `builds`, `classes`, `save-build`, `import`, `annotate` and `platform` with the original arguments. The commands run inside the Rust editor. Build identification and import use replaylab.exe beside the editor. The replaylab.cmd launcher uses the same Rust controller.
 
 Run `python studio/check_native.py annotator/target/release/replaylab-annotate.exe` from the checkout root for a synthetic comparison against the original CLI. The comparison uses Python only as a test driver.
 
 ### Run an offline Rust batch
 
-Use the same JSON profile with local match IDs or files and download set to false. The Rust controller runs the existing offline renderer executables. Those executables still require their original capture dependencies. Keep a job with the executable that produced its receipts.
+Use the same JSON profile with local match IDs or files and download set to false. The Rust controller starts the offline renderer and previews helper beside it. Keep a job with the executable that produced its receipts.
 
 ~~~powershell
 .\rust.cmd plan example.json

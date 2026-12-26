@@ -13,35 +13,84 @@ use std::{
 
 const MINT: Color32 = Color32::from_rgb(89, 225, 182);
 
-pub fn open(profile: Option<PathBuf>, dataset: Option<PathBuf>) -> Result<()> {
-    let mut app = Desktop::load(profile.as_deref())?;
-    if let Some(path) = dataset {
-        app.job = path;
+#[derive(clap::Args)]
+pub struct Launch {
+    #[arg(long)]
+    profile: Option<PathBuf>,
+    #[arg(long)]
+    dataset: Option<PathBuf>,
+    #[arg(long, num_args=3, value_names=["MATCH", "HERO", "TICK"], conflicts_with_all=["profile", "dataset"])]
+    view: Option<Vec<u32>>,
+    #[arg(long, requires = "view")]
+    hidden: bool,
+    #[arg(long, requires="view", value_parser=width)]
+    width: Option<u32>,
+}
+
+fn width(arg: &str) -> std::result::Result<u32, String> {
+    match arg {
+        "640" => Ok(640),
+        "1280" => Ok(1280),
+        _ => Err("Choose a width of 640 or 1280".into()),
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1220., 790.])
-            .with_min_inner_size([940., 620.]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "ReplayLab · Studio",
-        options,
-        Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            cc.egui_ctx.style_mut(|s| {
-                s.spacing.item_spacing = vec2(10., 8.);
-                s.spacing.button_padding = vec2(12., 7.);
-                s.visuals.selection.bg_fill = Color32::from_rgb(18, 96, 79);
-            });
-            Ok(Box::new(app))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+impl Launch {
+    fn configure(&self) -> Result<Desktop> {
+        let mut app = Desktop::load(self.profile.as_deref())?;
+        if let Some(path) = &self.dataset {
+            app.job = path.clone();
+        }
+        if let Some(view) = &self.view {
+            let [mid, hero, tick] = view.as_slice() else {
+                anyhow::bail!("Expected MATCH HERO TICK")
+            };
+            ensure!(
+                *mid > 0 && *hero > 0 && *tick >= 9,
+                "Invalid match, hero or tick"
+            );
+            app.player.mid = *mid;
+            app.player.hero = *hero;
+            app.player.tick = *tick;
+            app.player.width = self.width.unwrap_or(640);
+            app.player.hidden = self.hidden;
+            app.player.frames = 1;
+        }
+        Ok(app)
+    }
+
+    pub fn open(self) -> Result<()> {
+        let mut app = self.configure()?;
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1220., 790.])
+                .with_min_inner_size([940., 620.]),
+            ..Default::default()
+        };
+        eframe::run_native(
+            "ReplayLab · Studio",
+            options,
+            Box::new(move |cc| {
+                cc.egui_ctx.set_visuals(egui::Visuals::dark());
+                cc.egui_ctx.style_mut(|s| {
+                    s.spacing.item_spacing = vec2(10., 8.);
+                    s.spacing.button_padding = vec2(12., 7.);
+                    s.visuals.selection.bg_fill = Color32::from_rgb(18, 96, 79);
+                });
+                if self.view.is_some() {
+                    app.start_playback(&cc.egui_ctx)?;
+                }
+                Ok(Box::new(app))
+            }),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))
+    }
 }
 
 enum Finished {
     Plan,
+    Available(Vec<(u32, u64)>),
+    Fetched(Vec<Recording>),
     Job(PathBuf),
     Playback(Clip),
     Status(String),
@@ -50,6 +99,8 @@ struct Desktop {
     job: PathBuf,
     profile: Value,
     library: Vec<Recording>,
+    public: Vec<(u32, u64)>,
+    downloads: std::collections::BTreeSet<u32>,
     catalog: &'static [studio::Entity],
     selected: Vec<String>,
     search: String,
@@ -62,12 +113,26 @@ struct Desktop {
 struct Clip {
     _temp: tempfile::TempDir,
     request: Player,
+    selected: Vec<String>,
     index: u32,
     texture: Option<egui::TextureHandle>,
     next: Instant,
 }
 
 impl Clip {
+    fn image(&self) -> Result<PathBuf> {
+        let image = self.request.output.join(format!("{}.png", self.tick()));
+        let receipt = read(&image.with_extension("json"))?;
+        ensure!(
+            receipt["match"] == self.request.mid
+                && receipt["hero"] == self.request.hero
+                && receipt["tick"] == self.tick()
+                && receipt["render_classes"] == json!(self.selected)
+                && receipt["png"] == sha(&image)?,
+            "Changed preview or selection"
+        );
+        Ok(image)
+    }
     fn tick(&self) -> u32 {
         self.request.tick + self.index * self.request.step
     }
@@ -105,10 +170,7 @@ impl Clip {
             ));
         });
         if self.texture.is_none() {
-            let image = self.request.output.join(format!("{}.png", self.tick()));
-            let receipt = read(&image.with_extension("json"))?;
-            ensure!(receipt["png"] == sha(&image)?, "Changed preview");
-            let rgba = image::open(image)?.to_rgba8();
+            let rgba = image::open(self.image()?)?.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
             self.texture = Some(ui.ctx().load_texture(
                 "playback",
@@ -177,6 +239,8 @@ impl Desktop {
             job: PathBuf::new(),
             profile: p,
             library,
+            public: Vec::new(),
+            downloads: Default::default(),
             catalog: studio::entities(),
             selected: keys.requested,
             search: String::new(),
@@ -189,6 +253,7 @@ impl Desktop {
                 tick: 1920,
                 hero,
                 output: PathBuf::new(),
+                profile: None,
                 build: "installed".into(),
                 frames: 8,
                 step: 16,
@@ -223,6 +288,17 @@ impl Desktop {
         }
         self.generating = false;
         self.message = match self.running.take().unwrap().join() {
+            Ok(Ok(Finished::Available(matches))) => {
+                self.public = matches;
+                self.downloads
+                    .retain(|mid| self.public.iter().any(|(id, _)| id == mid));
+                format!("{} recent public matches", self.public.len())
+            }
+            Ok(Ok(Finished::Fetched(records))) => {
+                self.library = records;
+                self.downloads.clear();
+                "Downloads verified. Select recordings and their splits.".into()
+            }
             Ok(Ok(Finished::Job(path))) => format!("Ready to review  ·  {}", path.display()),
             Ok(Ok(Finished::Plan)) => {
                 "Camera planning complete. See the command output for counts.".into()
@@ -260,6 +336,58 @@ impl Desktop {
     }
     fn sources(&mut self, ui: &mut Ui) -> Result<()> {
         ui.heading("Recordings");
+        if ui.button("Browse public replays").clicked() {
+            self.launch(ui.ctx(), || {
+                crate::coverage::browse(30).map(Finished::Available)
+            });
+        }
+        if !self.public.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("recent-replays")
+                .max_height(163.)
+                .show(ui, |ui| {
+                    for (id, seconds) in &self.public {
+                        if self.library.iter().any(|r| r.match_id == *id) {
+                            self.downloads.remove(id);
+                            ui.weak(format!("{id}  ·  local"));
+                            continue;
+                        }
+                        let mut included = self.downloads.contains(id);
+                        if ui
+                            .checkbox(
+                                &mut included,
+                                format!("{id}  ·  {}m {:02}s", seconds / 60, seconds % 60),
+                            )
+                            .changed()
+                        {
+                            if included {
+                                self.downloads.insert(*id);
+                            } else {
+                                self.downloads.remove(id);
+                            }
+                        }
+                    }
+                });
+            let count = self.downloads.len();
+            if ui
+                .add_enabled(
+                    count > 0,
+                    egui::Button::new(format!("Download selected ({count})")),
+                )
+                .clicked()
+            {
+                let ids = self.downloads.iter().copied().collect::<Vec<_>>();
+                let build = self.profile["build"]
+                    .as_str()
+                    .context("Missing build")?
+                    .to_owned();
+                let budget = serde_json::from_value(self.profile["budget_gib"].clone())?;
+                self.launch(ui.ctx(), move || {
+                    studio::download(&ids, &build, budget).map(Finished::Fetched)
+                });
+            }
+            ui.separator();
+        }
         if ui.button("Refresh library").clicked() {
             self.library = local(&home()?)?;
         }
@@ -289,7 +417,7 @@ impl Desktop {
             });
         }
         if self.library.is_empty() {
-            ui.label("No local recordings. Import a verified .dem file with the Rust CLI.");
+            ui.label("Browse recent matches or import a verified .dem file.");
         }
         let mut matches: Vec<u32> = serde_json::from_value(self.profile["matches"].clone())?;
         let mut val: Vec<u32> = serde_json::from_value(self.profile["validation"].clone())?;
@@ -481,6 +609,29 @@ impl Desktop {
             },
         );
     }
+    fn start_playback(&mut self, ctx: &Context) -> Result<()> {
+        let selected = self.selected.clone();
+        ensure!(!selected.is_empty(), "Choose an entity for playback");
+        let mut request = self.player.clone();
+        request.build = self.profile["build"]
+            .as_str()
+            .context("Invalid build")?
+            .into();
+        self.launch(ctx, move || {
+            let tmp = tempfile::tempdir()?;
+            request.output = tmp.path().join("frames");
+            request.render_selected(Some(&selected))?;
+            Ok(Finished::Playback(Clip {
+                _temp: tmp,
+                request,
+                selected,
+                index: 0,
+                texture: None,
+                next: Instant::now(),
+            }))
+        });
+        Ok(())
+    }
     fn playback(&mut self, ui: &mut Ui) -> Result<()> {
         let ctx = ui.ctx().clone();
         ui.heading("Hero playback");
@@ -503,29 +654,22 @@ impl Desktop {
             ui.selectable_value(&mut player.width, 1280, "1280");
         });
         if ui.button("Render clip").clicked() {
-            let mut request = self.player.clone();
-            request.build = self.profile["build"]
-                .as_str()
-                .context("Invalid build")?
-                .into();
-            self.launch(&ctx, move || {
-                let tmp = tempfile::tempdir()?;
-                request.output = tmp.path().join("frames");
-                request.render()?;
-                Ok(Finished::Playback(Clip {
-                    _temp: tmp,
-                    request,
-                    index: 0,
-                    texture: None,
-                    next: Instant::now(),
-                }))
-            });
+            self.start_playback(&ctx)?;
+        }
+        if self.clip.as_ref().is_some_and(|clip| {
+            clip.selected != self.selected
+                || clip.request.hidden != self.player.hidden
+                || clip.request.build != self.profile["build"]
+        }) {
+            self.clip = None;
+            self.message = "Selection changed. Render the clip again.".into();
         }
         if let Some(clip) = &mut self.clip {
             clip.show(ui)?;
             if ui.button("Save clean frame and receipt").clicked()
                 && let Some(path) = FileDialog::new().pick_folder()
             {
+                clip.image()?;
                 let t = clip.tick();
                 for ext in ["png", "json"] {
                     ensure!(
@@ -721,17 +865,51 @@ impl eframe::App for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launch_view_preserves_match_hero_tick_order_and_requests_one_image() -> Result<()> {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Gui {
+            #[command(flatten)]
+            launch: Launch,
+        }
+        let parse = |s: &str| Gui::try_parse_from(s.split_ascii_whitespace());
+        let p = parse("gui --view 160831926 76 37120 --hidden --width 1280")?
+            .launch
+            .configure()?
+            .player;
+        assert_eq!(
+            (p.mid, p.hero, p.tick, p.frames, p.width, p.hidden),
+            (160831926, 76, 37120, 1, 1280, true)
+        );
+        assert!(parse("gui --view 160831926 76").is_err());
+        assert!(parse("gui --view 160831926 76 37120 --dataset old").is_err());
+        assert!(parse("gui --view 160831926 76 37120 --width 1920").is_err());
+        assert!(parse("gui --view 1 0 2")?.launch.configure().is_err());
+        Ok(())
+    }
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
     use std::collections::BTreeMap;
 
-    fn draw(app: &mut Desktop, ctx: &Context, events: Vec<Event>) -> BTreeMap<String, Pos2> {
+    fn draw_panel(
+        app: &mut Desktop,
+        ctx: &Context,
+        events: Vec<Event>,
+        sources: bool,
+    ) -> BTreeMap<String, Pos2> {
         let input = RawInput {
             events,
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 780.))),
             ..Default::default()
         };
         ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| app.classes(ui));
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if sources {
+                    app.sources(ui).unwrap()
+                } else {
+                    app.classes(ui)
+                }
+            });
         })
         .shapes
         .into_iter()
@@ -743,10 +921,18 @@ mod tests {
         })
         .collect()
     }
+    fn draw(app: &mut Desktop, ctx: &Context, events: Vec<Event>) -> BTreeMap<String, Pos2> {
+        draw_panel(app, ctx, events, false)
+    }
+
     fn click(app: &mut Desktop, ctx: &Context, label: &str) {
-        let pos = draw(app, ctx, vec![])[label];
+        click_panel(app, ctx, label, false);
+    }
+
+    fn click_panel(app: &mut Desktop, ctx: &Context, label: &str, sources: bool) {
+        let pos = draw_panel(app, ctx, vec![], sources)[label];
         for pressed in [true, false] {
-            draw(
+            draw_panel(
                 app,
                 ctx,
                 vec![
@@ -758,8 +944,66 @@ mod tests {
                         modifiers: Modifiers::default(),
                     },
                 ],
+                sources,
             );
         }
+    }
+
+    #[test]
+    fn changing_which_heroes_are_drawn_invalidates_the_visible_preview() -> Result<()> {
+        let mut app = Desktop::load(None)?;
+        app.selected = vec!["hero_6".into()];
+        let temp = tempfile::tempdir()?;
+        let mut request = app.player.clone();
+        request.output = temp.path().to_owned();
+        request.mid = 123;
+        app.player.mid = request.mid;
+        let file = request.output.join(format!("{}.png", request.tick));
+        image::RgbImage::new(640, 360).save(&file)?;
+        let mut saved = json!({"match":request.mid,"hero":request.hero,"tick":request.tick,
+            "render_classes":app.selected,"png":sha(&file)?});
+        save(&file.with_extension("json"), &saved)?;
+        let clip = Clip {
+            _temp: temp,
+            request,
+            selected: app.selected.clone(),
+            index: 0,
+            texture: None,
+            next: Instant::now(),
+        };
+        assert_eq!(clip.image()?, file);
+        saved["render_classes"] = json!(["hero_2"]);
+        fs::write(file.with_extension("json"), serde_json::to_vec(&saved)?)?;
+        assert!(clip.image().is_err());
+        app.clip = Some(clip);
+        app.selected = vec!["hero_2".into()];
+        let _ = Context::default().run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.playback(ui).unwrap());
+        });
+        assert!(app.clip.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn public_replays_cannot_queue_an_already_local_match() -> Result<()> {
+        let mut app = Desktop::load(None)?;
+        app.public = vec![(12, 722), (18, 660)];
+        app.library.clear();
+        let ctx = Context::default();
+        draw_panel(&mut app, &ctx, vec![], true);
+        click_panel(&mut app, &ctx, "Download selected (0)", true);
+        assert!(app.running.is_none());
+        click_panel(&mut app, &ctx, "12  ·  12m 02s", true);
+        assert_eq!(app.downloads.iter().copied().collect::<Vec<_>>(), [12]);
+        app.library.push(serde_json::from_value(
+            json!({"match_id":12,"client":6965,"bytes":42,"sha256":"a".repeat(64)}),
+        )?);
+        let labels = draw_panel(&mut app, &ctx, vec![], true);
+        assert!(app.downloads.is_empty());
+        assert!(labels.contains_key("12  ·  local"));
+        assert!(labels.contains_key("Download selected (0)"));
+        assert!(app.running.is_none());
+        Ok(())
     }
 
     #[test]
