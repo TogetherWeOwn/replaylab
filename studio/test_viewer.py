@@ -1,6 +1,7 @@
 """Client-independent checks of preview geometry, camera requests and the replay timeline."""
 
 import json
+import queue
 import tempfile
 import unittest
 from dataclasses import replace
@@ -11,6 +12,172 @@ from unittest.mock import patch
 import library as lib
 from overlay import category, identify, unit_token
 from player import View, move, track
+
+
+class PreviewTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import tkinter as tk
+        except ImportError:
+            self.skipTest("Tk is unavailable")
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(str(error))
+
+        def finish():
+            for callback in root.tk.splitlist(root.tk.call("after", "info")):
+                root.tk.call("after", "cancel", callback)
+            root.destroy()
+
+        self.addCleanup(finish)
+        root.withdraw()
+        from viewer import Replay
+
+        self.app = SimpleNamespace(
+            names={},
+            records={20: {"client": 123, "hero_ids": [15, 52]}},
+            build=tk.StringVar(root, "installed"),
+            running=False,
+            classes=lambda: ["hero_15"],
+            log=lambda *_: None,
+            note=lambda *_: None,
+        )
+        self.reader = SimpleNamespace(queue=queue.Queue(), replies=queue.Queue())
+        with patch("viewer.Reader", return_value=self.reader):
+            self.player = Replay(root, self.app)
+        self.player.select(20, 15, 99)
+        self.player.preload.set("3")
+        self.player.overlay.set(False)
+        self.image = tk.PhotoImage(master=root, width=8, height=8)
+
+    def reply(self, view, error=None):
+        self.image.put(f"#{view.tick:02x}0000", to=(0, 0, 8, 8))
+        png = self.image.tk.call(str(self.image), "data", "-format", "png")
+        obj = {"class": "hero_15", "id": view.tick, "bbox": [1, 1, 3, 3], "pixels": 4}
+        data = {
+            "tick": view.tick,
+            "camera": [0] * 7,
+            "objects": [obj] if view.boxes else None,
+            "client": 123,
+            "draw_seconds": 4,
+        }
+        self.reader.replies.put((view, None if error else (data, png), error))
+        self.player.process()
+
+    def test_cancel_drops_late_draw_and_reuses_measurement(self):
+        p = self.player
+        p.play_button.invoke()
+        view = self.reader.queue.get_nowait()
+        self.assertEqual(view, View(20, 99, 15, boxes=True))
+        p.play_button.invoke()
+        self.reply(view)
+        self.assertFalse(p.playing)
+        self.assertIsNone(p.shown)
+        p.play_button.invoke()
+        self.assertEqual(p.shown, view)
+        self.assertFalse(p.canvas.find_withtag("rect"))
+        p.overlay_check.invoke()
+        self.assertEqual(len(p.canvas.find_withtag("rect")), 1)
+        p.step.set("4")
+        self.assertFalse(p.playing)
+        self.assertTrue(self.reader.queue.empty())
+
+    def test_caption_never_hides_a_neighbor(self):
+        from display import caption_bounds
+
+        obj = (8, 36, 24, 55)
+        above = (0, 0, 75, 30)
+        below = (6, 60, 35, 90)
+        size = (64, 18)
+        canvas = (240, 100)
+        label = caption_bounds(obj, size, canvas, [obj, above])
+        self.assertGreater(label[1], obj[3])
+        self.assertGreaterEqual(label[0], 0)
+        self.assertIsNone(caption_bounds(obj, size, canvas, [obj, above, below]))
+
+    def test_click_small_target_inside_larger_one(self):
+        import tkinter as tk
+
+        p = self.player
+        self.app.names.update({"neutral_library_watcher": "Neutral Library Watcher"})
+        p.pack()
+        root = p.winfo_toplevel()
+        root.attributes("-alpha", 0.0)
+        root.deiconify()
+        root.update()
+        self.assertTrue(p.canvas.winfo_ismapped())
+        image = tk.PhotoImage(master=root, width=640, height=360)
+        p.canvas.raw = image
+        p.canvas.objects = [
+            {"id": 3, "class": "hero_15", "bbox": [100, 100, 230, 230], "pixels": 800},
+            {
+                "id": 3296,
+                "class": "neutral_library_watcher",
+                "bbox": [110, 110, 130, 130],
+                "pixels": 200,
+            },
+        ]
+        from viewer import objects_list
+
+        objects_list(p.items, self.app.names, p.canvas.objects)
+        p.canvas.refresh()
+        rect = p.canvas.find_withtag("rect")[1]
+        l, t, r, b = p.canvas.coords(rect)
+        p.canvas.event_generate("<Button-1>", x=int((l + r) / 2), y=int((t + b) / 2))
+        self.assertEqual(p.items.curselection(), (1,))
+        self.assertIn("Library Watcher", p.items.get(1))
+        self.assertEqual(float(p.canvas.itemcget(rect, "width")), 4)
+        p.canvas.event_generate("<Button-1>", x=2, y=2)
+        self.assertEqual(p.items.curselection(), ())
+
+    def test_hero_switch_reroutes_after_pending_draw(self):
+        p = self.player
+        p.play_button.invoke()
+        old = self.reader.queue.get_nowait()
+        p.hero.set(next(k for k, hero in p.heroes.items() if hero == 52))
+        p.change_hero()
+        self.reply(old)
+        other = self.reader.queue.get_nowait()
+        self.assertEqual(other, View(20, 99, 52, boxes=False))
+        self.assertIsNone(p.shown)
+        self.reply(other)
+        self.assertEqual(p.shown, other)
+        self.assertFalse(p.playing)
+
+    def test_failed_preload_holds_last_displayed_frame(self):
+        p = self.player
+        p.play_button.invoke()
+        self.reply(self.reader.queue.get_nowait())
+        p.after(10, p.quit)
+        p.mainloop()
+        view = self.reader.queue.get_nowait()
+        self.assertEqual(view, View(20, 107, 15, boxes=True))
+        self.reply(view, "Missing tick")
+        self.assertFalse(p.playing)
+        self.assertEqual(p.shown.tick, 99)
+        self.assertEqual(p.canvas.raw.get(0, 0), (99, 0, 0))
+        self.assertEqual([o["id"] for o in p.canvas.objects], [99])
+        self.assertIn("Missing tick", p.status.get())
+
+    def test_cached_playback_stops_at_end_with_matching_image_and_boxes(self):
+        p = self.player
+        p.overlay.set(True)
+        for tick in (99, 107):
+            p.tick.set(str(tick))
+            p.render.invoke()
+            self.reply(self.reader.queue.get_nowait())
+        p.scrub.configure(to=107)
+        p.tick.set("99")
+        p.play_button.invoke()
+        p.after(300, p.quit)
+        p.mainloop()
+        self.assertFalse(p.playing)
+        self.assertTrue(self.reader.queue.empty())
+        self.assertEqual(p.tick.get(), "107")
+        self.assertEqual(p.canvas.raw.get(0, 0), (107, 0, 0))
+        self.assertEqual([o["id"] for o in p.canvas.objects], [107])
+        self.assertEqual(len(p.canvas.find_withtag("rect")), 1)
 
 
 def actor(n, team=4, hero=None, token=None):

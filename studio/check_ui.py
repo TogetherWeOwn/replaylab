@@ -10,6 +10,19 @@ import library as lib
 from gui import Studio
 
 
+def check_captions(canvas):
+    protected = [canvas.coords(i) for i in canvas.find_withtag("rect")]
+    for label in canvas.find_withtag("name"):
+        if canvas.type(label) != "rectangle":
+            continue
+        x1, y1, x2, y2 = canvas.coords(label)
+        lib.require(
+            all(x2 <= x or y2 <= y or x1 >= r or y1 >= b for x, y, r, b in protected),
+            "A caption overlaps another label or a measured target",
+        )
+        protected.append((x1, y1, x2, y2))
+
+
 def trial(app, root, job, native, public):
     yield lambda: not app.running
     lib.require(not app.last_error, app.last_error)
@@ -51,6 +64,7 @@ def trial(app, root, job, native, public):
         lib.require(
             len(canvas.find_withtag("rect")) == len(rec["objects"]), "Overlay count"
         )
+        check_captions(canvas)
         app.review.toggle.invoke()
         lib.require(not canvas.find_withtag("rect"), "Overlay still visible")
         app.review.toggle.invoke()
@@ -89,6 +103,18 @@ def trial(app, root, job, native, public):
             player.status.get(),
         )
         lib.require(3296 in [o["id"] for o in player.canvas.objects], "Missing Watcher")
+        check_captions(player.canvas)
+        ix = next(i for i, o in enumerate(player.canvas.objects) if o["id"] == 3296)
+        rect = player.canvas.find_withtag("rect")[ix]
+        left, top, right, bottom = player.canvas.coords(rect)
+        player.canvas.event_generate(
+            "<Button-1>", x=round((left + right) / 2), y=round((top + bottom) / 2)
+        )
+        lib.require(
+            player.items.curselection() == (ix,) and "#3296" in app.msg.get(),
+            "Click did not identify the Library Watcher",
+        )
+        print("PASS Watcher details", app.msg.get(), flush=True)
         player.overlay_check.invoke()
         lib.require(not player.canvas.find_withtag("rect"), "Boxes not hidden")
         player.overlay_check.invoke()
@@ -98,16 +124,65 @@ def trial(app, root, job, native, public):
         )
         print("PASS Watcher overlay", player.status.get(), flush=True)
         player.overlay_check.invoke()
+        player.step.set("16")
+        player.preload.set("3")
+        played = []
+
+        def watch_frame(*_):
+            if player.preview and player.preview.started is not None:
+                data = player.packet[0]
+                selected = [o for o in data["objects"] if o["class"] in app.classes()]
+                played.append(
+                    (
+                        player.shown.tick,
+                        data["tick"],
+                        player.canvas.objects == selected,
+                        len(player.canvas.find_withtag("rect")),
+                        len(selected) if player.overlay.get() else 0,
+                        time.monotonic(),
+                    )
+                )
+
+        watch = player.tick.trace_add("write", watch_frame)
+        player.play_button.invoke()
+        yield lambda: played or not player.playing
+        lib.require(played and not player.busy, player.status.get())
+        first = player.packet
+        player.overlay_check.invoke()
+        lib.require(
+            player.packet is first
+            and len(player.canvas.find_withtag("rect")) == 4
+            and not player.busy,
+            "Toggling a preloaded frame changed the image or requested another draw",
+        )
+        yield lambda: not player.playing
+        player.tick.trace_remove("write", watch)
+        lib.require(
+            [row[0] for row in played] == [37120, 37136, 37152]
+            and all(
+                a == b and aligned and n == expected
+                for a, b, aligned, n, expected, _ in played
+            )
+            and not player.busy,
+            f"Preloaded playback mismatch {played} {player.status.get()}",
+        )
+        elapsed = played[-1][-1] - played[0][-1]
+        lib.require(
+            0.4 <= elapsed < 1, f"Expected 0.5 s of playback, got {elapsed:.3f} s"
+        )
+        print("PASS preloaded playback and boxes", played, flush=True)
+        player.preload.set("Off")
+        player.overlay_check.invoke()
         player.step.set("1")
         player.play_button.invoke()
         yield (
             lambda: (
-                player.shown.tick >= 37123 or (not player.playing and not player.busy)
+                player.shown.tick >= 37155 or (not player.playing and not player.busy)
             )
         )
         player.pause()
         yield lambda: not player.busy
-        lib.require(player.shown.tick >= 37123, player.status.get())
+        lib.require(player.shown.tick >= 37155, player.status.get())
         old = player.shown.tick
         player.jump(-1)
         yield lambda: not player.busy
