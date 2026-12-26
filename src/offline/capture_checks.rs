@@ -1,0 +1,147 @@
+use super::super::plan::Subject;
+use flate2::{Compression, write::ZlibEncoder};
+use serde_json::Value;
+use std::io::Write;
+
+fn verify_fixture(change: impl FnOnce(&mut Value, &mut Value)) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut job = request();
+    job.width = 640;
+    let subject = |entity| Subject {
+        entity,
+        serial: 7,
+        origin: [1., 2., 3.],
+        event: None,
+    };
+    let shot = Shot {
+        match_id: Some(1),
+        view: Some(36),
+        tick: 100,
+        engine_tick: 201,
+        pose: [10., 20., 30., 0., 0., 0.],
+        hero: subject(1),
+        unit: subject(2),
+        original: "e".repeat(64),
+        recording: "e".repeat(64),
+        version: 6965,
+        build: 27678042,
+    };
+    let profile: Value = serde_json::from_slice(files::PROFILES)?;
+    let installed = files::Installed {
+        game: job.request.game.clone(),
+        build: shot.build,
+        version: shot.version,
+        measurement: None,
+        extended: true,
+        hashes: Default::default(),
+        layout: serde_json::from_value(profile["variants"][0]["symbols"].clone())?,
+    };
+    let selection: Selection = serde_json::from_value(json!({
+        "classes":["trooper_medic_sapphire","trooper_ranged_sapphire"], "units":{"12":[3],"13":[3]}
+    }))?;
+    let mut pixels = vec![255; 640 * 360 * 4];
+    pixels[0..3].fill(0);
+    save_png(&root.join("frame.png"), 640, 360, &pixels)?;
+    let actors: Vec<_> = (1..=14)
+        .map(|id| {
+            let player = !matches!(id, 2 | 3);
+            json!({"entity":id,"serial":7,"team":3,"origin":[1.,2.,3.],
+            "kind":if player{"CCitadelPlayerPawn"}else{"CNPC_Trooper"},
+            "hero":player.then_some(id),"token":(!player).then_some(id+10),
+            "drawable":id<=3,"model":(id<=3).then_some("models/test.vmdl")})
+        })
+        .collect();
+    let depth = root.join("depth");
+    fs::create_dir(&depth)?;
+    let mut passes = vec![];
+    let mut original = vec![0u8; pixels.len()];
+    for (i, removed) in [
+        vec![],
+        vec![1, 2, 3],
+        vec![1, 3],
+        vec![2],
+        vec![2, 3],
+        vec![1],
+        vec![1, 2, 3],
+        vec![],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut raw = vec![0u8; pixels.len()];
+        for (actor, start, end) in [(2, 0, 400), (3, 400, 1200)] {
+            if !removed.contains(&actor) {
+                for p in raw[start * 4..end * 4].chunks_exact_mut(4) {
+                    p[0] = 1;
+                }
+            }
+        }
+        let hash = digest(&raw);
+        if i == 0 {
+            original.clone_from(&raw)
+        } else {
+            for (p, base) in raw.iter_mut().zip(&original) {
+                *p ^= *base
+            }
+        }
+        let path = depth.join(format!("{i}.z"));
+        let mut file = ZlibEncoder::new(File::create_new(&path)?, Compression::fast());
+        file.write_all(&raw)?;
+        file.finish()?;
+        passes.push(
+            json!({"step":72+8*i,"removed":removed,"z_sha256":sha(&path)?,"d24s8_sha256":hash}),
+        );
+    }
+    let mut proof = json!({"schema":8, "actors":actors,"passes":passes,
+        "color_patches":[],"selection":{"classes":selection.classes,"excluded":[1]},
+        "display":{"citadel_player_glow_disabled":true,"citadel_trooper_glow_disabled":true}});
+    let shown = |entity, kind: &str| {
+        json!({"entity":entity,"serial":7,"type":kind,
+        "packet_origin":[1.,2.,3.],"scene_origin":[1.,2.,3.]})
+    };
+    let camera = json!([10., 20., 30., 0., 0., 0., 90.]);
+    let mut row = json!({
+        "schema":1,"use":"review_only","source":shot,"pipeline":"Citadel","labels_produced":false,
+        "client_profile":digest(files::PROFILES),"render_profile":digest(files::CORE),
+        "index":{"groups":["start","dl_midtown"]},"endpoint_checks":262,
+        "frame":{"tick":100,"engine_tick":201,"entities":14,"observer_mode":4,
+             "identity_sha256":"a".repeat(64),"clocks":[201,201,201,201],"camera":camera,"session_camera":camera,
+             "subjects":[shown(1,"player"),shown(2,"npc_trooper")]},
+        "width":640,"height":360,"loaded_modules":{},"png_sha256":sha(&root.join("frame.png"))?,
+        "rgba_sha256":digest(&pixels)
+    });
+    change(&mut row, &mut proof);
+    let path = root.join("visibility.json");
+    save(&path, &proof)?;
+    row["visibility_sha256"] = json!(sha(&path)?);
+    save(&root.join("frame.json"), &row)?;
+    job.verify(root, &shot, &installed, Some(&selection))
+}
+#[test]
+fn two_troopers_and_a_hidden_player_are_valid() -> Result<()> {
+    verify_fixture(|_, _| {})
+}
+#[test]
+fn recorded_entities_must_fit_the_scene() {
+    for count in [0, 13, 16385] {
+        assert!(verify_fixture(|row, _| row["frame"]["entities"] = json!(count)).is_err());
+    }
+}
+#[test]
+fn a_public_camera_cannot_use_the_practice_map() {
+    assert!(verify_fixture(|row, _| row["index"]["groups"] = json!(["dl_midtown"])).is_err());
+}
+#[test]
+fn a_reused_subject_slot_cannot_supply_a_mask() {
+    assert!(verify_fixture(|_, proof| proof["actors"][1]["serial"] = json!(8)).is_err());
+}
+#[test]
+fn an_excluded_actor_cannot_supply_a_color_patch() {
+    assert!(
+        verify_fixture(
+            |_, proof| proof["color_patches"] = json!([{"entity":1,"pixels":16,"bbox":[1,1,5,5]}])
+        )
+        .is_err()
+    );
+}

@@ -152,6 +152,13 @@ impl CaptureJob {
         }
         Ok(())
     }
+    fn output_parent<'a>(&self, out: &'a Path) -> Result<&'a Path> {
+        ensure!(
+            !out.try_exists()? && !out.is_symlink(),
+            "Destination already exists"
+        );
+        out.parent().context("Invalid output folder")
+    }
     pub fn run(&self) -> Result<()> {
         self.validate()?;
         super::boundary::closed()?;
@@ -159,11 +166,7 @@ impl CaptureJob {
         let audit = req.rewrite.as_deref().map(document).transpose()?;
         let shots = req.shots(&req.game, audit.as_ref())?;
         let out = std::path::absolute(&self.output)?;
-        ensure!(
-            !out.try_exists()? && !out.is_symlink(),
-            "Destination already exists"
-        );
-        let parent = out.parent().context("Invalid output folder")?;
+        let parent = self.output_parent(&out)?;
         fs::create_dir_all(parent)?;
         let scratch = tempfile::Builder::new()
             .prefix("replay-")
@@ -501,6 +504,23 @@ mod tests {
             render_set: None,
         }
     }
+
+    #[test]
+    fn refuse_game_output_before_creating_a_parent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut job = request();
+        job.request.game = dir.path().join("game");
+        fs::create_dir(&job.request.game)?;
+        assert!(job.output_parent(&dir.path().join("safe/result")).is_ok());
+        assert!(
+            job.output_parent(&job.request.game.join("nested/result"))
+                .is_err()
+        );
+        assert!(!job.request.game.join("nested").exists());
+        Ok(())
+    }
+
+    include!("capture_checks.rs");
 
     #[test]
     fn selected_actors_require_measured_captures() -> Result<()> {
