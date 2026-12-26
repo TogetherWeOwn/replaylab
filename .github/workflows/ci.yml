@@ -1,0 +1,126 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+env:
+  RUST: 1.97.1
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      present: ${{ steps.look.outputs.present }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Main had only a README when this file was added. Anything beyond that has to pass every job below.
+      - id: look
+        run: |
+          if git ls-files | grep -qvxE '\.gitignore|README\.md|\.github/.*'; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::There is no source code yet, so nothing was built or tested."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  engine:
+    needs: source
+    if: needs.source.outputs.present == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST" --profile minimal --component clippy --no-self-update && rustup default "$RUST"
+      - run: cargo test --locked --release
+      - run: cargo test --locked --release --example replay_roundtrip
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: cargo build --locked --release
+      - name: Paired dataset tests with the built executable
+        env:
+          REPLAYLAB_BIN: ${{ github.workspace }}\target\release\replaylab.exe
+        run: python -B -m unittest -v paired_dataset_test
+
+  annotator:
+    needs: source
+    if: needs.source.outputs.present == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST" --profile minimal --component clippy --no-self-update && rustup default "$RUST"
+      - run: cargo test --manifest-path annotator/Cargo.toml --locked
+      - run: cargo clippy --manifest-path annotator/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Batch check with the built editor
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --manifest-path annotator/Cargo.toml --locked
+          python3 -B studio/check_batch.py "$CARGO_TARGET_DIR/debug/replaylab-annotate"
+
+  scripts:
+    needs: source
+    if: needs.source.outputs.present == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Native replay tests
+        if: ${{ !cancelled() }}
+        run: python -B -m unittest discover -s native_replay -p "test_*.py"
+      - name: Studio tests
+        if: ${{ !cancelled() }}
+        run: python -B -m unittest discover -s studio -p "test_*.py"
+      - name: Pilot study tests
+        if: ${{ !cancelled() }}
+        run: python -B -m unittest pilot_study_test
+      - name: Replay driver tests
+        if: ${{ !cancelled() }}
+        run: node --test driver/replay.test.mjs
+
+  # The one result that a branch rule or a review needs. A job that failed or was cancelled fails it.
+  ci-ok:
+    needs: [source, engine, annotator, scripts]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+          PRESENT: ${{ needs.source.outputs.present }}
+        run: |
+          echo "$RESULTS present=$PRESENT"
+          if [ "$PRESENT" = true ]; then
+            jq -e 'all(. == "success")' <<< "$RESULTS"
+          else
+            [ "$PRESENT" = false ] && jq -e '.[0] == "success" and all(.[1:][]; . == "skipped")' <<< "$RESULTS"
+          fi
