@@ -108,7 +108,25 @@ def renderer():
         view = folder / "view-000000"
         capture = view / "capture"
         png(capture / "frame.png", mid, 1280, 720)
-        save(capture / "frame.json", target)
+        unit = {"entity": 12, "serial": 7}
+        clocks = {"tick": 2100, "engine_tick": 2300}
+        save(
+            capture / "frame.json",
+            {
+                "source": clocks
+                | {
+                    "match": mid,
+                    "recording": digest,
+                    "original": digest,
+                    "view": 0,
+                    "unit": unit,
+                    "version": 6965,
+                    "build": 27678042,
+                },
+                "frame": clocks | {"subjects": [{}, unit]},
+                "png_sha256": sha(capture / "frame.png"),
+            },
+        )
         receipt = {
             "match_id": mid,
             "demo_sha256": digest,
@@ -324,6 +342,38 @@ def check():
         mixed = root / "mixed/for-review"
         assert dataset.verify(mixed)["boxes"] == {"hero_1": 3}
         assert read(mixed / "review-classes.json") == ["soul_ready", "hero_1"]
+        run("filter", mixed, root / "discarded", "hero_1", valid=False)
+        assert not (root / "discarded").exists()
+        run("platform", mixed, root / "unconfirmed.zip", valid=False)
+        assert not (root / "unconfirmed.zip").exists()
+        for path, field in [
+            (mixed / "events.json", "serial"),
+            (mixed / "events.json", "tick"),
+            (mixed.parent / "work/inputs.json", "recordings"),
+        ]:
+            original_bytes = path.read_bytes()
+            data = read(path)
+            if field == "recordings":
+                data[field]["10"] = "d" * 64
+            else:
+                data[0][field] += 1
+            save(path, data)
+            run("verify", mixed, valid=False)
+            run("run", profile, mixed.parent, valid=False)
+            try:
+                dataset.verify(mixed)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Python accepted changed event")
+            path.write_bytes(original_bytes)
+        run("verify", mixed)
+        demo = root / "library/10/10.dem"
+        prior = demo.read_bytes()
+        demo.write_bytes(b"synthetic replacement")
+        run("verify", mixed, valid=False)
+        demo.write_bytes(prior)
+        run("verify", mixed)
         run("run", profile, root / "orbs", valid=False)
         print(
             "Verified synthetic batches, exact filtering, holdouts, resume, reviews, previews and ZIP"

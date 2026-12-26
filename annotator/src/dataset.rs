@@ -115,7 +115,11 @@ impl<'a> Export<'a> {
             crate::events::proposal(&target, &mid.to_string(), &digest)?.key() == key,
             "Wrong event"
         );
-        self.events.push(json!({"id":id,"match":mid,"split":split,"class":key,"image":receipt["png_hash"],"receipt":digest}));
+        self.events.push(json!({
+            "id":id,"match":mid,"split":split,"class":key,"image":receipt["png_hash"],"receipt":digest,
+            "view":i,"recording":receipt["demo_sha256"],"tick":requested["tick"],"engine":requested["engine"],
+            "target":requested["target"],"serial":requested["serial"]
+        }));
         Ok(())
     }
     pub fn measured(
@@ -264,7 +268,10 @@ impl<'a> Export<'a> {
         if self.images.is_empty() && self.events.is_empty() {
             let path = out.join("held.jsonl");
             let mut file = tempfile::NamedTempFile::new_in(out)?;
-            std::io::copy(&mut fs::File::open(self.root.join("held.jsonl"))?, &mut file)?;
+            std::io::copy(
+                &mut fs::File::open(self.root.join("held.jsonl"))?,
+                &mut file,
+            )?;
             file.persist(&path)?;
             anyhow::bail!("No eligible frames. Inspect {}", path.display());
         }
@@ -384,6 +391,7 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
         let events = read(&root.join("events.json"))?;
         let entries = events.as_array().context("Missing events")?;
         ensure!(*n == entries.len(), "Proposal count changed");
+        let mut recordings = BTreeMap::new();
         for row in entries {
             let split = row["split"].as_str().context("Missing split")?;
             let mid = row["match"].as_u64().context("Missing match")?;
@@ -406,6 +414,21 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
                 &mid.to_string(),
                 row["receipt"].as_str().context("Missing receipt")?,
             )?;
+            let receipt = read(&path.with_extension("json"))?;
+            verify_recording(
+                &mut recordings,
+                mid,
+                receipt["demo_sha256"]
+                    .as_str()
+                    .context("Missing recording")?,
+            )?;
+            crate::events::verify_job(
+                root.parent().context("Missing Studio job")?,
+                root,
+                row,
+                &path,
+                kind.key(),
+            )?;
             ensure!(
                 row["class"] == kind.key() && row["image"] == sha(&path)?,
                 "Changed proposal"
@@ -417,9 +440,22 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
 
 pub fn filter(root: &Path, out: &Path, names: &[String], draw: bool) -> Result<()> {
     let report = verify(root, false)?;
+    let review = root.join("review-classes.json");
+    if review.try_exists()? {
+        let selection: Vec<String> = serde_json::from_value(read(&review)?)?;
+        let measured = crate::batch::selection(&selection)?.measured;
+        let discarded: Vec<_> = selection
+            .into_iter()
+            .filter(|k| !measured.contains(k))
+            .collect();
+        anyhow::bail!(
+            "Filtering would discard review classes {}. Finish review in Annotate",
+            discarded.join(", ")
+        );
+    }
     ensure!(
-        !root.join("review-classes.json").exists(),
-        "Finish manual review before filtering"
+        !root.join("events.json").try_exists()?,
+        "Unresolved event manifest. Open in Annotate"
     );
     let keys = crate::batch::selection(names)?;
     let available: Vec<String> = serde_json::from_value(read(&root.join("classes.json"))?)?;
