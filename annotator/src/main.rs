@@ -19,6 +19,7 @@ mod desktop;
 mod gui;
 mod ledger;
 mod library;
+mod mask_check;
 mod platform;
 mod platform_http;
 mod player;

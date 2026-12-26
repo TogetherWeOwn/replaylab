@@ -779,6 +779,18 @@ impl Desktop {
                     )))
                 });
             }
+            if ui.button("Check masks").clicked() {
+                ensure!(!self.job.as_os_str().is_empty(), "Choose a job");
+                let job = self.job.clone();
+                self.launch(&ctx, move || {
+                    crate::ledger::inspect(&job, false)?;
+                    let result = crate::mask_check::verify(&job, None)?;
+                    Ok(Finished::Status(format!(
+                        "{} masks checked  ·  {} measured boxes  ·  {} other frames",
+                        result["frames"], result["boxes"], result["other_frames"]
+                    )))
+                });
+            }
             if ui.button("Verify").clicked() {
                 ensure!(!self.job.as_os_str().is_empty(), "Choose a job");
                 let dir = self.job.clone();
