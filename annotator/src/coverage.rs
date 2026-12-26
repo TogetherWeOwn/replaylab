@@ -1034,11 +1034,13 @@ mod scheduler {
         requests: Vec<(u64, u32)>,
         pause: Option<PathBuf>,
         crash: bool,
+        fail_render: bool,
+        client_override: Option<u32>,
         approve: Option<PathBuf>,
     }
     impl Runtime for Fake {
         fn client(&self, _: &Path, _: &str) -> Result<u32> {
-            Ok(6965)
+            Ok(self.client_override.unwrap_or(6965))
         }
 
         fn time(&self) -> Result<u64> {
@@ -1104,6 +1106,7 @@ mod scheduler {
             let mid = config["matches"][0].as_u64().unwrap() as u32;
             let split = split(&config, false, mid)?;
             self.targets.push((mid, needs.clone()));
+            ensure!(!self.fail_render, "renderer failed");
             let manual = config["classes"].as_array().unwrap().len() > 1;
             let dir = wave.join(if manual { "for-review" } else { "dataset" });
             if dir.is_dir() {
@@ -1683,6 +1686,67 @@ mod scheduler {
         assert_eq!(result["downloads"], json!([10, 10]));
         assert_eq!(result["reason"], "exhausted");
         assert_eq!(fake.requests, [(0, 0), (5, 10)]);
+        Ok(())
+    }
+
+    #[test]
+    fn expansion_keeps_automatic_holdouts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let c = job(tmp.path())?;
+        let mut profile = read(&c.profile)?;
+        profile["matches"] = json!([18, 19, 10]);
+        ledger::replace(&c.profile, &profile)?;
+        let mut fake = Fake {
+            replies: [Reply::Ready(true), Reply::Ready(true), Reply::Ready(true)].into(),
+            ..Fake::default()
+        };
+        let state = c.run_with(tmp.path(), &mut fake)?;
+        assert_eq!(
+            state["splits"],
+            json!({"18":"val","19":"test","10":"train"})
+        );
+        profile["classes"] = json!(["hero_6", "hero_1"]);
+        ledger::replace(&c.profile, &profile)?;
+        let root = ledger::expand(&c.profile, &c.output)?;
+        assert_eq!(ledger::keys(&root)?, ["hero_1", "hero_6"]);
+        for (mid, split) in [(18, "val"), (19, "test"), (10, "train")] {
+            let path = format!("labels/{split}/m{mid}-t1-v0.txt");
+            assert_eq!(
+                fs::read(root.join(&path))?,
+                fs::read(c.output.join(format!("waves/{mid}/dataset")).join(path))?
+            );
+        }
+        profile["test"] = json!([18]);
+        ledger::replace(&c.profile, &profile)?;
+        assert!(ledger::expand(&c.profile, &c.output).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn capture_error_keeps_original_client() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = job(tmp.path())?;
+        c.discover = 0;
+        let mut fake = Fake {
+            fail_render: true,
+            replies: [Reply::Ready(true)].into(),
+            ..Fake::default()
+        };
+        fake.fetch(tmp.path(), "installed", 20, 48)?;
+        assert_eq!(
+            c.run_with(tmp.path(), &mut fake).unwrap_err().to_string(),
+            "renderer failed"
+        );
+        fake.fail_render = false;
+        fake.client_override = Some(6962);
+        assert!(
+            c.run_with(tmp.path(), &mut fake)
+                .unwrap_err()
+                .to_string()
+                .contains("original client")
+        );
+        fake.client_override = None;
+        assert_eq!(c.run_with(tmp.path(), &mut fake)?["done"], json!([20]));
         Ok(())
     }
 }

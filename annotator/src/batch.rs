@@ -925,3 +925,54 @@ fn selection_and_spacing() -> Result<()> {
     assert!(choose(&views, &job, 1, &all.measured, ranked, &Deficits::new()).is_err());
     Ok(())
 }
+
+#[test]
+fn same_tick_can_cover_two_missing_classes() -> Result<()> {
+    let mut job: Job = serde_json::from_value(studio::defaults(&[1]))?;
+    job.max_views = 2;
+    let keys = ["trooper_melee_amber", "hero_1", "neutral_bookmoth"].map(String::from);
+    let views: Vec<View> = serde_json::from_value(json!([
+        {"tick":3000,"zone":0,"class":keys[0],"rays":[12,12]},
+        {"tick":4000,"zone":1,"class":keys[1],"rays":[12,12]},
+        {"tick":4000,"zone":2,"class":keys[2],"rays":[12,12]}
+    ]))?;
+    let needs = Deficits::from([(keys[1].clone(), 2), (keys[2].clone(), 1)]);
+    assert_eq!(
+        choose(&views, &job, 1, &keys, BTreeSet::new(), &needs)?,
+        [1, 2]
+    );
+    assert_eq!(
+        choose(&views, &job, 1, &keys, BTreeSet::new(), &Deficits::new())?,
+        [0, 1]
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_wave_can_change_storage_limits_only() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let out = tmp.path().join("wave");
+    fs::create_dir(&out)?;
+    let mut config = studio::defaults(&[20]);
+    config["classes"] = json!(["hero_1"]);
+    let file = out.join("job.json");
+    save(&file, &config)?;
+    let profile = tmp.path().join("profile.json");
+    config["budget_gib"] = json!(70);
+    config["reserve_gib"] = json!(3);
+    save(&profile, &config)?;
+    fs::create_dir_all(out.join("work"))?;
+    save(&out.join("work/render-classes.json"), &json!(["hero_6"]))?;
+    let err = execute(&profile, Some(&out), true).unwrap_err();
+    assert!(err.to_string().contains("render-classes.json"), "{err}");
+    assert_eq!(read(&file)?, config);
+    config["start"] = json!(123);
+    crate::ledger::replace(&profile, &config)?;
+    assert!(
+        execute(&profile, Some(&out), true)
+            .unwrap_err()
+            .to_string()
+            .contains("job.json")
+    );
+    Ok(())
+}
