@@ -552,6 +552,28 @@ def check():
         assert read(checkpoint)["done"] == [10, 20]
         assert "22" not in read(checkpoint)["pending"]
         assert not json.loads(run("coverage", recovery))["review_required"]
+        multi = root / "two-failures"
+        resume[2] = multi
+        checkpoint = multi / "collection.json"
+        save(profile, read(profile) | {"matches": [10]})
+        resume[-1] = "1"
+        run(*resume)
+        resume[-1] = "2"
+        save(profile, read(profile) | {"matches": [10, 20]})
+        (root / "interrupt").touch()
+        run(*resume, valid=False)
+        (root / "interrupt").unlink()
+        assert read(checkpoint)["pending"] == {"20": "capture"}
+        save(profile, read(profile) | {"matches": [10, 22, 20]})
+        run(*resume, valid=False)
+        failed = read(checkpoint)
+        assert failed["pending"] == {"20": "capture", "22": "capture"}
+        assert failed["capture_error"]["match"] == 22
+        assert "wrong version" in failed["capture_error"]["message"]
+        save(profile, read(profile) | {"matches": [10, 20]})
+        run(*resume)
+        assert read(checkpoint)["done"] == [10, 20]
+        assert read(checkpoint)["pending"] == {}
         save(profile, job)
         collection = root / "collect"
         goals = ["--positives", "1", "--instances", "2"]
