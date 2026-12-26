@@ -223,11 +223,8 @@ impl Project {
             let rows = audit
                 .lines()
                 .map(serde_json::from_str)
-                .collect::<serde_json::Result<Vec<Value>>>()?;
-            let splits = rows
-                .iter()
-                .filter_map(|row| row["split"].as_str())
-                .collect();
+                .collect::<serde_json::Result<Vec<AuditRow>>>()?;
+            let splits = rows.iter().map(|row| row.split.as_str()).collect();
             check_yaml(&p.root, &names, &splits)?;
             for key in &names {
                 if !p.classes.iter().any(|c| c.key == *key) {
@@ -256,8 +253,8 @@ impl Project {
                 ensure!(count == p.selected.len(), "Duplicate selection");
             }
             for row in rows {
-                let split = row["split"].as_str().context("Missing split")?;
-                let id = row["id"].as_str().context("Missing id")?;
+                let split = row.split.as_str();
+                let id = row.id.as_str();
                 ensure!(
                     split_ok(split)
                         && !id.is_empty()
@@ -271,12 +268,12 @@ impl Project {
                 let txt = fs::read_to_string(label)?;
                 let digest = hash(&fs::read(&path)?);
                 ensure!(
-                    row["image"] == digest && row["labels"] == hash(txt.as_bytes()),
+                    row.image == digest && row.labels == hash(txt.as_bytes()),
                     "Changed pair {id}"
                 );
                 let (w, h) = image::image_dimensions(&path)?;
                 let mut boxes = vec![];
-                check_audit(&row, &txt, &names)?;
+                row.check_classes(&txt, &names)?;
                 for l in txt.lines() {
                     let item = preview::Label::parse(l, names.len())?;
                     boxes.push(Label {
@@ -288,21 +285,7 @@ impl Project {
                         ),
                     })
                 }
-                let group = row["match"]
-                    .as_u64()
-                    .map(|m| m.to_string())
-                    .or_else(|| row["group"].as_str().map(String::from))
-                    .context("Missing match")?;
-                let replay = events::Replay {
-                    match_id: serde_json::from_value(row["match"].clone())?,
-                    demo_sha256: serde_json::from_value(row["recording"].clone())?,
-                };
-                if let Some(claim) = row["group"].as_str() {
-                    ensure!(
-                        !claim.is_empty() && claim == group,
-                        "Conflicting replay group"
-                    );
-                }
+                let (replay, group) = row.identity()?;
                 p.frames.push(Frame {
                     replay,
                     path,
@@ -311,9 +294,7 @@ impl Project {
                     confirmed: false,
                     group,
                     hash: digest,
-                    evidence: row["mask"]
-                        .as_str()
-                        .map(|mask| Evidence::Measured { mask: mask.into() }),
+                    evidence: row.mask.map(|mask| Evidence::Measured { mask }),
                 });
             }
             if p.root.join("events.json").is_file() {
@@ -403,8 +384,6 @@ impl Project {
     }
 
     fn provenance(&self, source: Option<&Project>) -> Result<Vec<(events::Replay, String)>> {
-        let mut recordings = BTreeMap::new();
-        let mut matches = BTreeMap::new();
         let mut result = Vec::new();
         let originals = source
             .into_iter()
@@ -429,39 +408,18 @@ impl Project {
                 }
             }
 
-            if let Ok(id) = group.parse() {
-                replay.merge(events::Replay {
-                    match_id: Some(id),
-                    demo_sha256: None,
-                })?;
-            }
             replay.merge(events::metadata(&f.path, &f.hash)?.0)?;
-            if let (Some(id), Some(demo)) = (replay.match_id, &replay.demo_sha256) {
-                ensure!(
-                    recordings
-                        .insert(demo.clone(), id)
-                        .is_none_or(|old| old == id)
-                        && matches
-                            .insert(id, demo.clone())
-                            .is_none_or(|old| old == *demo),
-                    "Conflicting replay identity"
-                );
+            if source.is_none()
+                && self.source_classes.is_none()
+                && group.len() == 64
+                && group.bytes().all(|b| b.is_ascii_hexdigit())
+                && (replay.match_id.is_some() || replay.demo_sha256.is_some())
+            {
+                group = &f.hash;
             }
             result.push((replay, group.clone()));
         }
-        for (replay, group) in &mut result {
-            if let Some(id) = replay.match_id.or_else(|| {
-                replay
-                    .demo_sha256
-                    .as_ref()
-                    .and_then(|d| recordings.get(d).copied())
-            }) {
-                replay.match_id = Some(id);
-                *group = id.to_string();
-            } else if let Some(demo) = &replay.demo_sha256 {
-                *group = format!("demo-{demo}");
-            }
-        }
+        resolve_replays(&mut result)?;
         Ok(result)
     }
 
@@ -650,21 +608,107 @@ pub fn check_yaml(root: &Path, keys: &[String], splits: &BTreeSet<&str>) -> Resu
     Ok(())
 }
 
-fn check_audit(row: &Value, txt: &str, names: &[String]) -> Result<()> {
-    for (field, key) in [("objects", "class"), ("boxes", "key")] {
-        if let Some(items) = row.get(field) {
-            let items = items.as_array().context("Invalid audit annotations")?;
-            ensure!(
-                items.len() == txt.lines().count(),
-                "Audit label count differs"
-            );
-            for (item, line) in items.iter().zip(txt.lines()) {
-                let label = preview::Label::parse(line, names.len())?;
+#[derive(Deserialize)]
+pub struct AuditRow {
+    pub id: String,
+    pub split: String,
+    pub image: String,
+    pub labels: String,
+    mask: Option<String>,
+    r#match: Option<u64>,
+    group: Option<String>,
+    recording: Option<String>,
+    #[serde(default, deserialize_with = "annotations")]
+    objects: Option<Vec<Value>>,
+    #[serde(default, deserialize_with = "annotations")]
+    boxes: Option<Vec<Value>>,
+}
+
+fn annotations<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Vec<Value>>, D::Error> {
+    Vec::deserialize(input).map(Some)
+}
+
+impl AuditRow {
+    pub fn identity(&self) -> Result<(events::Replay, String)> {
+        let replay = events::Replay {
+            match_id: self.r#match,
+            demo_sha256: self.recording.clone(),
+        };
+        let group = match self.r#match {
+            Some(id) => {
+                let group = id.to_string();
                 ensure!(
-                    item[key] == names[label.cls],
-                    "Audit class differs from label"
+                    self.group.as_ref().is_none_or(|s| s == &group),
+                    "Conflicting replay group"
                 );
+                group
             }
+            None => self
+                .group
+                .clone()
+                .filter(|s| !s.is_empty())
+                .context("Missing replay group")?,
+        };
+        Ok((replay, group))
+    }
+
+    pub fn check_classes(&self, txt: &str, names: &[String]) -> Result<()> {
+        for (items, key) in [(&self.objects, "class"), (&self.boxes, "key")] {
+            if let Some(items) = items {
+                ensure!(
+                    items.len() == txt.lines().count(),
+                    "Audit label count differs"
+                );
+                for (item, line) in items.iter().zip(txt.lines()) {
+                    let label = preview::Label::parse(line, names.len())?;
+                    ensure!(
+                        item[key] == names[label.cls],
+                        "Audit class differs from label"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn resolve_replays(identities: &mut [(events::Replay, String)]) -> Result<()> {
+    let mut groups = BTreeMap::<String, events::Replay>::new();
+    for (replay, group) in identities.iter() {
+        let claims = groups.entry(group.clone()).or_default();
+        claims.merge(events::Replay {
+            match_id: group.parse().ok(),
+            demo_sha256: group.strip_prefix("demo-").map(String::from),
+        })?;
+        claims.merge(replay.clone())?;
+    }
+    let mut recordings = BTreeMap::new();
+    let mut matches = BTreeMap::new();
+    for replay in groups.values() {
+        if let (Some(id), Some(demo)) = (replay.match_id, &replay.demo_sha256) {
+            ensure!(
+                recordings
+                    .insert(demo.clone(), id)
+                    .is_none_or(|old| old == id)
+                    && matches
+                        .insert(id, demo.clone())
+                        .is_none_or(|old| old == *demo),
+                "Conflicting replay identity"
+            );
+        }
+    }
+    for (replay, group) in identities {
+        *replay = groups[group].clone();
+        if let Some(id) = replay.match_id.or_else(|| {
+            replay
+                .demo_sha256
+                .as_ref()
+                .and_then(|d| recordings.get(d).copied())
+        }) {
+            replay.match_id = Some(id);
+            *group = id.to_string();
+        } else if let Some(demo) = &replay.demo_sha256 {
+            *group = format!("demo-{demo}");
         }
     }
     Ok(())
@@ -845,6 +889,32 @@ mod tests {
         let mut custom = Project::open(root)?;
         custom.set_split("test");
         assert_eq!(custom.frames[1].split, "val");
+        Ok(())
+    }
+
+    #[test]
+    fn old_manifest_hash_does_not_override_distinct_captures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        capture_pair(root, ["orb-shots.json"; 2], [1, 2])?;
+        let mut rows = vec![];
+        for split in ["train", "val"] {
+            let file = root.join(split).join("orb-shots.json");
+            let entries: Vec<Value> = serde_json::from_slice(&fs::read(file)?)?;
+            rows.push(entries[1].clone());
+        }
+        let manifest = serde_json::to_vec(&rows)?;
+        for split in ["train", "val"] {
+            fs::write(root.join(split).join("orb-shots.json"), &manifest)?;
+        }
+        let mut saved = serde_json::to_value(Project::open(root)?)?;
+        for frame in saved["frames"].as_array_mut().unwrap() {
+            frame.as_object_mut().unwrap().remove("replay");
+            frame["group"] = json!(hash(&manifest));
+            frame["confirmed"] = json!(true);
+        }
+        fs::write(root.join(STATE), saved.to_string())?;
+        assert_eq!(Project::open(root)?.export(&root.join("out"))?, 2);
         Ok(())
     }
 
