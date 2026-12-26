@@ -265,6 +265,12 @@ except the large objectives, including shrines. **Small + souls** also selects
 the open-shell reward. A shot at an orb claims a reward. The gun damage marker
 requires evidence of damage.
 
+**Exclude large** removes each large objective's roles, alternate unit
+definitions, replay type and recorded states from the current selection.
+For example, excluding Walkers also removes weak Walker definitions.
+Ordinary troopers and shielded turret summons stay selected. The CLI
+lists the same keys in `large` and marks them in state searches.
+
 ~~~powershell
 .\rust.cmd states --search "Soul orb"
 .\rust.cmd states --search "Skull state"
