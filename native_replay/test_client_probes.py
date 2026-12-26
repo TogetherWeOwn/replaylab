@@ -38,6 +38,24 @@ class Groups(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertFalse(rear_camp(*args))
 
+    def test_leech_needs_the_recorded_class_and_label(self):
+        self.assertEqual(
+            actor_kind("CNPC_NurseLeech@@", b"npc_nurse_leech"),
+            "CNPC_NurseLeech",
+        )
+        for name, label in [
+            ("CNPC_NurseLeech@@", b""),
+            ("CNPC_NurseLeech@@", b"npc_familiar_helper"),
+            ("CNPC_FamiliarHelper@@", b"npc_nurse_leech"),
+            ("CNPC_Unknown@@", b"npc_nurse_leech"),
+            ("C_Prop@@", b"npc_nurse_leech"),
+            ("C_NPC_Trooper@@", b"npc_nurse_leech"),
+            ("C_NPC_NurseLeech@@", b""),
+            ("C_NPC_FamiliarHelper@@", b"npc_other"),
+        ]:
+            with self.subTest(name=name, label=label), self.assertRaises(ValueError):
+                actor_kind(name, label)
+
     def test_inventory_accepts_the_recorded_familiar_class_and_label_together(self):
         self.assertEqual(
             actor_kind("CNPC_FamiliarHelper@@", b"npc_familiar_helper"),

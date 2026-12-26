@@ -38,19 +38,25 @@ class Instance:
     drawable: bool
 
 
+SUMMONS = {
+    "CNPC_FamiliarHelper@@": b"npc_familiar_helper",
+    "CNPC_NurseLeech@@": b"npc_nurse_leech",
+}
+
+
 def actor_kind(name, label):
     player = name == "C_CitadelPlayerPawn@@"
     require(player == (label == b"player"), "Changed player class")
     if player:
         return "CCitadelPlayerPawn"
-    helper = name == "CNPC_FamiliarHelper@@"
-    require(
-        helper == (label == b"npc_familiar_helper"), "Changed Familiar Helper identity"
-    )
-    if helper:
-        return "CNPC_FamiliarHelper"
+    if name in SUMMONS:
+        require(label == SUMMONS[name], "Changed summon label for " + name)
+        return name[:-2]
+    require(label not in SUMMONS.values(), "Changed summon class")
     if name.startswith("C_NPC_") and name.endswith("@@"):
-        return name[0] + name[2:-2]
+        canonical = name[0] + name[2:]
+        require(canonical not in SUMMONS, "Changed summon class")
+        return canonical[:-2]
     require(
         not name.startswith("CNPC_") and not label.startswith(b"npc_"),
         "Unrecognized NPC class",
