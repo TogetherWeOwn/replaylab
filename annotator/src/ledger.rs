@@ -1,6 +1,7 @@
 //! Dataset IDs are an ordered prefix. Publish complete revisions before switching the pointer.
 use crate::{batch, data, dataset, library::*};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,10 +26,91 @@ pub fn append(keys: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
     let mut seen: BTreeSet<_> = keys.iter().cloned().collect();
     keys.extend(more.into_iter().filter(|k| seen.insert(k.clone())));
 }
-pub fn write(root: &Path, keys: &[String], review: bool) -> Result<()> {
+
+pub fn reservations(current: &[String], state: &Value) -> Result<Vec<String>> {
+    let Some(value) = state.get("class_ids") else {
+        return Ok(current.to_owned());
+    };
+    let saved: Vec<String> = serde_json::from_value(value.clone())?;
+    ensure!(
+        (saved.starts_with(current) || current.starts_with(&saved))
+            && saved.iter().all(|key| data::valid(key))
+            && saved.iter().collect::<BTreeSet<_>>().len() == saved.len(),
+        "Reserved class IDs conflict with the published map"
+    );
+    if let Some(extra) = saved.get(current.len()..)
+        && !extra.is_empty()
+    {
+        ensure!(
+            batch::selection(extra)?.requested == extra,
+            "Invalid reserved class IDs"
+        );
+    }
+    Ok(if saved.len() > current.len() {
+        saved
+    } else {
+        current.to_owned()
+    })
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Capture {
+    source: Value,
+    size: u32,
+    filtered: bool,
+    requires_report: bool,
+}
+
+impl Capture {
+    pub fn from_report(report: &Value) -> Result<Self> {
+        let size = serde_json::from_value(report["size"].clone())?;
+        ensure!(
+            matches!(size, 320 | 640 | 1280) && !report["source"].is_null(),
+            "Missing capture build or image size"
+        );
+        Ok(Self {
+            source: report["source"].clone(),
+            size,
+            requires_report: true,
+            filtered: report["render_classes"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty()),
+        })
+    }
+
+    pub fn reviewed(report: &Value) -> Result<Self> {
+        Ok(Self {
+            requires_report: false,
+            ..Self::from_report(report)?
+        })
+    }
+
+    fn load(root: &Path) -> Result<Option<Self>> {
+        let map = root.join("id-map.json");
+        let saved: Option<Self> = if map.try_exists()? {
+            serde_json::from_value(read(&map)?["capture"].clone())?
+        } else {
+            None
+        };
+        let file = root.join("report.json");
+        if !file.try_exists()? {
+            return Ok(saved);
+        }
+        let mut info = Self::from_report(&read(&file)?)?;
+        if let Some(known) = saved {
+            ensure!(
+                known.source == info.source && known.size == info.size,
+                "Capture report changed"
+            );
+            info.filtered &= known.filtered;
+        }
+        Ok(Some(info))
+    }
+}
+
+pub fn write(root: &Path, keys: &[String], review: bool, capture: Option<Capture>) -> Result<()> {
     save(
         &root.join("id-map.json"),
-        &json!({"version":1,"keys":keys,"audit":sha(&root.join("audit.jsonl"))?,"review_required":review}),
+        &json!({"version":1,"keys":keys,"audit":sha(&root.join("audit.jsonl"))?,"review_required":review,"capture":capture}),
     )
 }
 pub fn check(root: &Path, keys: &[String]) -> Result<bool> {
@@ -49,6 +131,12 @@ pub fn check(root: &Path, keys: &[String]) -> Result<bool> {
         );
     }
     let map = read(&file)?;
+    if let Some(expected) = map["capture"]["requires_report"].as_bool() {
+        ensure!(
+            root.join("report.json").try_exists()? == expected,
+            "Missing or unexpected capture report"
+        );
+    }
     ensure!(
         map["version"] == 1
             && map["keys"] == json!(keys)
@@ -101,10 +189,56 @@ fn verify(root: &Path) -> Result<Vec<String>> {
     Ok(keys)
 }
 
-fn copy(src: &Path, dst: &Path) -> Result<()> {
+pub fn inspect(job: &Path, draw: bool) -> Result<Value> {
+    let root = data::dataset(job);
+    let mut result = if root.join("report.json").try_exists()? {
+        dataset::verify(&root, draw)?
+    } else {
+        ensure!(
+            root.join("id-map.json").is_file(),
+            "No confirmed export in this folder"
+        );
+        let keys = verify(&root)?;
+        let mut images = BTreeMap::<String, usize>::new();
+        let mut boxes = BTreeMap::<String, usize>::new();
+        let mut seen = BTreeSet::new();
+        for line in fs::read_to_string(root.join("audit.jsonl"))?.lines() {
+            let row: data::AuditRow = serde_json::from_str(line)?;
+            ensure!(seen.insert(row.id.to_ascii_lowercase()), "Duplicate frame");
+            let text =
+                fs::read_to_string(root.join(format!("labels/{}/{}.txt", row.split, row.id)))?;
+            let marks = text
+                .lines()
+                .map(|line| crate::preview::Label::parse(line, keys.len()))
+                .collect::<Result<Vec<_>>>()?;
+            for label in &marks {
+                *boxes.entry(keys[label.cls].clone()).or_default() += 1;
+            }
+            if draw {
+                dataset::draw_preview(&root, &row.split, &row.id, &marks, &keys)?;
+            }
+            *images.entry(row.split).or_default() += 1;
+        }
+        ensure!(!seen.is_empty(), "No confirmed frames");
+        dataset::check_pair_inventory(&root, seen.len())?;
+        json!({"images":images,"boxes":boxes,"review_required":check(&root,&keys)?})
+    };
+    if crate::coverage::has_pending(job)? {
+        result["review_required"] = json!(true);
+    }
+    Ok(result)
+}
+
+fn carry_png(src: &Path, dst: &Path, frozen: bool) -> Result<()> {
     fs::create_dir_all(dst.parent().context("Missing destination")?)?;
     ensure!(!dst.exists(), "Duplicate frame in wave");
-    fs::copy(src, dst)?;
+    ensure!(
+        src.symlink_metadata()?.file_type().is_file(),
+        "Expected an ordinary PNG"
+    );
+    if !frozen || fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst)?;
+    }
     Ok(())
 }
 
@@ -112,10 +246,16 @@ pub fn expand(profile: &Path, job: &Path) -> Result<PathBuf> {
     let raw = read(profile)?;
     let names: Vec<String> = serde_json::from_value(raw["classes"].clone())?;
     let selected = batch::selection(&names)?.requested;
+    let _capture = batch::lock(&job.join("collection"))?;
     let _lock = batch::lock(job)?;
     let dir = data::dataset(job);
     let current = verify(&dir)?;
-    let mut keys = current.clone();
+    let checkpoint = job.join("collection.json");
+    let mut keys = if checkpoint.try_exists()? {
+        reservations(&current, &read(&checkpoint)?)?
+    } else {
+        current.clone()
+    };
     append(&mut keys, selected.clone());
     if let Some(matches) = raw["matches"].as_array() {
         for line in fs::read_to_string(dir.join("audit.jsonl"))?.lines() {
@@ -171,7 +311,8 @@ fn publish(
 ) -> Result<PathBuf> {
     let roots = previous.into_iter().chain(wave).collect::<Vec<_>>();
     let first = roots[0];
-    let mut report = if first.join("report.json").is_file() {
+    let mut capture = Capture::load(first)?;
+    let mut report = if roots.iter().all(|r| r.join("report.json").is_file()) {
         Some(read(&first.join("report.json"))?)
     } else {
         None
@@ -187,20 +328,27 @@ fn publish(
     let out = tmp.path();
     let mut audit = fs::File::create_new(out.join("audit.jsonl"))?;
     let mut held = fs::File::create_new(out.join("held.jsonl"))?;
+    let all: BTreeSet<_> = keys.iter().collect();
+    let by_name: BTreeMap<_, _> = keys.iter().enumerate().map(|(i, k)| (k, i)).collect();
     for root in roots {
         let old = self::keys(root)?;
+        let frozen = previous == Some(root)
+            && root.parent() == Some(versions.as_path())
+            && root.join("revision.json").is_file();
         needs_review |= check(root, &old)?;
-        if let Some(r) = &report {
-            let info = read(&root.join("report.json"))?;
-            ensure!(
-                info["source"] == r["source"] && info["size"] == r["size"],
-                "Mixed game builds or sizes"
-            );
-            if old != keys && !info["render_classes"].is_array() {
-                needs_review = true;
+        let origin = Capture::load(root)?;
+        let expands = !all.is_subset(&old.iter().collect());
+        needs_review |= expands && !origin.as_ref().is_some_and(|c| c.filtered);
+        match (&mut capture, origin) {
+            (Some(known), Some(info)) => {
+                ensure!(
+                    info.source == known.source && info.size == known.size,
+                    "Mixed game builds or sizes"
+                );
+                known.filtered &= info.filtered;
             }
-        } else if old != keys {
-            needs_review = true;
+            (None, None) => {}
+            _ => anyhow::bail!("Cannot verify recording build and size for this combination"),
         }
         let holds = root.join("held.jsonl");
         if holds.is_file() {
@@ -236,10 +384,7 @@ fn publish(
                 let key = old
                     .get(entry[..pos].parse::<usize>()?)
                     .context("Unknown class ID")?;
-                let n = keys
-                    .iter()
-                    .position(|k| k == key)
-                    .context("Would discard an existing ID")?;
+                let n = by_name.get(key).context("Would discard an existing ID")?;
                 encoded.push_str(&format!("{n}{}", &entry[pos..]));
             }
             row["labels"] = json!(data::hash(encoded.as_bytes()));
@@ -248,12 +393,12 @@ fn publish(
                 ensure!(prior == identity, "Existing frame changed");
                 continue;
             }
-            copy(&root.join(&image), &out.join(&image))?;
+            carry_png(&root.join(&image), &out.join(&image), frozen)?;
             fs::create_dir_all(out.join(&label).parent().unwrap())?;
             fs::write(out.join(label), encoded)?;
             let preview = PathBuf::from(format!("previews/{split}-{id}.png"));
             if root.join(&preview).is_file() {
-                copy(&root.join(&preview), &out.join(preview))?;
+                carry_png(&root.join(&preview), &out.join(preview), frozen)?;
             }
             *images.entry(split).or_default() += 1;
             for obj in row["objects"].as_array().into_iter().flatten() {
@@ -282,7 +427,10 @@ fn publish(
         data::yaml(keys, &splits)
     };
     fs::write(out.join("data.yaml"), yaml)?;
-    write(out, keys, needs_review)?;
+    if let Some(info) = &mut capture {
+        info.requires_report = report.is_some();
+    }
+    write(out, keys, needs_review, capture)?;
     let revision = sha(&out.join("id-map.json"))?;
     save(&out.join("revision.json"), &json!(revision))?;
     verify(out)?;

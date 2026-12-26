@@ -1,4 +1,4 @@
-use crate::data::{Label, Project};
+use crate::data::{Decision, Frame, Label, Project};
 use anyhow::{Result, ensure};
 use eframe::egui::{
     self, Color32, Context, Key, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle,
@@ -144,7 +144,24 @@ impl eframe::App for App {
 
 impl Editor {
     fn open(path: &Path) -> Result<Self> {
-        let project = Project::open(path)?;
+        let mut current = None;
+        for folder in crate::coverage::review_folders(path)? {
+            let mut review = Project::open(&folder)?;
+            if let Some(index) = review.frames.iter().position(Frame::pending) {
+                if !review.frames[review.current].pending() {
+                    review.current = index;
+                }
+                current = Some(review);
+                break;
+            }
+        }
+        let project = match current {
+            Some(project) => project,
+            None if crate::coverage::has_pending(path)? => {
+                anyhow::bail!("Resume collection to apply saved reviews")
+            }
+            None => Project::open(path)?,
+        };
         ensure!(project.current < project.frames.len(), "No image available");
         Ok(Self {
             active: project.selected.get("soul_ready").cloned(),
@@ -244,7 +261,7 @@ impl Editor {
     }
 
     fn changed(&mut self) {
-        self.project.frames[self.project.current].confirmed = false;
+        self.project.frames[self.project.current].decide(Decision::Pending);
         self.dirty = true;
     }
 
@@ -361,7 +378,7 @@ impl Editor {
             .show(ctx, |ui| self.entities(ui, message));
         if old != self.project.selected {
             for frame in &mut self.project.frames {
-                frame.confirmed = false;
+                frame.decide(Decision::Pending);
             }
             self.focused = None;
             self.view.start = None;
@@ -403,14 +420,13 @@ impl Editor {
         let p = &mut self.project;
         let f = &p.frames[p.current];
         let split = f.split.clone();
-        let confirmed = f.confirmed;
         ui.heading("Frame review");
         ui.colored_label(
-            if confirmed { MINT } else { GOLD },
-            if confirmed {
-                "Confirmed"
-            } else {
-                "Excluded until confirmed"
+            if f.confirmed { MINT } else { GOLD },
+            match f.decision() {
+                Decision::Confirmed => "Confirmed",
+                Decision::Pending => "Awaiting review",
+                Decision::Excluded => "Excluded from the dataset",
             },
         );
         let locked = p.split_locked();
@@ -478,13 +494,13 @@ impl Editor {
             )
             .clicked()
         {
-            f.confirmed = true;
+            f.decide(Decision::Confirmed);
             self.dirty = true;
             self.goto((i + 1).min(self.project.frames.len() - 1));
             return;
         }
         if ui.button("Exclude and next").clicked() {
-            f.confirmed = false;
+            f.decide(Decision::Excluded);
             self.dirty = true;
             self.goto((i + 1).min(self.project.frames.len() - 1));
             return;

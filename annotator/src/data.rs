@@ -30,6 +30,8 @@ pub struct Frame {
     pub path: PathBuf,
     pub boxes: Vec<Label>,
     pub confirmed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    excluded: bool,
     pub split: String,
     group: String,
     hash: String,
@@ -145,6 +147,7 @@ fn scan(root: &Path, frames: &mut Vec<Frame>, depth: usize) -> Result<()> {
                 replay: events::Replay::default(),
                 split,
                 confirmed: false,
+                excluded: false,
                 boxes: vec![],
             });
         }
@@ -167,7 +170,33 @@ pub fn dataset(root: &Path) -> PathBuf {
         root.to_owned()
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Decision {
+    Pending,
+    Confirmed,
+    Excluded,
+}
+
 impl Frame {
+    pub(crate) fn decision(&self) -> Decision {
+        if self.excluded {
+            Decision::Excluded
+        } else if self.confirmed {
+            Decision::Confirmed
+        } else {
+            Decision::Pending
+        }
+    }
+
+    pub(crate) fn decide(&mut self, decision: Decision) {
+        self.confirmed = decision == Decision::Confirmed;
+        self.excluded = decision == Decision::Excluded;
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.decision() == Decision::Pending
+    }
+
     pub(crate) fn group_id(&self) -> &str {
         &self.group
     }
@@ -197,6 +226,7 @@ impl Project {
                 "Invalid saved ID map"
             );
             for f in &p.frames {
+                ensure!(!(f.confirmed && f.excluded), "Conflicting frame decisions");
                 let (w, h) = image::image_dimensions(&f.path)?;
                 for item in &f.boxes {
                     let [l, t, r, b] = item.bbox;
@@ -223,7 +253,7 @@ impl Project {
                     // Older states did not bind confirmations to boxes or the active selection.
                     for frame in &mut p.frames {
                         if matches!(frame.evidence, Some(Evidence::Manual { .. })) {
-                            frame.confirmed = false;
+                            frame.decide(Decision::Pending);
                         }
                     }
                 }
@@ -339,6 +369,7 @@ impl Project {
                     boxes,
                     split: split.into(),
                     confirmed: false,
+                    excluded: false,
                     group,
                     hash: digest,
                     evidence: row.mask.map(|mask| Evidence::Measured { mask }),
@@ -420,6 +451,7 @@ impl Project {
                         group,
                         split: split.into(),
                         confirmed: measurement.is_some(),
+                        excluded: false,
                         boxes: measurement
                             .into_iter()
                             .map(|bbox| Label {
@@ -669,24 +701,47 @@ impl Project {
                     original_xywh: None,
                     source: "suggested".into(),
                 });
-                f.confirmed = false;
+                f.decide(Decision::Pending);
             }
         }
         Ok(f.boxes.len() - n)
     }
     pub fn export(&self, out: &Path) -> Result<usize> {
-        self.export_with_masks(out, &BTreeMap::new())
+        self.export_with_masks(out, &BTreeMap::new(), false)
     }
 
     /// Keep automatic rows in their original audit format. An imported mask is
     /// never a human review, and a saved edit must never be auto-confirmed.
-    pub fn collect_wave(root: &Path, out: &Path) -> Result<bool> {
+    pub fn collect_wave(root: &Path, out: &Path) -> Result<Decision> {
         crate::dataset::verify(root, false)?;
         let mut p = Self::open(root)?;
+        let selection: Vec<String> =
+            serde_json::from_slice(&fs::read(root.join("review-classes.json"))?)?;
+        ensure!(
+            p.selected == selection.iter().cloned().collect()
+                && p.selected.len() == selection.len(),
+            "Review must complete the original recording selection"
+        );
+        let report = crate::library::read(&root.join("report.json"))?;
+        if let Some(classes) = report.get("render_classes") {
+            ensure!(*classes == json!(selection), "Changed render selection");
+        }
+        let job = root
+            .parent()
+            .context("Missing recording job")?
+            .join("job.json");
+        if job.try_exists()? {
+            let names: Vec<String> =
+                serde_json::from_value(crate::library::read(&job)?["classes"].clone())?;
+            ensure!(
+                crate::batch::selection(&names)?.requested == selection,
+                "Changed review selection"
+            );
+        }
         let mut masks = BTreeMap::new();
         if !root.join(STATE).try_exists()? {
             if p.selected.iter().any(|k| crate::targets::manual(k)) {
-                return Ok(false);
+                return Ok(Decision::Pending);
             }
             for line in fs::read_to_string(root.join("audit.jsonl"))?.lines() {
                 let row: Value = serde_json::from_str(line)?;
@@ -709,17 +764,25 @@ impl Project {
             }
             for frame in &mut p.frames {
                 if masks.contains_key(&frame.path) {
-                    frame.confirmed = true;
+                    frame.decide(Decision::Confirmed);
                 }
             }
         }
-        if p.frames.iter().any(|f| !f.confirmed) {
-            return Ok(false);
+        if p.frames.iter().any(Frame::pending) {
+            return Ok(Decision::Pending);
         }
-        p.export_with_masks(out, &masks)?;
-        Ok(true)
+        if !p.frames.iter().any(|f| f.confirmed) {
+            return Ok(Decision::Excluded);
+        }
+        p.export_with_masks(out, &masks, true)?;
+        Ok(Decision::Confirmed)
     }
-    fn export_with_masks(&self, out: &Path, masks: &BTreeMap<PathBuf, Value>) -> Result<usize> {
+    fn export_with_masks(
+        &self,
+        out: &Path,
+        masks: &BTreeMap<PathBuf, Value>,
+        wave: bool,
+    ) -> Result<usize> {
         ensure!(!out.exists(), "Choose a new export folder");
         let keys = self.export_ids()?;
         ensure!(!self.selected.is_empty(), "Select at least one class");
@@ -805,6 +868,11 @@ impl Project {
                     .and_then(|s| s.to_str())
                     .context("Missing measured event ID")?
                     .to_owned()
+            } else if wave {
+                format!(
+                    "m{}-review-{i:06}",
+                    replay.match_id.context("Missing reviewed recording ID")?
+                )
             } else {
                 format!("review-{i:06}")
             };
@@ -898,7 +966,14 @@ impl Project {
         ensure!(!seen.is_empty(), "Confirm frames before export");
         fs::write(dest.join("classes.json"), serde_json::to_vec_pretty(&keys)?)?;
         fs::write(dest.join("data.yaml"), yaml(&keys, &splits))?;
-        crate::ledger::write(dest, &keys, false)?;
+        let capture = if wave {
+            Some(crate::ledger::Capture::reviewed(&crate::library::read(
+                &self.root.join("report.json"),
+            )?)?)
+        } else {
+            None
+        };
+        crate::ledger::write(dest, &keys, false, capture)?;
         fs::rename(dest, out)?;
         Ok(seen.len())
     }

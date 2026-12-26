@@ -69,6 +69,10 @@ fn validate(folder: &Path, mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> R
     let mut counts = [0; 3];
     let mut annotations = 0;
     let mut labeled = 0;
+    ensure!(
+        !crate::coverage::has_pending(folder)?,
+        "Finish pending recording reviews and resume collection before packaging"
+    );
     let root = data::dataset(folder).canonicalize()?;
     ensure!(
         !root.join("review-classes.json").try_exists()?

@@ -66,6 +66,10 @@ enum Action {
         goals: crate::coverage::Goals,
     },
     Collect(crate::coverage::Collect),
+    /// List the recording folders waiting for review, in match order.
+    Reviews {
+        folder: PathBuf,
+    },
     Player(crate::player::Player),
     Gui {
         #[arg(long)]
@@ -110,6 +114,24 @@ enum Action {
     Init {
         profile: PathBuf,
         matches: Vec<u32>,
+        /// Start with a preset from the states command.
+        #[arg(long, conflicts_with = "classes")]
+        preset: Option<String>,
+        /// Select exact class or state keys.
+        #[arg(long, value_delimiter = ',')]
+        classes: Vec<String>,
+        /// Omit specific keys from the starting selection.
+        #[arg(long, value_delimiter = ',')]
+        exclude: Vec<String>,
+        /// Permit public replay downloads in collect. Does not fetch anything during init.
+        #[arg(long)]
+        download: bool,
+        /// Maximum stored replay library size. Does not include generated training frames.
+        #[arg(long, default_value_t=48, value_parser=clap::value_parser!(u32).range(1..))]
+        budget_gib: u32,
+        /// Free space to keep on the output and library drives.
+        #[arg(long, default_value_t=5, value_parser=clap::value_parser!(u32).range(1..))]
+        reserve_gib: u32,
     },
     Annotate {
         folder: Option<PathBuf>,
@@ -370,6 +392,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&crate::coverage::report(&folder, None, &goals)?)?
         ),
+        Action::Reviews { folder } => println!(
+            "{}",
+            serde_json::to_string_pretty(&crate::coverage::review_folders(&folder)?)?
+        ),
         Action::Collect(action) => {
             let state = action.run()?;
             println!("{}", serde_json::to_string_pretty(&state)?);
@@ -401,13 +427,16 @@ pub fn run(args: &[OsString]) -> Result<()> {
             output,
             names,
             no_previews,
-        } => crate::dataset::filter(&data::dataset(&source), &output, &names, !no_previews)?,
-        Action::Verify { dataset } => println!(
-            "{}",
-            crate::dataset::verify(&data::dataset(&dataset), false)?
-        ),
+        } => {
+            ensure!(
+                !crate::coverage::has_pending(&source)?,
+                "Finish pending recording reviews before filtering"
+            );
+            crate::dataset::filter(&data::dataset(&source), &output, &names, !no_previews)?;
+        }
+        Action::Verify { dataset } => println!("{}", crate::ledger::inspect(&dataset, false)?),
         Action::Previews { dataset } => {
-            crate::dataset::verify(&data::dataset(&dataset), true)?;
+            crate::ledger::inspect(&dataset, true)?;
         }
         Action::Local => {
             for r in local(&home()?)? {
@@ -445,7 +474,38 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 );
             }
         }
-        Action::Init { profile, matches } => save(&profile, &defaults(&matches))?,
+        Action::Init {
+            profile,
+            matches,
+            preset,
+            classes,
+            exclude,
+            download,
+            budget_gib,
+            reserve_gib,
+        } => {
+            let mut value = defaults(&matches);
+            if preset.is_some() || !classes.is_empty() || !exclude.is_empty() {
+                let mut keys = match preset {
+                    Some(name) => crate::targets::preset(&name)?,
+                    None if classes.is_empty() => crate::batch::selection(&["*".into()])?.requested,
+                    None => crate::batch::selection(&classes)?.requested,
+                };
+                for key in exclude {
+                    let index = keys
+                        .iter()
+                        .position(|k| k == &key)
+                        .with_context(|| format!("Cannot exclude an unselected class {key}"))?;
+                    keys.remove(index);
+                }
+                ensure!(!keys.is_empty(), "Select at least one class");
+                value["classes"] = json!(keys);
+            }
+            value["download"] = json!(download);
+            value["budget_gib"] = json!(budget_gib);
+            value["reserve_gib"] = json!(reserve_gib);
+            save(&profile, &value)?;
+        }
         Action::Annotate { folder } => gui::gui(folder)?,
         Action::Platform { folder, zip } => println!(
             "Packaged {} images for Ultralytics Platform.",
@@ -478,5 +538,66 @@ pub fn run(args: &[OsString]) -> Result<()> {
             import(&home()?, &build, &items, budget_gib)?
         ),
     }
+    Ok(())
+}
+
+#[test]
+fn init_offline_profile_and_explicit_public_collection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let profile = dir.path().join("small.json");
+    let args = [
+        "init".into(),
+        profile.clone().into_os_string(),
+        "--preset".into(),
+        "shootable-small-with-souls".into(),
+        "--download".into(),
+        "--exclude".into(),
+        "hero_6".into(),
+    ];
+    run(&args)?;
+    assert!(run(&args).is_err());
+    let saved = read(&profile)?;
+    assert_eq!(saved["download"], true);
+    let keys: Vec<String> = serde_json::from_value(saved["classes"].clone())?;
+    assert!(
+        !keys
+            .iter()
+            .any(|key| key == "hero_6" || crate::targets::large(key))
+    );
+    assert!(keys.iter().any(|key| key == "soul_ready"));
+    assert!(keys.iter().any(|key| key == "deadhead"));
+    assert!(
+        keys.iter()
+            .any(|key| key == "net_ccitadel_priest_slidetrap")
+    );
+    let cmd = [
+        "studio",
+        "collect",
+        "small.json",
+        "job",
+        "--continuous",
+        "--until-covered",
+        "--discover",
+        "20",
+    ];
+    assert!(Cli::try_parse_from(cmd).is_ok());
+    for name in ["--max-pages", "--max-downloads"] {
+        assert!(Cli::try_parse_from(cmd.into_iter().chain([name, "10"])).is_err());
+    }
+    let file = dir.path().join("local.json");
+    run(&[
+        "init".into(),
+        file.clone().into_os_string(),
+        "160831735".into(),
+        "--classes".into(),
+        "trooper_medic_sapphire,trooper_ranged_sapphire".into(),
+    ])?;
+    let local = read(&file)?;
+    assert_eq!(local["download"], false);
+    assert_eq!(local["matches"], json!([160831735]));
+    assert_eq!(
+        local["classes"],
+        json!(["trooper_medic_sapphire", "trooper_ranged_sapphire"])
+    );
     Ok(())
 }

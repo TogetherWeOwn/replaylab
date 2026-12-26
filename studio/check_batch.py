@@ -768,6 +768,13 @@ def check():
         run("collect", profile, unconfirmed, "--continuous", valid=False)
         hold = read(unconfirmed / "collection.json")
         assert hold["reason"] == "review" and hold["done"] == []
+        assert hold["pending"] == {"10": "confirm in Annotate", "20": "confirm in Annotate"}
+        queue = json.loads(run("reviews", unconfirmed))
+        assert [Path(path).parent.name for path in queue] == ["10", "20"]
+        run("collect", profile, unconfirmed, "--continuous", valid=False)
+        assert json.loads(run("reviews", unconfirmed)) == queue
+        run("platform", unconfirmed, root / "pending.zip", valid=False)
+        assert not (root / "pending.zip").exists()
         assert json.loads(run("coverage", unconfirmed))["review_required"]
         assert not (unconfirmed / "active.json").exists()
         small = json.loads(run("states", "--preset", "shootable-small"))["classes"]

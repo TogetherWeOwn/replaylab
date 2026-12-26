@@ -321,9 +321,35 @@ Remove-Item "$dest\pause.request"
 
 Continuous mode exits nonzero when review is needed, a limit is reached or the queue runs out before both goals are met. The small offline example will usually exhaust its limit. Check the saved reason. A pause exits normally. Increase the absolute limits to grant more work. Match attempts that yielded no eligible frames still use a slot. Newly assigned continuous matches ending in 8 go to validation and those ending in 9 go to test, with other IDs used for training. Explicit validation and test assignments take priority. Existing wave assignments stay fixed.
 
-Discovery requires a profile with `download` enabled, a positive `--max-downloads` and `--discover N` between 1 and 100. Each refresh takes up to N previously unseen IDs from the latest feed. Two consecutive empty refreshes end the run. `--max-pages` defaults to eight continuous discovery attempts per job. Throttled requests consume attempts. `--interval-seconds` defaults to ten. The native fetcher also enforces its own retry deadline and library budget. Interrupted downloads stay charged. Verified recordings already present in the library can resume without another download. Unavailable IDs retain their reason and are skipped unless the recording later appears locally.
+Discovery requires a profile with `download` enabled and a `--discover` value from 1 to 100. Each refresh takes up to that many unseen IDs from the latest feed. For a bounded run, specify a positive `--max-downloads`. Two consecutive empty refreshes end a bounded run. The default `--max-pages` allows eight continuous discovery attempts per job. Throttled requests and interrupted downloads count as attempts. The default request interval is ten seconds. Verified local recordings can resume without another download. An unavailable ID retains its reason and becomes eligible if its recording later appears locally.
 
-The Small + souls preset adds only `soul_ready` to Small only. A shell needs original mask proof or a manual decision. A wave with any unresolved proposals waits for Annotate before publication. Keep the wave folders with the collection so measured event exports can be verified again.
+To keep requesting new public matches, use a fresh work folder and run the first two commands once. The Small + souls preset adds the open shell to the small gun targets. Use `shootable-small` for gun damage only. To omit Abrams too, append `--exclude hero_6` to `init`. Inspect the saved class keys before starting.
+
+~~~powershell
+New-Item -ItemType Directory -Path .\Collection
+.\rust.cmd init .\Collection\small.json --preset shootable-small-with-souls --download --budget-gib 48 --reserve-gib 5
+(Get-Content .\Collection\small.json -Raw | ConvertFrom-Json).classes
+$job = '.\Collection\dataset'
+$collect = @('collect', '.\Collection\small.json', $job, '--continuous', '--discover', '20', '--until-covered', '--positives', '1500', '--instances', '10000')
+.\rust.cmd @collect
+~~~
+
+`--until-covered` removes the page and download caps. After two empty refreshes the collector waits five minutes before checking again. Replay storage, disk reserve and an optional `--max-matches` still apply. The library needs 2.25 GiB of staging room within its budget. Output frames take additional space. Increase the storage budget in the profile to continue after reaching it. Keep the same job path. A class that never appears or needs a human decision can keep this running indefinitely. Use `pause.request` to stop between matches.
+
+In another PowerShell window in the same folder, check the queue and review the next unfinished recording.
+
+~~~powershell
+$job = '.\Collection\dataset'
+.\rust.cmd coverage $job
+.\rust.cmd reviews $job
+.\rust.cmd annotate $job
+~~~
+
+Confirm a frame only after checking every selected visible object. Use **Exclude and next** for an unusable image. Use **Confirm empty and next** only for a valid background image. Continuous collection can work on other recordings while a review is open. It picks up saved decisions between matches and during cooldowns. After it exits, rerun `.\rust.cmd @collect` in the first window to apply them. Unfinished recordings contribute zero examples and block Platform export. Keep the wave folders with the collection for verification.
+
+The class map reserves IDs even while the first recording is awaiting review. When increasing the selection, pause collection, create another profile with the same capture settings and use the same job path. After the first published revision you can preview the expanded map with `.\rust.cmd expand .\Collection\more.json $job`. This appends new IDs and leaves older label files untouched. Run `collect` with that profile to gather examples for the new classes. The original selection stays attached to recordings awaiting review.
+
+ReplayLab stores a separate copy of the label files for each published revision. Unchanged PNGs in the revisions folder can share disk space through hard links. Treat those revisions as read-only. Export to a new folder for editing. Images in the source and review folders stay independent.
 
 ## Optional Platform panel on Windows
 

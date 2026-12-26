@@ -35,6 +35,9 @@ pub struct Collect {
     /// Wait through cooldowns and poll for new IDs until a budget or goal is reached.
     #[arg(long)]
     pub continuous: bool,
+    /// Keep looking for new public replays, even after empty pages. The disk limits still apply.
+    #[arg(long, requires = "continuous", conflicts_with_all = ["max_pages", "max_downloads"])]
+    pub until_covered: bool,
     /// Maximum continuous discovery requests per collection, including throttled responses.
     #[arg(long, default_value_t = 8)]
     pub max_pages: usize,
@@ -47,6 +50,77 @@ fn similar(a: &[u8], b: &[u8]) -> bool {
         .sum::<usize>()
         <= a.len() * 3
 }
+fn collection_state(folder: &Path) -> Result<Option<Value>> {
+    let file = folder.join("collection.json");
+    if file.try_exists()? {
+        return read(&file).map(Some);
+    }
+    if !folder.join("revision.json").try_exists()? {
+        return Ok(None);
+    }
+    let path = folder.canonicalize()?;
+    if let Some(versions) = path.parent().filter(|v| v.ends_with("revisions"))
+        && let Some(job) = versions.parent()
+        && ledger::active(job).as_ref() == Some(&path)
+        && job.join("collection.json").try_exists()?
+    {
+        return read(&job.join("collection.json")).map(Some);
+    }
+    Ok(None)
+}
+
+pub fn has_pending(folder: &Path) -> Result<bool> {
+    match collection_state(folder)? {
+        Some(state) => review_pending(&state),
+        None => Ok(false),
+    }
+}
+
+pub fn review_folders(job: &Path) -> Result<Vec<PathBuf>> {
+    let file = job.join("collection.json");
+    if !file.try_exists()? {
+        return Ok(vec![]);
+    }
+    let ids = pending_ids(&read(&file)?)?;
+    ids.into_iter().map(|mid| review_folder(job, mid)).collect()
+}
+
+fn pending_ids(state: &Value) -> Result<BTreeSet<u32>> {
+    let mut ids = BTreeSet::new();
+    for (key, reason) in state["pending"]
+        .as_object()
+        .context("Missing pending queue")?
+    {
+        if reason == "confirm in Annotate" {
+            let mid = key.parse::<u32>()?;
+            ensure!(
+                mid > 0 && mid.to_string() == *key,
+                "Invalid pending recording ID"
+            );
+            ids.insert(mid);
+        }
+    }
+    Ok(ids)
+}
+
+fn review_folder(job: &Path, mid: u32) -> Result<PathBuf> {
+    let dir = job.join("waves").join(mid.to_string()).join("for-review");
+    ensure!(
+        dir.join("review-classes.json").is_file(),
+        "Missing pending recording {mid}"
+    );
+    Ok(dir)
+}
+
+fn review_pending(state: &Value) -> Result<bool> {
+    Ok(state["pending"]
+        .as_object()
+        .context("Missing pending queue")?
+        .values()
+        .any(|v| v == "confirm in Annotate" || v == "capture")
+        || state["reason"] == "manual classes require review")
+}
+
 pub fn report(job: &Path, selection: Option<&[String]>, goals: &Goals) -> Result<Value> {
     ensure!(
         goals.positives > 0 && goals.instances > 0,
@@ -56,14 +130,10 @@ pub fn report(job: &Path, selection: Option<&[String]>, goals: &Goals) -> Result
     let found = root.join("classes.json").try_exists()?;
     // The standalone coverage command also reports holds outside the last
     // published revision. The scheduler must be able to reopen those waves.
-    let pending = if selection.is_none() && job.join("collection.json").try_exists()? {
-        let state = read(&job.join("collection.json"))?;
-        let review = state["pending"]
-            .as_object()
-            .context("Missing pending queue")?
-            .values()
-            .any(|v| v == "confirm in Annotate")
-            || state["reason"] == "manual classes require review";
+    let pending = if selection.is_none()
+        && let Some(state) = collection_state(job)?
+    {
+        let review = review_pending(&state)?;
         Some((
             review,
             state["coverage"]["classes"]
@@ -108,7 +178,7 @@ pub fn report(job: &Path, selection: Option<&[String]>, goals: &Goals) -> Result
             let dest = tmp.path().join("accepted");
             project.export(&dest)?;
             let mut stats = report(&dest, selection, goals)?;
-            if project.frames.iter().any(|f| !f.confirmed) {
+            if project.frames.iter().any(data::Frame::pending) {
                 stats["review_required"] = json!(true);
                 stats["complete"] = json!(false);
             }
@@ -408,6 +478,12 @@ impl Collect {
         let mut ids: Vec<u32> = serde_json::from_value(config["matches"].clone())?;
         let mut library = local(home)?;
         let remote = config["download"] == true;
+        if self.until_covered {
+            ensure!(
+                self.continuous && remote && self.discover > 0,
+                "--until-covered needs --continuous, --discover and a profile with download enabled"
+            );
+        }
         let build = config["build"]
             .as_str()
             .context("Missing build")?
@@ -440,6 +516,9 @@ impl Collect {
         } else {
             json!({"config":fixed,"done":[],"downloads":[],"pending":{},"discovered":[],"last_request":0})
         };
+        for field in ["budget_gib", "reserve_gib"] {
+            state["config"][field] = fixed[field].clone();
+        }
         ensure!(state["config"] == fixed, "Collection settings changed");
         let mut done: Vec<u32> = serde_json::from_value(state["done"].clone())?;
         let mut attempted: Vec<u32> = serde_json::from_value(state["downloads"].clone())?;
@@ -472,46 +551,97 @@ impl Collect {
             state["pending"][mid.to_string()] = json!("interrupted download");
             state["fetching"] = Value::Null;
         }
-        let manual = crate::targets::contract()["manual_only"].clone();
-        let unsupported = selected
+        let manual = selected
             .iter()
-            .filter(|k| manual.as_array().unwrap().contains(&json!(k)))
+            .filter(|k| crate::targets::manual(k))
             .collect::<Vec<_>>();
-        state["manual_only"] = json!(unsupported);
+        state["manual_only"] = json!(manual);
+        let existing = data::dataset(job);
+        let current = if existing.join("classes.json").is_file() {
+            ledger::keys(&existing)?
+        } else {
+            Vec::new()
+        };
+        let mut reserved = ledger::reservations(&current, &state)?;
+        ledger::append(&mut reserved, selected.clone());
+        state["class_ids"] = json!(reserved);
         ensure!(ids.iter().all(|id| *id > 0), "Invalid match ID");
+        let mut waiting = pending_ids(&state)?;
+        let mut checked = BTreeMap::new();
+        let mut stats = report(job, Some(&selected), &self.goals)?;
+        if !current.is_empty() {
+            ledger::replace(&job.join("active-classes.json"), &json!(selected))?;
+        }
+        state["coverage"] = stats.clone();
         let reason = loop {
-            let stats = report(job, Some(&selected), &self.goals)?;
-            state["coverage"] = stats.clone();
-            if stats["review_required"] == true {
+            let committed = done.len();
+            for mid in waiting.clone() {
+                let root = review_folder(job, mid)?;
+                let wave = root.parent().context("Missing recording")?;
+                ensure!(!done.contains(&mid), "Already committed recording {mid}");
+                let decision = root.join("replaylab-review.json");
+                if !decision.try_exists()? {
+                    continue;
+                }
+                let digest = sha(&decision)?;
+                if checked.get(&mid) == Some(&digest) {
+                    continue;
+                }
+                let tmp = tempfile::tempdir_in(wave)?;
+                let verified = tmp.path().join("accepted");
+                let result = data::Project::collect_wave(&root, &verified)?;
+                if result == data::Decision::Pending {
+                    checked.insert(mid, digest);
+                    continue;
+                }
+                ensure!(
+                    sha(&decision)? == digest,
+                    "Review changed during publication. Resume to retry."
+                );
+                if result == data::Decision::Excluded {
+                    held.insert(mid);
+                    state["held"] = json!(held);
+                } else {
+                    ledger::add_wave(job, &verified, &reserved)?;
+                    ledger::replace(&job.join("active-classes.json"), &json!(selected))?;
+                    done.push(mid);
+                }
+                waiting.remove(&mid);
+                state["done"] = json!(done);
+                state["pending"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&mid.to_string());
+                checkpoint(&state_path, &mut state, "review committed")?;
+            }
+            if committed != done.len() {
+                stats = report(job, Some(&selected), &self.goals)?;
+                state["coverage"] = stats.clone();
+            }
+            if stats["review_required"] == true || (!waiting.is_empty() && !self.continuous) {
                 break "review";
             }
-            if !unsupported.is_empty() {
-                break "manual classes require review";
-            }
-            let waiting = state["pending"]
-                .as_object()
-                .unwrap()
-                .iter()
-                .filter(|(_, r)| *r == "confirm in Annotate")
-                .map(|(key, _)| key.parse::<u32>())
-                .collect::<Result<Vec<_>, _>>()?;
-            if !waiting.is_empty()
-                && waiting
+            if manual.len() == selected.len()
+                && !manual
                     .iter()
-                    .any(|mid| !ids.contains(mid) && !pool.contains(mid))
+                    .any(|k| k.starts_with("net_") || k.as_str() == "soul_expired")
             {
-                break "review";
+                break "manual classes require review";
             }
             let publishing = state["pending"]
                 .as_object()
                 .unwrap()
                 .values()
                 .any(|r| r == "capture");
-            if waiting.is_empty() && !publishing && stats["complete"] == true {
-                break "complete";
+            if !publishing && stats["complete"] == true {
+                break if waiting.is_empty() {
+                    "complete"
+                } else {
+                    "review"
+                };
             }
             let used = if self.continuous {
-                done.len() + held.len()
+                done.len() + held.len() + waiting.len()
             } else {
                 waves
             };
@@ -532,7 +662,12 @@ impl Collect {
                 .iter()
                 .chain(&pool)
                 .copied()
-                .filter(|id| !done.contains(id) && !skipped.contains(id) && !held.contains(id))
+                .filter(|id| {
+                    !done.contains(id)
+                        && !skipped.contains(id)
+                        && !held.contains(id)
+                        && !waiting.contains(id)
+                })
                 .collect::<Vec<_>>();
             let score = |id: &u32| {
                 let record = library.iter().find(|r| r.match_id == *id);
@@ -551,7 +686,7 @@ impl Collect {
                         }
                     }
                 }
-                (waiting.contains(id), record.is_some(), priority)
+                (record.is_some(), priority)
             };
             queue.sort_by_key(|id| std::cmp::Reverse(score(id)));
             let next = queue.first().copied();
@@ -559,8 +694,9 @@ impl Collect {
             if missing {
                 if next.is_none()
                     && (self.discover == 0
-                        || pages >= if self.continuous { self.max_pages } else { 1 }
-                        || stale >= 2)
+                        || (!self.until_covered
+                            && (pages >= if self.continuous { self.max_pages } else { 1 }
+                                || stale >= 2)))
                 {
                     break "exhausted";
                 }
@@ -575,7 +711,8 @@ impl Collect {
                     }
                 }
                 if !remote
-                    || ((next.is_some() || self.continuous)
+                    || (!self.until_covered
+                        && (next.is_some() || self.continuous)
                         && attempted.len() >= self.max_downloads)
                 {
                     break "download limit";
@@ -607,6 +744,12 @@ impl Collect {
                     // Native staging needs room for a 2 GiB replay plus index overhead.
                     if fs2::available_space(home)? <= reserve.saturating_add(2304 << 20) {
                         break "disk reserve";
+                    }
+                    let occupied = library
+                        .iter()
+                        .fold(0u64, |sum, r| sum.saturating_add(r.bytes));
+                    if occupied.saturating_add(2304 << 20) > (budget << 30) {
+                        break "replay storage budget";
                     }
                     attempted.push(mid);
                     state["downloads"] = json!(attempted);
@@ -667,7 +810,7 @@ impl Collect {
                             }
                             stale = if start == pool.len() { stale + 1 } else { 0 };
                             state["discovered"] = json!(pool);
-                            None
+                            (self.until_covered && stale >= 2).then_some(300)
                         }
                     }
                 };
@@ -738,20 +881,34 @@ impl Collect {
             if dest.join("review-classes.json").exists() {
                 let tmp = tempfile::tempdir_in(&wave)?;
                 let verified = tmp.path().join("accepted");
-                if !data::Project::collect_wave(&dest, &verified)? {
-                    state["pending"][&key] = json!("confirm in Annotate");
-                    break "review";
+                match data::Project::collect_wave(&dest, &verified)? {
+                    data::Decision::Pending => {
+                        state["pending"][&key] = json!("confirm in Annotate");
+                        waiting.insert(mid);
+                        checkpoint(&state_path, &mut state, "review")?;
+                        continue;
+                    }
+                    data::Decision::Excluded => {
+                        held.insert(mid);
+                        state["held"] = json!(held);
+                        state["pending"].as_object_mut().unwrap().remove(&key);
+                        checkpoint(&state_path, &mut state, "recording excluded")?;
+                        continue;
+                    }
+                    data::Decision::Confirmed => {
+                        ledger::add_wave(job, &verified, &reserved)?;
+                    }
                 }
-
-                ledger::add_wave(job, &verified, &selected)?;
             } else {
-                ledger::add_wave(job, &dest, &selected)?;
+                ledger::add_wave(job, &dest, &reserved)?;
             }
             ledger::replace(&job.join("active-classes.json"), &json!(selected))?;
             done.push(mid);
             state["done"] = json!(done);
             state["pending"].as_object_mut().unwrap().remove(&key);
             waves += 1;
+            stats = report(job, Some(&selected), &self.goals)?;
+            state["coverage"] = stats.clone();
             checkpoint(&state_path, &mut state, "wave committed")?;
         };
         if matches!(reason, "review" | "manual classes require review")
@@ -764,6 +921,15 @@ impl Collect {
             state["coverage"]["review_required"] = json!(true);
             state["coverage"]["complete"] = json!(false);
         }
+        let reason = if !waiting.is_empty()
+            && matches!(reason, "wave limit" | "download limit" | "exhausted")
+        {
+            state["collection_limit"] = json!(reason);
+            "review"
+        } else {
+            state.as_object_mut().unwrap().remove("collection_limit");
+            reason
+        };
         checkpoint(&state_path, &mut state, reason)?;
         Ok(state)
     }
@@ -803,6 +969,7 @@ mod scheduler {
         requests: Vec<(u64, u32)>,
         pause: Option<PathBuf>,
         crash: bool,
+        approve: Option<PathBuf>,
     }
     impl Runtime for Fake {
         fn time(&self) -> Result<u64> {
@@ -810,6 +977,20 @@ mod scheduler {
         }
         fn wait(&mut self) -> Result<()> {
             self.time += 1;
+            if let Some(folder) = &self.approve
+                && folder.join("review-classes.json").exists()
+            {
+                let mut project = data::Project::open(folder)?;
+                project.frames[0].boxes.push(data::Label {
+                    key: "net_ccitadel_priest_slidetrap".into(),
+                    bbox: [4, 7, 30, 39],
+                    source: "manual".into(),
+                    original_xywh: None,
+                });
+                project.frames[0].confirmed = true;
+                project.save()?;
+                self.approve = None;
+            }
             if let Some(p) = self.pause.take() {
                 fs::write(p, "")?;
             }
@@ -853,7 +1034,11 @@ mod scheduler {
             let config = read(file)?;
             let mid = config["matches"][0].as_u64().unwrap() as u32;
             let split = split(&config, false, mid)?;
-            let dir = wave.join("dataset");
+            let manual = config["classes"].as_array().unwrap().len() > 1;
+            let dir = wave.join(if manual { "for-review" } else { "dataset" });
+            if dir.is_dir() {
+                return Ok(dir);
+            }
             let id = format!("m{mid}-t1-v0");
             let img = dir.join(format!("images/{split}/{id}.png"));
             let txt = dir.join(format!("labels/{split}/{id}.txt"));
@@ -870,10 +1055,15 @@ mod scheduler {
                 dir.join("data.yaml"),
                 data::source_yaml(&keys, &BTreeSet::from([split])),
             )?;
-            save(
-                &dir.join("report.json"),
-                &json!({"source":1,"size":320,"images":{(split):1},"boxes":{"hero_1":1}}),
-            )?;
+            let mut report = json!({"source":1,"size":320,"images":{(split):1},"boxes":{"hero_1":1},"render_classes":config["classes"]});
+            if manual {
+                save(&dir.join("review-classes.json"), &config["classes"])?;
+                save(&dir.join("events.json"), &json!([]))?;
+                report["proposals"] = json!(0);
+                report["event_schema"] = json!(2);
+                save(&wave.join("job.json"), &config)?;
+            }
+            save(&dir.join("report.json"), &report)?;
             Ok(dir)
         }
     }
@@ -895,8 +1085,311 @@ mod scheduler {
             discover: 3,
             interval_seconds: 5,
             continuous: true,
+            until_covered: false,
             max_pages: 8,
         })
+    }
+
+    #[test]
+    fn wait_through_stale_feed_and_resume_without_another_request() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = job(tmp.path())?;
+        c.until_covered = true;
+        c.max_downloads = 0;
+        c.max_pages = 1;
+        let mut fake = Fake {
+            pages: [
+                Reply::Ready(vec![]),
+                Reply::Ready(vec![]),
+                Reply::Ready(vec![10]),
+            ]
+            .into(),
+            replies: [Reply::Ready(true)].into(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let s = c.run_with(tmp.path(), &mut fake)?;
+            assert_eq!(s["reason"], "complete");
+            assert_eq!(s["coverage"]["classes"][0]["positives"], 1);
+        }
+        assert_eq!(fake.requests, [(0, 0), (5, 0), (305, 0), (310, 10)]);
+        c.discover = 0;
+        assert!(c.run_with(tmp.path(), &mut fake).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn keep_collecting_without_counting_pending_state_reviews() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = job(tmp.path())?;
+        c.max_matches = Some(2);
+        let mut profile = read(&c.profile)?;
+        profile["classes"] = json!(["hero_1", "net_ccitadel_priest_slidetrap"]);
+        ledger::replace(&c.profile, &profile)?;
+        let mut fake = Fake {
+            pages: [Reply::Ready(vec![10, 11, 12])].into(),
+            replies: [Reply::Ready(true), Reply::Ready(true)].into(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let s = c.run_with(tmp.path(), &mut fake)?;
+            assert_eq!(s["reason"], "review");
+            assert_eq!(s["done"], json!([]));
+            assert_eq!(
+                s["pending"],
+                json!({"10":"confirm in Annotate","11":"confirm in Annotate"})
+            );
+            assert_eq!(s["coverage"]["review_required"], true);
+            assert_eq!(s["coverage"]["classes"][0]["positives"], 0);
+            assert!(!c.output.join("active.json").exists());
+        }
+        assert_eq!(fake.requests, [(0, 0), (5, 10), (10, 11)]);
+        assert_eq!(
+            review_folders(&c.output)?,
+            [
+                c.output.join("waves/10/for-review"),
+                c.output.join("waves/11/for-review")
+            ]
+        );
+        let folder = c.output.join("waves/10/for-review");
+        let mut project = data::Project::open(&folder)?;
+        project.frames[0].confirmed = true;
+        project.save()?;
+        let s = c.run_with(tmp.path(), &mut fake)?;
+        assert_eq!(s["done"], json!([10]));
+        assert_eq!(s["reason"], "review");
+        assert_eq!(s["coverage"]["classes"][0]["positives"], 1);
+        assert_eq!(s["coverage"]["classes"][1]["positives"], 0);
+        assert_eq!(fake.requests.len(), 3);
+        assert!(
+            crate::platform::inspect(&c.output)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("pending")
+        );
+        let folder = c.output.join("waves/11/for-review");
+        let revision = data::dataset(&c.output);
+        assert!(has_pending(&revision)?);
+        assert_eq!(report(&revision, None, &c.goals)?["review_required"], true);
+        assert!(
+            crate::platform::inspect(&revision)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("pending")
+        );
+        let mut project = data::Project::open(&folder)?;
+        project.frames[0].boxes.push(data::Label {
+            key: "net_ccitadel_priest_slidetrap".into(),
+            bbox: [4, 7, 30, 39],
+            source: "manual".into(),
+            original_xywh: None,
+        });
+        project.frames[0].confirmed = true;
+        project.save()?;
+        profile["classes"] = json!(["net_ccitadel_priest_slidetrap", "hero_1"]);
+        ledger::replace(&c.profile, &profile)?;
+        let s = c.run_with(tmp.path(), &mut fake)?;
+        assert_eq!(s["done"], json!([10, 11]));
+        assert_eq!(s["reason"], "complete");
+        assert_eq!(s["coverage"]["classes"][0]["positives"], 1);
+        assert_eq!(s["coverage"]["classes"][1]["positives"], 2);
+        assert_eq!(fake.requests.len(), 3);
+        let active = data::dataset(&c.output);
+        assert!(review_folders(&c.output)?.is_empty());
+        assert_eq!(
+            ledger::keys(&active)?,
+            ["hero_1", "net_ccitadel_priest_slidetrap"]
+        );
+        assert_eq!(
+            fs::read_to_string(active.join("audit.jsonl"))?
+                .lines()
+                .count(),
+            2
+        );
+        let s = c.run_with(tmp.path(), &mut fake)?;
+        assert_eq!(s["reason"], "complete");
+        assert_eq!(active, data::dataset(&c.output));
+        Ok(())
+    }
+
+    #[test]
+    fn excluding_a_whole_recording_clears_the_review_without_counting_a_negative() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = job(tmp.path())?;
+        c.max_matches = Some(1);
+        let mut profile = read(&c.profile)?;
+        profile["classes"] = json!(["hero_1", "net_ccitadel_priest_slidetrap"]);
+        ledger::replace(&c.profile, &profile)?;
+        let mut fake = Fake {
+            pages: [Reply::Ready(vec![10, 11])].into(),
+            replies: [Reply::Ready(true), Reply::Ready(true)].into(),
+            ..Default::default()
+        };
+        assert_eq!(c.run_with(tmp.path(), &mut fake)?["reason"], "review");
+        let folder = c.output.join("waves/10/for-review");
+        let mut project = data::Project::open(&folder)?;
+        project.frames[0].decide(data::Decision::Excluded);
+        project.save()?;
+        assert_eq!(
+            data::Project::open(&folder)?.frames[0].decision(),
+            data::Decision::Excluded
+        );
+        for _ in 0..2 {
+            let s = c.run_with(tmp.path(), &mut fake)?;
+            assert_eq!(s["pending"], json!({}));
+            assert_eq!(s["done"], json!([]));
+            assert_eq!(s["held"], json!([10]));
+            assert_eq!(s["coverage"]["classes"][0]["positives"], 0);
+            assert_eq!(s["coverage"]["review_required"], false);
+            assert!(!c.output.join("active.json").exists());
+        }
+        c.max_matches = Some(2);
+        let next = c.run_with(tmp.path(), &mut fake)?;
+        assert_eq!(next["pending"], json!({"11":"confirm in Annotate"}));
+        assert_eq!(fake.requests, [(0, 0), (5, 10), (10, 11)]);
+        Ok(())
+    }
+
+    #[test]
+    fn accept_an_annotation_saved_while_the_collector_is_running() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let c = job(tmp.path())?;
+        let mut profile = read(&c.profile)?;
+        profile["classes"] = json!(["hero_1", "net_ccitadel_priest_slidetrap"]);
+        ledger::replace(&c.profile, &profile)?;
+        let mut fake = Fake {
+            pages: [Reply::Ready(vec![10, 11])].into(),
+            replies: [Reply::Ready(true)].into(),
+            approve: Some(c.output.join("waves/10/for-review")),
+            ..Default::default()
+        };
+        let state = c.run_with(tmp.path(), &mut fake)?;
+        assert_eq!(state["done"], json!([10]));
+        assert_eq!(state["reason"], "complete");
+        assert_eq!(state["coverage"]["classes"][1]["positives"], 1);
+        assert!(review_folders(&c.output)?.is_empty());
+        assert_eq!(fake.requests, [(0, 0), (5, 10)]);
+        Ok(())
+    }
+
+    #[test]
+    fn add_reviewed_class_after_automatic_match() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = job(tmp.path())?;
+        c.max_matches = Some(2);
+        let mut fake = Fake {
+            pages: [Reply::Ready(vec![10, 11])].into(),
+            replies: [Reply::Ready(true), Reply::Ready(true)].into(),
+            ..Default::default()
+        };
+        assert_eq!(c.run_with(tmp.path(), &mut fake)?["reason"], "complete");
+        let first = data::dataset(&c.output);
+        let label = "labels/train/m10-t1-v0.txt";
+        let original = sha(&first.join(label))?;
+        let mut profile = read(&c.profile)?;
+        profile["classes"] = json!(["net_ccitadel_priest_slidetrap", "hero_1"]);
+        ledger::replace(&c.profile, &profile)?;
+        assert_eq!(c.run_with(tmp.path(), &mut fake)?["reason"], "review");
+        let folder = c.output.join("waves/11/for-review");
+        let mut project = data::Project::open(&folder)?;
+        project.frames[0].boxes.push(data::Label {
+            key: "net_ccitadel_priest_slidetrap".into(),
+            bbox: [4, 7, 30, 39],
+            source: "manual".into(),
+            original_xywh: None,
+        });
+        project.frames[0].confirmed = true;
+        project.save()?;
+        let s = c.run_with(tmp.path(), &mut fake)?;
+        assert_eq!(s["reason"], "complete");
+        let second = data::dataset(&c.output);
+        let summary = ledger::inspect(&c.output, true)?;
+        assert_eq!(summary["images"], json!({"train":2}));
+        assert_eq!(
+            summary["boxes"],
+            json!({"hero_1":2,"net_ccitadel_priest_slidetrap":1})
+        );
+        assert!(
+            second
+                .join("previews/train-m11-review-000000.png")
+                .is_file()
+        );
+        assert_ne!(first, second);
+        assert_eq!(sha(&second.join(label))?, original);
+        assert_eq!(
+            ledger::keys(&second)?,
+            ["hero_1", "net_ccitadel_priest_slidetrap"]
+        );
+        assert_eq!(s["coverage"]["classes"][0]["positives"], 1);
+        assert_eq!(s["coverage"]["classes"][1]["positives"], 2);
+        profile["classes"] = json!(["hero_6", "hero_1"]);
+        ledger::replace(&c.profile, &profile)?;
+        let expanded = ledger::expand(&c.profile, &c.output)?;
+        assert_eq!(
+            ledger::keys(&expanded)?,
+            ["hero_1", "net_ccitadel_priest_slidetrap", "hero_6"]
+        );
+        assert!(!ledger::check(&expanded, &ledger::keys(&expanded)?)?);
+        assert_eq!(sha(&expanded.join(label))?, original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let png = "images/train/m10-t1-v0.png";
+            let inode = |dir: &Path, name: &str| fs::metadata(dir.join(name)).map(|m| m.ino());
+            assert_ne!(
+                inode(&first, png)?,
+                inode(&c.output.join("waves/10/dataset"), png)?
+            );
+            assert_eq!(inode(&first, png)?, inode(&expanded, png)?);
+            assert_ne!(inode(&first, label)?, inode(&expanded, label)?);
+        }
+        profile["classes"] = json!(["hero_1"]);
+        ledger::replace(&c.profile, &profile)?;
+        assert_eq!(c.run_with(tmp.path(), &mut fake)?["reason"], "complete");
+        assert_eq!(
+            report(&c.output, None, &c.goals)?["classes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(expanded, data::dataset(&c.output));
+        Ok(())
+    }
+
+    #[test]
+    fn expansion_keeps_pending_ids_and_can_resume_after_a_budget_change() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = job(tmp.path())?;
+        c.max_matches = Some(2);
+        let mut fake = Fake {
+            pages: [Reply::Ready(vec![10, 11])].into(),
+            replies: [Reply::Ready(true), Reply::Ready(true)].into(),
+            ..Default::default()
+        };
+        assert_eq!(c.run_with(tmp.path(), &mut fake)?["reason"], "complete");
+        let mut profile = read(&c.profile)?;
+        profile["classes"] = json!(["net_ccitadel_priest_slidetrap", "hero_1"]);
+        ledger::replace(&c.profile, &profile)?;
+        assert_eq!(c.run_with(tmp.path(), &mut fake)?["reason"], "review");
+        profile["classes"] = json!(["hero_6", "hero_1"]);
+        profile["budget_gib"] = json!(70);
+        ledger::replace(&c.profile, &profile)?;
+        let expanded = ledger::expand(&c.profile, &c.output)?;
+        let keys = ledger::keys(&expanded)?;
+        assert_eq!(keys, ["hero_1", "net_ccitadel_priest_slidetrap", "hero_6"]);
+        let mut state = c.run_with(tmp.path(), &mut fake)?;
+        assert_eq!(state["reason"], "review");
+        assert_eq!(state["class_ids"], json!(keys));
+        assert_eq!(state["config"]["budget_gib"], 70);
+        state["class_ids"] = json!(["hero_6", "hero_1"]);
+        ledger::replace(&c.output.join("collection.json"), &state)?;
+        assert!(c.run_with(tmp.path(), &mut fake).is_err());
+        assert!(ledger::expand(&c.profile, &c.output).is_err());
+        assert_eq!(ledger::keys(&data::dataset(&c.output))?, keys);
+        Ok(())
     }
 
     #[test]
