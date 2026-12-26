@@ -7,6 +7,8 @@ mod later;
 pub mod motion;
 #[path = "orb_index.rs"]
 pub mod orb_index;
+#[path = "orb_order.rs"]
+mod orb_order;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -543,6 +545,11 @@ pub(crate) fn sample(
     candidates.sort_by_key(|(f, x, _, _, _)| {
         (f.tick.wrapping_mul(2654435761) ^ x.entity, f.tick, x.entity)
     });
+    if studio.is_some() && a.kind == Kind::Orb && a.subclass.is_none() {
+        candidates = orb_order::mix(candidates, |(_, x, ..)| {
+            x.orb.expect("only orb candidates").4
+        });
+    }
     let map = Map::open(&active)?;
     let available = candidates.len();
     let mut used = BTreeSet::new();
