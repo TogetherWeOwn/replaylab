@@ -294,9 +294,7 @@ impl Project {
                     confirmed: false,
                     group,
                     hash: digest,
-                    evidence: row["mask"]
-                        .as_str()
-                        .map(|mask| Evidence::Measured { mask: mask.into() }),
+                    evidence: row.mask.map(|mask| Evidence::Measured { mask }),
                 });
             }
             if p.root.join("events.json").is_file() {
@@ -616,6 +614,7 @@ pub struct AuditRow {
     pub split: String,
     pub image: String,
     pub labels: String,
+    mask: Option<String>,
     r#match: Option<u64>,
     group: Option<String>,
     recording: Option<String>,
