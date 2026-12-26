@@ -14,7 +14,7 @@ if ($LASTEXITCODE) { throw 'Build failed' }
 $lab = Resolve-Path .\target\release\replaylab.exe
 $base = Join-Path $env:LOCALAPPDATA 'replaylab-example'
 New-Item -ItemType Directory -Path $base -ErrorAction Stop | Out-Null
-python -I -B .\native_replay\practice.py render --game $game --match $match --tick 1472 --width 1280 --measure --output "$base\capture"
+& $lab practice render --game $game --match $match --tick 1472 --width 1280 --measure --output "$base\capture"
 if ($LASTEXITCODE) { throw 'No verified measurement' }
 $result = & $lab client-review "$base\capture" "$base\review" --practice $match
 if ($LASTEXITCODE) { throw 'No candidate for this view' }
@@ -22,7 +22,7 @@ $result | Set-Content -Encoding utf8 "$base\review-result.json"
 $result
 ```
 
-For an existing, same-build recorded game, use [play.py](client-playback.md) with `--measure` and the original demo in the ReplayLab library. Omit `--practice` from `client-review`. A rewritten demo remains a compatibility test. The exporter requires the original. The client library also needs a verified render-component layout. A release can support ordinary viewing before that layout is known.
+For an existing, same-build recorded game, use [replay-frame](client-playback.md) with `--measure` and the original demo in the ReplayLab library. Omit `--practice` from `client-review`. A rewritten demo remains a compatibility test. The exporter requires the original. The client library also needs a verified render-component layout. A release can support ordinary viewing before that layout is known.
 
 Use `fetch --count 1 --max-lookups 4 --npcs` to look for one compatible public recording. Follow [Plan a recording](offline-plan.md) with its match ID. Take the `study_view` number from a queue row as the value for `--view`. Use a new capture and review folder for every attempt. The queue is a starting point. When two targets overlap, try another entry at the same tick in `views.json`.
 
@@ -56,7 +56,7 @@ At 1280 wide the check ignores samples within three pixels of a depth change. Ea
 
 The worker records the results in `visibility.json`. In versions 4 through 9 each `color_patches` entry gives one entity's total qualifying pixels and the rectangle enclosing all its qualifying patches. The right and bottom edges are exclusive. Versions 1 through 5 use only depth for the training boxes.
 
-For an original public match on client 6961 (Steam 27669078), 6962 (Steam 27671643), or 6965 (Steam 27678042), pass `--measure --no-spectator-glow` to `play.py` to disable the replay viewer's player and trooper highlights. Choose a new output directory. This uses version 8. Omitting the switch keeps the viewer's settings and produces version 7 on the same build. Rewritten recordings cannot use this option.
+For an original public match on client 6961 (Steam 27669078), 6962 (Steam 27671643), or 6965 (Steam 27678042), pass `--measure --no-spectator-glow` to `replay-frame` to disable the replay viewer's player and trooper highlights. Choose a new output directory. This uses version 8. Omitting the switch keeps the viewer's settings and produces version 7 on the same build. Rewritten recordings cannot use this option.
 
 The worker checks both client switches before and after each measurement and restores their prior values. In versions 8 and 9, `display` must contain exactly `citadel_player_glow_disabled` and `citadel_trooper_glow_disabled`, both true. [Measured practice without spectator glow](local-practice.md#turn-off-spectator-glow-for-a-measured-practice-view) uses version 9. It requires the longer schedule and a local recording. Older practice captures keep version 5 or version 6 with Specimen glass. Other effects can still cover a target. All modes require the same color checks and visual inspection.
 

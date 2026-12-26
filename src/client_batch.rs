@@ -12,7 +12,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 #[derive(Args)]
 pub(crate) struct ClientBatch {
@@ -150,72 +149,6 @@ fn check_render_selection(proof: &Value, keys: &[String]) -> Result<()> {
     Ok(())
 }
 
-macro_rules! scripts {
-    ($($name:literal),+ $(,)?) => {
-        &[$(($name, include_bytes!(concat!("../native_replay/", $name)) as &[u8])),+]
-    };
-}
-
-const FILES: &[(&str, &[u8])] = scripts!(
-    "play.py",
-    "client_color.py",
-    "client_demo.py",
-    "client_depth.py",
-    "client_frames.py",
-    "client_glass.py",
-    "client_instances.py",
-    "client_layout.py",
-    "client_plan.py",
-    "client_probes.py",
-    "client_start.py",
-    "client_view.py",
-    "engine_host.py",
-    "practice_config.py",
-    "practice_plan.py",
-    "profile.json",
-    "client_modules.json",
-);
-
-#[derive(Args)]
-pub(crate) struct PracticeCameras {
-    /// Local practice folder with a server audit and recording.
-    practice: PathBuf,
-    /// Map folder generated with hero-heatmap --captures.
-    map: PathBuf,
-    /// New review directory outside the game and input folders.
-    out: PathBuf,
-    /// Also capture the given one-based rank twice at the same tick.
-    #[arg(long, value_name = "RANK")]
-    render: Option<std::num::NonZeroU32>,
-}
-
-impl PracticeCameras {
-    pub(crate) fn run(self) -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let extra = scripts!("practice.py", "practice_cameras.py", "hero_plan.py");
-        for (name, data) in FILES.iter().chain(extra) {
-            fs::write(dir.path().join(name), data)?;
-        }
-        let game = install::identity()?.0;
-        let aim = dir.path().join("aim.json");
-        replay::hero_tracks::practice_aim(&self.practice, &aim)?;
-        let status = Command::new("python")
-            .args(["-I", "-B"])
-            .arg(dir.path().join("practice_cameras.py"))
-            .arg(game.parent().context("Missing game root")?)
-            .arg(self.practice)
-            .arg(self.map)
-            .arg(aim)
-            .arg(self.out)
-            .arg(self.render.map_or(0, |k| k.get()).to_string())
-            .stdin(Stdio::null())
-            .status()
-            .context("Start the practice planner with Python 3.11 or newer")?;
-        ensure!(status.success(), "Practice planner exited with {status}");
-        Ok(())
-    }
-}
-
 impl Worker {
     fn new(game: &Path, home: &Path, classes: &[String]) -> Result<Self> {
         let mut dir = None;
@@ -260,6 +193,7 @@ impl Worker {
             measure: true,
             no_spectator_glow: no_glow,
             render_set: self.selection.clone(),
+            local: None,
         };
         match job.run() {
             Ok(()) => {

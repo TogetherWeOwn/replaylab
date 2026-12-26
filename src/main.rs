@@ -78,6 +78,8 @@ enum Action {
     ReplayFrame(offline::CaptureJob),
     #[command(hide = true)]
     RenderFrameWorker,
+    #[command(hide = true)]
+    PracticeWorker,
     /// Trace active heroes and recorded aim from a verified local match.
     HeroTrack {
         match_id: u32,
@@ -96,8 +98,11 @@ enum Action {
     HeroWorker,
     /// Plot hero movement with recorded aim or measured spectator cameras.
     HeroHeatmap(offline::HeroHeatmap),
+    /// Record and review a verified local six-on-six practice match.
+    #[command(subcommand)]
+    Practice(offline::PracticeCommand),
     /// Place measured spectator angles behind the matching hero in a local practice replay.
-    PracticeCameras(engine::batch::PracticeCameras),
+    PracticeCameras(offline::PracticeCameras),
     /// Plan verified recordings, render HUD-free encounters and prepare an empty review.
     EngineBatch(engine::batch::Batch),
     /// Capture verified public recordings in the installed replay client for visual review.
@@ -108,11 +113,11 @@ enum Action {
     EngineRender(engine::Options),
     /// Verify a measured client replay image and prepare both sizes for visual review.
     ClientReview {
-        /// Directory produced with --measure from play.py or practice.py render.
+        /// Directory produced with --measure from replay-frame or practice render.
         capture: PathBuf,
         /// New folder for the review images and the measured instance mask.
         out: PathBuf,
-        /// Original match folder if the demo came from practice.py record.
+        /// Original match folder for a local practice recording.
         #[arg(long)]
         practice: Option<PathBuf>,
         #[command(flatten)]
@@ -782,6 +787,7 @@ fn main() -> Result<()> {
         Action::HeroBatch(a) => a.run(&dir)?,
         Action::HeroWorker => offline::worker(offline::follow_worker)?,
         Action::HeroHeatmap(a) => a.run()?,
+        Action::Practice(a) => a.run()?,
         Action::PracticeCameras(a) => a.run()?,
         Action::Index {
             input,
@@ -893,6 +899,7 @@ fn main() -> Result<()> {
         Action::CheckCapture(request) => request.inspect()?,
         Action::RendererCheckWorker => offline::worker(offline::device_check)?,
         Action::ReplayFrame(job) => job.execute()?,
+        Action::PracticeWorker => offline::worker(offline::record_worker)?,
         Action::RenderFrameWorker => offline::worker(offline::render_worker)?,
         Action::EventBatch(batch) => batch.run(&dir)?,
         Action::ClientBatch(batch) => batch.run(&dir)?,

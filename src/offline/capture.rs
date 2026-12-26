@@ -1,4 +1,5 @@
 //! Publish a review frame only after validating the worker's result and input identities.
+use super::practice_plan::CameraSet;
 use super::{
     Request, Shot,
     diagnostics::Listener,
@@ -23,9 +24,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
@@ -84,12 +85,24 @@ pub(crate) struct CaptureJob {
     pub no_spectator_glow: bool,
     #[arg(long)]
     pub render_set: Option<PathBuf>,
+    #[arg(skip)]
+    #[serde(default)]
+    pub(crate) local: Option<CameraSet>,
 }
-fn target(dir: &Path, shots: &[Shot], shot: &Shot) -> Result<PathBuf> {
+fn target(dir: &Path, shots: &[Shot], index: usize) -> Result<PathBuf> {
     Ok(if shots.len() == 1 {
         dir.to_owned()
     } else {
-        dir.join(shot.view.context("Missing camera number")?.to_string())
+        if shots[index].match_id.is_none() {
+            dir.join(format!("view-{index:03}"))
+        } else {
+            dir.join(
+                shots[index]
+                    .view
+                    .context("Missing camera number")?
+                    .to_string(),
+            )
+        }
     })
 }
 impl CaptureJob {
@@ -140,7 +153,7 @@ impl CaptureJob {
         match self.run() {
             Ok(()) => println!(
                 "{}",
-                json!({"status":"review_only","output":self.output,"views":1+self.request.also.len()})
+                json!({"status":"review_only","output":self.output,"views":self.local.as_ref().map_or_else(||1+self.request.also.len(), |c|c.views.len())})
             ),
             Err(e) => {
                 if let Some(reason) = e.downcast_ref::<Held>() {
@@ -156,14 +169,24 @@ impl CaptureJob {
         self.validate()?;
         super::boundary::closed()?;
         let req = self.request.resolved()?;
-        let audit = req.rewrite.as_deref().map(document).transpose()?;
-        let shots = req.shots(&req.game, audit.as_ref())?;
+        let local = self
+            .local
+            .as_ref()
+            .map(|plan| plan.load(&req, self.measure))
+            .transpose()?;
+        let shots = match &local {
+            Some((_, shots)) => shots.clone(),
+            None => req.shots(
+                &req.game,
+                req.rewrite.as_deref().map(document).transpose()?.as_ref(),
+            )?,
+        };
         let out = std::path::absolute(&self.output)?;
-        ensure!(
-            !out.try_exists()? && !out.is_symlink(),
-            "Destination already exists"
-        );
-        let parent = out.parent().context("Invalid output folder")?;
+        let parent = if local.is_some() {
+            super::practice::destination(&out, &[&req.game, &req.plan])?
+        } else {
+            super::practice::destination(&out, &[&req.game])?
+        };
         fs::create_dir_all(parent)?;
         let scratch = tempfile::Builder::new()
             .prefix("replay-")
@@ -185,24 +208,52 @@ impl CaptureJob {
             scratch.path(),
             "render-frame-worker",
             &job,
-            210 + 60 * job.request.also.len() as u32,
+            210 + (if local.is_some() { 180 } else { 60 }) * (shots.len() - 1) as u32,
         )?;
         super::boundary::closed()?;
         let installed = files::Installed::verify(&job.request.game, false)?;
         ensure!(
-            sha(&job.request.demo)? == shots[0].recording
-                && shots == job.request.shots(&job.request.game, audit.as_ref())?,
-            "Recording or plan changed during rendering"
+            sha(&job.request.demo)? == shots[0].recording,
+            "Recording changed during rendering"
         );
+        if let Some((source, _)) = &local {
+            let (after, again) = job
+                .local
+                .as_ref()
+                .unwrap()
+                .load(&job.request, job.measure)?;
+            ensure!(
+                again == shots && source.receipt_hash == after.receipt_hash,
+                "Practice data changed while drawing"
+            );
+        } else {
+            ensure!(
+                shots
+                    == job.request.shots(
+                        &job.request.game,
+                        job.request
+                            .rewrite
+                            .as_deref()
+                            .map(document)
+                            .transpose()?
+                            .as_ref()
+                    )?,
+                "Recording or plan changed during rendering"
+            );
+        }
         if shots.len() > 1 {
             check_entries(
                 &root,
-                shots.iter().filter_map(|s| s.view).map(|i| i.to_string()),
+                shots.iter().enumerate().map(|(i, s)| {
+                    s.view
+                        .map_or_else(|| format!("view-{i:03}"), |n| n.to_string())
+                }),
             )?;
         }
-        for shot in &shots {
-            let folder = target(&root, &shots, shot)?;
-            if shot != &shots[0] && folder.join("retry.json").try_exists()? {
+        let mut repeats: BTreeMap<[u64; 6], Value> = BTreeMap::new();
+        for (i, shot) in shots.iter().enumerate() {
+            let folder = target(&root, &shots, i)?;
+            if local.is_none() && shot != &shots[0] && folder.join("retry.json").try_exists()? {
                 check_entries(&folder, ["retry.json".into()])?;
                 ensure!(
                     document(&folder.join("retry.json"))? == json!({"view":shot.view}),
@@ -210,6 +261,23 @@ impl CaptureJob {
                 );
             } else {
                 self.verify(&folder, shot, &installed, selection.as_ref())?;
+                if let Some((source, _)) = &local {
+                    let row = document(&folder.join("frame.json"))?;
+                    ensure!(
+                        row["index"]["practice"] == source.summary(shot, &row["frame"])?
+                            && row["index"]["last_tick"] == source.last,
+                        "Mismatched practice capture"
+                    );
+                    if shots.len() > 1 {
+                        let digest = row["visibility_sha256"].clone();
+                        ensure!(
+                            repeats
+                                .insert(shot.pose.map(f64::to_bits), digest.clone())
+                                .is_none_or(|old| old == digest),
+                            "Repeated camera produced different visibility evidence"
+                        );
+                    }
+                }
             }
         }
         ensure!(
@@ -297,7 +365,11 @@ impl CaptureJob {
                     .as_u64()
                     .context("Missing offline checks")? as usize,
             )?;
-            let public = installed.extended && self.request.rewrite.is_none();
+            let public =
+                self.local.is_none() && installed.extended && self.request.rewrite.is_none();
+            if self.local.is_some() && self.no_spectator_glow {
+                ensure!(proof.schema == 9, "Missing practice display settings");
+            }
             if public {
                 ensure!(
                     proof.schema == if self.no_spectator_glow { 8 } else { 7 },
@@ -362,7 +434,19 @@ impl CaptureJob {
         let root = Path::new("result");
         check_entries(root, [])?;
         let req = &self.request;
-        let (shots, path, recording) = req.scene()?;
+        let local = self
+            .local
+            .as_ref()
+            .map(|plan| plan.load(req, self.measure))
+            .transpose()?;
+        let (shots, path, recording) = if let Some((source, views)) = &local {
+            let path = std::env::current_dir()?.join("playback.dem");
+            std::io::copy(&mut File::open(&req.demo)?, &mut File::create_new(&path)?)?;
+            let recording = source.recording(&path, &views[0])?;
+            (views.clone(), path, recording)
+        } else {
+            req.scene()?
+        };
         let first = &shots[0];
         let width = self.width;
         let height = width * 9 / 16;
@@ -373,9 +457,9 @@ impl CaptureJob {
                 "Recording targets another game build"
             );
             let log = Listener::start(rt)?;
-            let public = rt.host.files.extended && req.rewrite.is_none();
+            let public = local.is_none() && rt.host.files.extended && req.rewrite.is_none();
             ensure!(
-                !self.no_spectator_glow || public,
+                !self.no_spectator_glow || public || (local.is_some() && rt.host.files.extended),
                 "Unsupported original recording"
             );
             let mut rows = World::playback(rt, &path, &recording, first, WARMUP, |world| {
@@ -389,8 +473,11 @@ impl CaptureJob {
                     let mut draw_checks = 0;
                     let mut inventory: Option<Vec<Actor>> = None;
                     endpoints.check()?;
-                    for shot in &shots {
-                        let folder = target(root, &shots, shot)?;
+                    if let Some((source, _)) = &local {
+                        source.verify_players(&world.player)?;
+                    }
+                    for (i, shot) in shots.iter().enumerate() {
+                        let folder = target(root, &shots, i)?;
                         if folder != root {
                             fs::create_dir(&folder)?;
                         }
@@ -422,7 +509,7 @@ impl CaptureJob {
                                     display,
                                     selection.as_ref(),
                                     public.then_some(&shot.pose),
-                                    false,
+                                    local.is_some(),
                                 )
                             })
                             .transpose()?;
@@ -431,6 +518,9 @@ impl CaptureJob {
                         log.check()?;
                         held = Some(result.held);
                         draw_checks += endpoints.checks - start;
+                        if let Some((source, _)) = &local {
+                            meta["practice"] = source.summary(shot, &result.frame)?;
+                        }
                         let image = folder.join("frame.png");
                         save_png(&image, width, height, &result.pixels)?;
                         let mut row = json!({"schema":1,"use":"review_only","source":shot,"frame":result.frame,"index":meta,"endpoint_checks":endpoints.checks-start+4,
@@ -499,6 +589,7 @@ mod tests {
             measure: true,
             no_spectator_glow: true,
             render_set: None,
+            local: None,
         }
     }
 

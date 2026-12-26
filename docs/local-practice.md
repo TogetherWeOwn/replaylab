@@ -6,12 +6,16 @@ This is a Windows research command. The default render produces a review image. 
 
 ## Record
 
+Build `replaylab.exe` with `cargo build --release --locked --bin replaylab`. The native commands find the active Steam installation automatically. An optional `--game` must point to the same installation.
+
 Use the [client prerequisites](client-playback.md#before-running). Check that Steam has finished any update and the game is closed. Run from the repository root with an empty destination name on a local disk. Leave the staging directory and installation alone while the worker runs.
 
 ```powershell
 $game = 'C:\Program Files (x86)\Steam\steamapps\common\Deadlock\game'
 $match = Join-Path $env:LOCALAPPDATA 'replaylab-practice'
-python -I -B .\native_replay\practice.py record --game $game --seconds 24 --output $match
+& .\target\release\replaylab.exe practice record --game $game --seconds 24 --output $match
+if ($LASTEXITCODE) { throw 'Could not verify local practice' }
+& .\target\release\replaylab.exe practice inspect --match $match
 ```
 
 Valve's practice server starts Midtown and assigns the twelve bots. The server runs rules, map loading, navigation, bot decisions and hero selection. ReplayLab advances the server tick events and calls the server job scheduler. It creates a private observer and asks the built-in recorder to capture full frames at 64 Hz. The duration is simulated time. Use 8 to 300 whole seconds. The default is 24. Repeating the command in another folder can produce different heroes and decisions.
@@ -36,7 +40,7 @@ On Steam build 27678042, the local client loads `dl_midtown` followed by six `ma
 
 ```powershell
 $view = Join-Path $env:LOCALAPPDATA 'replaylab-practice-view'
-python -I -B .\native_replay\practice.py render --game $game --match $match --tick 1472 --output $view
+& .\target\release\replaylab.exe practice render --game $game --match $match --tick 1472 --output $view
 ```
 
 Choose a tick from 264 through one before the last packet. The console also prints an example tick after recording. The default camera looks across a pair of living players. It can land behind a wall or clip a player. To set a specific view use `--players A B` with two entity numbers from the audit and `--camera X Y Z PITCH YAW` with world coordinates and degrees. The options can be used separately. Widths 640 and 1280 give 16:9 review images.
@@ -53,7 +57,7 @@ The replay viewer can show a player through a solid wall. On practice build 6961
 
 ```powershell
 $out = Join-Path $env:LOCALAPPDATA 'practice-without-glow'
-python -I -B .\native_replay\practice.py render --game $game --match $match --pick 1 --width 1280 --measure --no-spectator-glow --output $out
+& .\target\release\replaylab.exe practice render --game $game --match $match --pick 1 --width 1280 --measure --no-spectator-glow --output $out
 if ($LASTEXITCODE) { throw 'No verified measurement' }
 & .\target\release\replaylab.exe client-review $out "$out-review" --practice $match
 if ($LASTEXITCODE) { throw 'No review candidate' }
@@ -67,7 +71,7 @@ Add `--also-view A B X Y Z PITCH YAW` once for each extra camera. Use `--measure
 
 ```powershell
 $batch = Join-Path $env:LOCALAPPDATA 'practice-angles'
-python -I -B .\native_replay\practice.py render --game $game --match $match --tick 1450 --width 1280 --measure --output $batch `
+& .\target\release\replaylab.exe practice render --game $game --match $match --tick 1450 --width 1280 --measure --output $batch `
     --players 2837 2843 --camera -6911 2168 426 15 13 `
     --also-view 2837 2843 -6340 2210 400 16 153 `
     --also-view 2837 2843 -6911 2168 426 15 13
@@ -87,7 +91,7 @@ Use `--pick 1` in place of `--tick` for the first suggestion. Use a new folder f
 ```powershell
 $rank = 2
 $out = Join-Path $env:LOCALAPPDATA "practice-pick-$rank"
-python -I -B .\native_replay\practice.py render --game $game --match $match --pick $rank --width 1280 --measure --output $out
+& .\target\release\replaylab.exe practice render --game $game --match $match --pick $rank --width 1280 --measure --output $out
 if ($LASTEXITCODE) { throw 'No verified capture' }
 & .\target\release\replaylab.exe client-review $out "$out-review" --practice $match
 if ($LASTEXITCODE) { throw 'No review candidate' }
@@ -103,7 +107,7 @@ Use `--side reverse` with `--pick` to look back across the same pair at the same
 
 ```powershell
 $other = Join-Path $env:LOCALAPPDATA "practice-reverse-$rank"
-python -I -B .\native_replay\practice.py render --game $game --match $match --pick $rank --side reverse --tilt -12 --width 1280 --measure --output $other
+& .\target\release\replaylab.exe practice render --game $game --match $match --pick $rank --side reverse --tilt -12 --width 1280 --measure --output $other
 if ($LASTEXITCODE) { throw 'No verified reverse view' }
 ```
 
@@ -111,7 +115,7 @@ To try both sides in one playback, use `--side both --measure`. Any tilt applies
 
 ```powershell
 $pair = Join-Path $env:LOCALAPPDATA "practice-pair-$rank"
-python -I -B .\native_replay\practice.py render --game $game --match $match --pick $rank --side both --measure --width 1280 --output $pair
+& .\target\release\replaylab.exe practice render --game $game --match $match --pick $rank --side both --measure --width 1280 --output $pair
 if ($LASTEXITCODE) { throw 'No verified pair' }
 foreach ($view in 'view-000', 'view-001') {
     $frame = Join-Path $pair $view

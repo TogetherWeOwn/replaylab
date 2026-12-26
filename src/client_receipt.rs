@@ -728,30 +728,30 @@ fn complete_practice_span(receipt: &Value, samples: usize) -> bool {
     receipt["packets"] == packets && samples == (packets - 4 * 64 + 1) as usize
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
-struct Audit {
-    replay_sha256: String,
-    tick_zero: u32,
-    samples: Vec<Row>,
+pub(crate) struct Audit {
+    pub replay_sha256: String,
+    pub tick_zero: u32,
+    pub samples: Vec<Row>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
-struct Row {
-    tick: u32,
-    server_tick: u32,
-    players: [Player; 12],
+pub(crate) struct Row {
+    pub tick: u32,
+    pub server_tick: u32,
+    pub players: [Player; 12],
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
-struct Player {
-    entity: u16,
-    serial: u32,
-    hero_id: u32,
-    team: u8,
-    origin: [f32; 3],
-    alive: bool,
-    model_loaded: bool,
+pub(crate) struct Player {
+    pub entity: u16,
+    pub serial: u32,
+    pub hero_id: u32,
+    pub team: u8,
+    pub origin: [f32; 3],
+    pub alive: bool,
+    pub model_loaded: bool,
 }
 
 #[cfg(test)]

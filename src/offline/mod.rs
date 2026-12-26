@@ -2,6 +2,12 @@
 #[macro_use]
 mod ffi;
 mod actors;
+mod angles;
+mod practice;
+mod practice_plan;
+mod practice_server;
+pub(crate) use practice::PracticeCommand;
+pub(crate) use practice::record_worker;
 mod boundary;
 mod capture;
 mod color;
@@ -15,9 +21,11 @@ mod heatmap;
 mod hero;
 mod host;
 mod tracks;
+mod transfer;
 pub(crate) use follow::follow_worker;
 pub(crate) use heatmap::HeroHeatmap;
 pub(crate) use hero::HeroBatch;
+pub(crate) use transfer::PracticeCameras;
 mod plan;
 mod player;
 mod probes;
