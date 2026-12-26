@@ -159,6 +159,8 @@ def renderer():
         return args[args.index(key) + 1]
 
     if op == "doctor":
+        if (root / "updated-client").exists():
+            source = {"client": 6962, "build": 27671643}
         print("Game", root / "game/citadel")
         print(json.dumps(source))
         return
@@ -339,6 +341,8 @@ def renderer():
         )
         return
     assert op == "client-batch"
+    if (root / "interrupt").exists():
+        sys.exit("renderer interrupted")
     batch = Path(args[0])
     if "--resume" in args:
         (batch / "resumed").touch()
@@ -511,6 +515,67 @@ def check():
         run("verify", dest)
         run("filter", output, root / "subset", "hero_52")
         assert dataset.verify(root / "subset")["boxes"] == {"hero_52": 3}
+        recovery = root / "interrupted"
+        save(profile, job | {"matches": [10], "validation": [], "test": []})
+        (root / "interrupt").touch()
+        resume = [
+            "collect", profile, recovery, "--continuous",
+            "--positives", "1", "--instances", "1",
+        ]
+        run(*resume, valid=False)
+        checkpoint = recovery / "collection.json"
+        assert read(checkpoint)["pending"] == {"10": "capture"}
+        assert (recovery / "waves/10/job.json").is_file()
+        (root / "interrupt").unlink()
+        (root / "updated-client").touch()
+        before = sha(checkpoint)
+        run(*resume, valid=False)
+        assert sha(checkpoint) == before
+        (root / "updated-client").unlink()
+        save(profile, read(profile) | {"budget_gib": 70, "reserve_gib": 2})
+        run(*resume)
+        assert read(checkpoint)["done"] == [10]
+        assert read(recovery / "waves/10/job.json")["budget_gib"] == 70
+        assert read(recovery / "waves/10/job.json")["reserve_gib"] == 2
+        wrong = root / "library/22/22.dem"
+        wrong.parent.mkdir()
+        wrong.write_bytes((root / "library/20/20.dem").read_bytes().replace(b"6965", b"6962"))
+        save(wrong.parent / "verified.json", {
+            "match_id": 22, "client": 6962, "bytes": wrong.stat().st_size, "sha256": sha(wrong)
+        })
+        resume[-1] = "2"
+        save(profile, read(profile) | {"matches": [10, 22]})
+        run(*resume, valid=False)
+        assert "wrong version" in read(checkpoint)["capture_error"]["message"]
+        save(profile, read(profile) | {"matches": [10, 20]})
+        run(*resume)
+        assert read(checkpoint)["done"] == [10, 20]
+        assert "22" not in read(checkpoint)["pending"]
+        assert not json.loads(run("coverage", recovery))["review_required"]
+        multi = root / "two-failures"
+        resume[2] = multi
+        checkpoint = multi / "collection.json"
+        save(profile, read(profile) | {"matches": [10]})
+        resume[-1] = "1"
+        run(*resume)
+        resume[-1] = "2"
+        save(profile, read(profile) | {"matches": [10, 20]})
+        (root / "interrupt").touch()
+        run(*resume, valid=False)
+        (root / "interrupt").unlink()
+        assert read(checkpoint)["pending"] == {"20": "capture"}
+        save(profile, read(profile) | {"matches": [10, 22, 20]})
+        run(*resume, valid=False)
+        failed = read(checkpoint)
+        assert failed["pending"] == {"20": "capture", "22": "capture"}
+        assert failed["capture_clients"] == {"20": 6965, "22": 6962}
+        assert failed["capture_error"]["match"] == 22
+        assert "wrong version" in failed["capture_error"]["message"]
+        save(profile, read(profile) | {"matches": [10, 20]})
+        run(*resume)
+        assert read(checkpoint)["done"] == [10, 20]
+        assert read(checkpoint)["pending"] == {}
+        save(profile, job)
         collection = root / "collect"
         goals = ["--positives", "1", "--instances", "2"]
         run("collect", profile, collection, *goals)

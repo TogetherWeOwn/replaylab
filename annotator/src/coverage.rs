@@ -587,6 +587,68 @@ impl Collect {
             state["pending"][mid.to_string()] = json!("interrupted download");
             state["fetching"] = Value::Null;
         }
+        let clients: BTreeMap<u32, u32> = state
+            .get("capture_clients")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        let pending = state["pending"].as_object().unwrap();
+        let single = pending.values().filter(|v| *v == "capture").count() == 1;
+        let mut resumed = BTreeMap::new();
+        let mut dropped = Vec::new();
+        for (key, reason) in pending {
+            let mid = key.parse::<u32>()?;
+            let old_failure = !state["splits"][key].is_null()
+                && reason != "confirm in Annotate"
+                && !held.contains(&mid);
+            if reason != "capture" && !old_failure {
+                continue;
+            }
+            let recording = library.iter().find(|r| r.match_id == mid);
+            let queued =
+                ids.contains(&mid) || pool.contains(&mid) || (scan_local && recording.is_some());
+            if !queued {
+                dropped.push(mid);
+                continue;
+            }
+            let recording =
+                recording.with_context(|| format!("Restore recording {mid} to finish capture"))?;
+            let client = if let Some(&client) = clients.get(&mid) {
+                client
+            } else {
+                let inputs = job.join("waves").join(key).join("work/inputs.json");
+                if inputs.try_exists()? {
+                    serde_json::from_value(read(&inputs)?["source"]["client"].clone())?
+                } else if reason == "capture"
+                    && !state["capture_client"].is_null()
+                    && (state["capture_error"]["match"] == mid
+                        || (single && state["capture_error"].is_null()))
+                {
+                    serde_json::from_value(state["capture_client"].clone())?
+                } else {
+                    recording.client
+                }
+            };
+            ensure!(
+                recording.client == client && rt.client(home, &build)? == client,
+                "Recording {mid} needs its original client {client} to finish capture"
+            );
+            resumed.insert(mid, client);
+        }
+        state.as_object_mut().unwrap().remove("capture_client");
+        for mid in dropped {
+            state["pending"]
+                .as_object_mut()
+                .unwrap()
+                .remove(&mid.to_string());
+            if state["capture_error"]["match"] == mid {
+                state.as_object_mut().unwrap().remove("capture_error");
+            }
+        }
+        for mid in resumed.keys() {
+            state["pending"][mid.to_string()] = json!("capture");
+        }
+        state["capture_clients"] = json!(resumed);
         let manual = selected
             .iter()
             .filter(|k| crate::targets::manual(k))
@@ -702,12 +764,6 @@ impl Collect {
                             ids.push(replay.match_id);
                         }
                     } else {
-                        ensure!(
-                            state["pending"][replay.match_id.to_string()] != "capture",
-                            "Recording {} needs its original client {} to finish capture",
-                            replay.match_id,
-                            replay.client
-                        );
                         incompatible.insert(replay.match_id);
                     }
                 }
@@ -923,6 +979,12 @@ impl Collect {
                 } else {
                     batch::Deficits::new()
                 };
+            let recording = library
+                .iter()
+                .find(|r| r.match_id == mid)
+                .context("Missing recording")?;
+            state["capture_clients"][&key] = json!(recording.client);
+            state.as_object_mut().unwrap().remove("capture_error");
             state["pending"][&key] = json!("capture");
             checkpoint(&state_path, &mut state, "capture")?;
             let file = job.join("collection").join(format!("{key}.json"));
@@ -932,16 +994,24 @@ impl Collect {
                 Err(e) if self.continuous && e.is::<crate::dataset::NoEligibleFrames>() => {
                     held.insert(mid);
                     state["held"] = json!(held);
+                    state["capture_clients"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(&key);
                     state["pending"][&key] = json!(e.to_string());
                     checkpoint(&state_path, &mut state, "no eligible frames")?;
                     continue;
                 }
                 Err(e) => {
-                    state["pending"][&key] = json!(e.to_string());
+                    state["capture_error"] = json!({"match":mid,"message":e.to_string()});
                     checkpoint(&state_path, &mut state, "capture held")?;
                     return Err(e);
                 }
             };
+            state["capture_clients"]
+                .as_object_mut()
+                .unwrap()
+                .remove(&key);
             if dest.join("review-classes.json").exists() {
                 let tmp = tempfile::tempdir_in(&wave)?;
                 let verified = tmp.path().join("accepted");
@@ -1034,11 +1104,13 @@ mod scheduler {
         requests: Vec<(u64, u32)>,
         pause: Option<PathBuf>,
         crash: bool,
+        fail_render: bool,
+        client_override: Option<u32>,
         approve: Option<PathBuf>,
     }
     impl Runtime for Fake {
         fn client(&self, _: &Path, _: &str) -> Result<u32> {
-            Ok(6965)
+            Ok(self.client_override.unwrap_or(6965))
         }
 
         fn time(&self) -> Result<u64> {
@@ -1104,6 +1176,7 @@ mod scheduler {
             let mid = config["matches"][0].as_u64().unwrap() as u32;
             let split = split(&config, false, mid)?;
             self.targets.push((mid, needs.clone()));
+            ensure!(!self.fail_render, "renderer failed");
             let manual = config["classes"].as_array().unwrap().len() > 1;
             let dir = wave.join(if manual { "for-review" } else { "dataset" });
             if dir.is_dir() {
@@ -1683,6 +1756,212 @@ mod scheduler {
         assert_eq!(result["downloads"], json!([10, 10]));
         assert_eq!(result["reason"], "exhausted");
         assert_eq!(fake.requests, [(0, 0), (5, 10)]);
+        Ok(())
+    }
+
+    #[test]
+    fn expansion_keeps_automatic_holdouts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let c = job(tmp.path())?;
+        let mut profile = read(&c.profile)?;
+        profile["matches"] = json!([18, 19, 10]);
+        ledger::replace(&c.profile, &profile)?;
+        let mut fake = Fake {
+            replies: [Reply::Ready(true), Reply::Ready(true), Reply::Ready(true)].into(),
+            ..Fake::default()
+        };
+        let state = c.run_with(tmp.path(), &mut fake)?;
+        assert_eq!(
+            state["splits"],
+            json!({"18":"val","19":"test","10":"train"})
+        );
+        profile["classes"] = json!(["hero_6", "hero_1"]);
+        ledger::replace(&c.profile, &profile)?;
+        let root = ledger::expand(&c.profile, &c.output)?;
+        assert_eq!(ledger::keys(&root)?, ["hero_1", "hero_6"]);
+        for (mid, split) in [(18, "val"), (19, "test"), (10, "train")] {
+            let path = format!("labels/{split}/m{mid}-t1-v0.txt");
+            assert_eq!(
+                fs::read(root.join(&path))?,
+                fs::read(c.output.join(format!("waves/{mid}/dataset")).join(path))?
+            );
+        }
+        profile["test"] = json!([18]);
+        ledger::replace(&c.profile, &profile)?;
+        assert!(ledger::expand(&c.profile, &c.output).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn capture_error_keeps_original_client() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut c = job(tmp.path())?;
+        c.discover = 0;
+        let mut fake = Fake {
+            fail_render: true,
+            replies: [Reply::Ready(true)].into(),
+            ..Fake::default()
+        };
+        fake.fetch(tmp.path(), "installed", 20, 48)?;
+        assert_eq!(
+            c.run_with(tmp.path(), &mut fake).unwrap_err().to_string(),
+            "renderer failed"
+        );
+        fake.fail_render = false;
+        fake.client_override = Some(6962);
+        assert!(
+            c.run_with(tmp.path(), &mut fake)
+                .unwrap_err()
+                .to_string()
+                .contains("original client")
+        );
+        let checkpoint = c.output.join("collection.json");
+        let mut state = read(&checkpoint)?;
+        assert_eq!(state["pending"]["20"], "capture");
+        assert_eq!(state["capture_error"]["message"], "renderer failed");
+        state["pending"]["20"] = json!("renderer failed");
+        state.as_object_mut().unwrap().remove("capture_clients");
+        ledger::replace(&checkpoint, &state)?;
+        assert!(
+            c.run_with(tmp.path(), &mut fake)
+                .unwrap_err()
+                .to_string()
+                .contains("original client")
+        );
+        fake.client_override = None;
+        assert_eq!(c.run_with(tmp.path(), &mut fake)?["done"], json!([20]));
+        Ok(())
+    }
+
+    #[test]
+    fn remove_failed_match_without_discarding_its_wave() -> Result<()> {
+        for (legacy, missing) in [(false, false), (true, false), (false, true), (true, true)] {
+            let tmp = tempfile::tempdir()?;
+            let home = tmp.path();
+            let mut c = job(home)?;
+            c.discover = 0;
+            let mut fake = Fake {
+                replies: [Reply::Ready(true), Reply::Ready(true)].into(),
+                fail_render: true,
+                ..Fake::default()
+            };
+            for mid in [22, 20] {
+                fake.fetch(home, "installed", mid, 48)?;
+            }
+            let mut profile = read(&c.profile)?;
+            profile["matches"] = json!([22]);
+            ledger::replace(&c.profile, &profile)?;
+            assert_eq!(
+                c.run_with(home, &mut fake).unwrap_err().to_string(),
+                "renderer failed"
+            );
+            let path = c.output.join("collection.json");
+            if legacy {
+                let mut state = read(&path)?;
+                state["pending"]["22"] = json!("renderer failed");
+                for key in ["capture_error", "capture_clients"] {
+                    state.as_object_mut().unwrap().remove(key);
+                }
+                ledger::replace(&path, &state)?;
+            }
+            if missing {
+                fs::rename(home.join("library/22"), home.join("offline-22"))?;
+            }
+            let saved = c.output.join("collection/22.json");
+            let before = sha(&saved)?;
+            profile["matches"] = json!([20]);
+            ledger::replace(&c.profile, &profile)?;
+            fake.fail_render = false;
+            for _ in 0..2 {
+                let state = c.run_with(home, &mut fake)?;
+                assert_eq!(state["done"], json!([20]));
+                assert_eq!(state["pending"], json!({}));
+                assert!(!has_pending(&c.output)?);
+                assert_eq!(sha(&saved)?, before);
+            }
+            assert_eq!(
+                fake.targets.iter().map(|r| r.0).collect::<Vec<_>>(),
+                [22, 20]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discovered_capture_stays_pinned_with_an_explicit_list() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let c = job(home)?;
+        let mut fake = Fake {
+            pages: [Reply::Ready(vec![22])].into(),
+            replies: [Reply::Ready(true)].into(),
+            fail_render: true,
+            ..Fake::default()
+        };
+        assert_eq!(
+            c.run_with(home, &mut fake).unwrap_err().to_string(),
+            "renderer failed"
+        );
+        let mut profile = read(&c.profile)?;
+        profile["matches"] = json!([20]);
+        ledger::replace(&c.profile, &profile)?;
+        fake.client_override = Some(6962);
+        let path = c.output.join("collection.json");
+        let before = sha(&path)?;
+        assert!(
+            c.run_with(home, &mut fake)
+                .unwrap_err()
+                .to_string()
+                .contains("original client")
+        );
+        assert_eq!(sha(&path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn old_collection_client_belongs_only_to_the_last_attempt() -> Result<()> {
+        for error in [json!({"match":22,"message":"wrong version"}), Value::Null] {
+            let tmp = tempfile::tempdir()?;
+            let home = tmp.path();
+            let mut c = job(home)?;
+            c.discover = 0;
+            let mut profile = read(&c.profile)?;
+            profile["matches"] = json!([20]);
+            ledger::replace(&c.profile, &profile)?;
+            let mut fake = Fake {
+                replies: [Reply::Ready(true)].into(),
+                fail_render: true,
+                ..Fake::default()
+            };
+            fake.fetch(home, "installed", 20, 48)?;
+            assert_eq!(
+                c.run_with(home, &mut fake).unwrap_err().to_string(),
+                "renderer failed"
+            );
+            let path = c.output.join("collection.json");
+            let mut old = read(&path)?;
+            old.as_object_mut().unwrap().remove("capture_clients");
+            old["pending"]["22"] = json!("capture");
+            old["splits"]["22"] = json!("train");
+            old["capture_client"] = json!(6962);
+            old["capture_error"] = error;
+            ledger::replace(&path, &old)?;
+            fake.fail_render = false;
+            fake.client_override = Some(6962);
+            assert!(
+                c.run_with(home, &mut fake)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("original client 6965")
+            );
+            assert_eq!(read(&path)?, old);
+            fake.client_override = None;
+            let state = c.run_with(home, &mut fake)?;
+            assert_eq!(state["done"], json!([20]));
+            assert_eq!(state["pending"], json!({}));
+            assert_eq!(state["capture_clients"], json!({}));
+            assert!(state.get("capture_client").is_none());
+        }
         Ok(())
     }
 }

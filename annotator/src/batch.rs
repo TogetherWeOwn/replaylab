@@ -94,6 +94,14 @@ pub(crate) fn lock(dir: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+fn apply_storage_limits(saved: &mut Value, current: &Value) -> Result<()> {
+    ensure!(saved.is_object(), "Invalid saved job");
+    for key in ["budget_gib", "reserve_gib"] {
+        saved[key] = current[key].clone();
+    }
+    Ok(())
+}
+
 fn pin(file: &Path, value: &Value) -> Result<()> {
     if file.try_exists()? {
         ensure!(
@@ -190,6 +198,7 @@ fn camera_needs(file: &Path, current: &Deficits, selected: &[String]) -> Result<
 }
 
 fn choose(
+    legacy: bool,
     views: &[View],
     job: &Job,
     mid: u32,
@@ -234,7 +243,8 @@ fn choose(
         }
     }
     selected.sort_by_key(|&i| (!preferred.contains(&views[i].class), !ranked.contains(&i)));
-    if !needs.is_empty() && job.max_views > 0 && selected.len() > job.max_views {
+    let limited = !needs.is_empty() && job.max_views > 0 && selected.len() > job.max_views;
+    if limited && legacy {
         spread_training_views(&mut selected, views, needs);
     }
     let mut seen = BTreeSet::new();
@@ -242,6 +252,9 @@ fn choose(
         .into_iter()
         .partition(|&i| seen.insert(views[i].tick));
     unique.extend(other);
+    if limited && !legacy {
+        spread_training_views(&mut unique, views, needs);
+    }
     if job.max_views > 0 {
         unique.truncate(job.max_views)
     }
@@ -439,7 +452,10 @@ impl Match<'_> {
         let views: Vec<View> = serde_json::from_reader(fs::File::open(plan.join("views.json"))?)?;
         let receipt = self.work.join(format!("cameras-{mid}.json"));
         let needs = camera_needs(&receipt, self.needs, &self.keys.measured)?;
-        let mut ids = choose(&views, j, mid, &self.keys.measured, ranked, &needs)?;
+        let legacy = !needs.is_empty()
+            && receipt.try_exists()?
+            && read(&receipt)?.get("class_first").is_none();
+        let mut ids = choose(legacy, &views, j, mid, &self.keys.measured, ranked, &needs)?;
         println!("Match {mid} · {} cameras", ids.len());
         let Some(export) = output else { return Ok(()) };
         if j.share_scene && ids.len() > 32 {
@@ -452,6 +468,9 @@ impl Match<'_> {
             }
             if !needs.is_empty() {
                 cameras["training_deficits"] = json!(needs);
+                if !legacy {
+                    cameras["class_first"] = json!(true);
+                }
             }
             cameras
         })?;
@@ -626,11 +645,12 @@ pub(crate) fn execute_with_targets(
         && crate::data::dataset(out).join("classes.json").exists()
     {
         let mut prior = read(&out.join("job.json"))?;
+        apply_storage_limits(&mut prior, &value)?;
         let changed = prior["classes"] != value["classes"];
         prior["classes"] = value["classes"].clone();
         ensure!(
             prior == value,
-            "Only class selection can change in an existing job"
+            "Only class selection and storage limits can change in an existing job"
         );
         if changed || crate::ledger::active(out).is_some() {
             return crate::ledger::expand(profile, out);
@@ -644,7 +664,16 @@ pub(crate) fn execute_with_targets(
         jobfile.exists() || (!work.exists() && !result.exists()),
         "Choose a fresh job folder"
     );
-    pin(&jobfile, &value)?;
+    if jobfile.try_exists()? {
+        let mut saved = read(&jobfile)?;
+        if saved != value {
+            apply_storage_limits(&mut saved, &value)?;
+            ensure!(saved == value, "Changed job input {}", jobfile.display());
+            crate::ledger::replace(&jobfile, &value)?;
+        }
+    } else {
+        save(&jobfile, &value)?;
+    }
     let selection_file = work.join("render-classes.json");
     let inputs = work.join("inputs.json");
     let targeted = !inputs.try_exists()? || read(&inputs)?.get("render_classes").is_some();
@@ -822,7 +851,7 @@ fn limited_training_views_include_the_missing_class() -> Result<()> {
     let views: Vec<View> = serde_json::from_value(json!(views))?;
     let ranked = BTreeSet::from_iter(0..8);
     let needs = Deficits::from([(common.into(), 1), (rare.into(), 100)]);
-    let picked = choose(&views, &job, 1, &keys, ranked.clone(), &needs)?;
+    let picked = choose(false, &views, &job, 1, &keys, ranked.clone(), &needs)?;
     assert!(
         picked.contains(&9),
         "The only clear Bookmoth was dropped: {picked:?}"
@@ -831,11 +860,22 @@ fn limited_training_views_include_the_missing_class() -> Result<()> {
     assert_eq!(picked.len(), 8);
     assert_eq!(picked[0], 9);
     assert_eq!(
-        choose(&views, &job, 1, &keys, ranked.clone(), &Deficits::new())?,
+        choose(
+            false,
+            &views,
+            &job,
+            1,
+            &keys,
+            ranked.clone(),
+            &Deficits::new()
+        )?,
         (0..8).collect::<Vec<_>>()
     );
     job.views.insert("1".into(), vec![5, 0]);
-    assert_eq!(choose(&views, &job, 1, &keys, ranked, &needs)?, [5, 0]);
+    assert_eq!(
+        choose(false, &views, &job, 1, &keys, ranked, &needs)?,
+        [5, 0]
+    );
     Ok(())
 }
 
@@ -862,7 +902,15 @@ fn missing_targets_in_the_background_must_be_clear_and_stable() -> Result<()> {
     }
     let views = serde_json::from_value::<Vec<View>>(json!(rows))?;
     assert_eq!(
-        choose(&views, &job, 1, &keys, BTreeSet::from([0, 1, 2, 3]), &needs)?,
+        choose(
+            false,
+            &views,
+            &job,
+            1,
+            &keys,
+            BTreeSet::from([0, 1, 2, 3]),
+            &needs
+        )?,
         [4]
     );
     let dir = tempfile::tempdir()?;
@@ -912,6 +960,7 @@ fn selection_and_spacing() -> Result<()> {
     let ranked = BTreeSet::from([3]);
     assert_eq!(
         choose(
+            false,
             &views,
             &job,
             1,
@@ -922,6 +971,80 @@ fn selection_and_spacing() -> Result<()> {
         [3, 4, 2, 0]
     );
     job.views.insert("1".into(), vec![1, 1]);
-    assert!(choose(&views, &job, 1, &all.measured, ranked, &Deficits::new()).is_err());
+    assert!(
+        choose(
+            false,
+            &views,
+            &job,
+            1,
+            &all.measured,
+            ranked,
+            &Deficits::new()
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn same_tick_can_cover_two_missing_classes() -> Result<()> {
+    let mut job: Job = serde_json::from_value(studio::defaults(&[1]))?;
+    job.max_views = 2;
+    let keys = ["trooper_melee_amber", "hero_1", "neutral_bookmoth"].map(String::from);
+    let views: Vec<View> = serde_json::from_value(json!([
+        {"tick":3000,"zone":0,"class":keys[0],"rays":[12,12]},
+        {"tick":4000,"zone":1,"class":keys[1],"rays":[12,12]},
+        {"tick":4000,"zone":2,"class":keys[2],"rays":[12,12]}
+    ]))?;
+    let needs = Deficits::from([(keys[1].clone(), 2), (keys[2].clone(), 1)]);
+    assert_eq!(
+        choose(true, &views, &job, 1, &keys, BTreeSet::new(), &needs)?,
+        [1, 0]
+    );
+    assert_eq!(
+        choose(false, &views, &job, 1, &keys, BTreeSet::new(), &needs)?,
+        [1, 2]
+    );
+    assert_eq!(
+        choose(
+            false,
+            &views,
+            &job,
+            1,
+            &keys,
+            BTreeSet::new(),
+            &Deficits::new()
+        )?,
+        [0, 1]
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_wave_can_change_storage_limits_only() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let out = tmp.path().join("wave");
+    fs::create_dir(&out)?;
+    let mut config = studio::defaults(&[20]);
+    config["classes"] = json!(["hero_1"]);
+    let file = out.join("job.json");
+    save(&file, &config)?;
+    let profile = tmp.path().join("profile.json");
+    config["budget_gib"] = json!(70);
+    config["reserve_gib"] = json!(3);
+    save(&profile, &config)?;
+    fs::create_dir_all(out.join("work"))?;
+    save(&out.join("work/render-classes.json"), &json!(["hero_6"]))?;
+    let err = execute(&profile, Some(&out), true).unwrap_err();
+    assert!(err.to_string().contains("render-classes.json"), "{err}");
+    assert_eq!(read(&file)?, config);
+    config["start"] = json!(123);
+    crate::ledger::replace(&profile, &config)?;
+    assert!(
+        execute(&profile, Some(&out), true)
+            .unwrap_err()
+            .to_string()
+            .contains("job.json")
+    );
     Ok(())
 }

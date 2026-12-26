@@ -208,6 +208,23 @@ fn with_client<T>(
     })
 }
 
+pub(crate) fn check_scene_files(game: &Path, source: &crate::install::Source) -> Result<()> {
+    verified_installation(game, false, source).map(drop)
+}
+
+fn verified_installation(
+    game: &Path,
+    practice: bool,
+    source: &crate::install::Source,
+) -> Result<files::Installed> {
+    let files = files::Installed::verify(game, practice)?;
+    ensure!(
+        source.build == files.build && source.client == files.version,
+        "Build changed"
+    );
+    Ok(files)
+}
+
 fn with_renderer<T>(
     game: &Path,
     practice: bool,
@@ -221,11 +238,7 @@ fn with_renderer<T>(
         "Use the installed Steam game"
     );
     let mut offline = boundary::Offline::new()?;
-    let files = files::Installed::verify(game, practice)?;
-    ensure!(
-        source.build == files.build && source.client == files.version,
-        "Build changed"
-    );
+    let files = verified_installation(game, practice, &source)?;
     stage("starting", "renderer");
     let host = host::Host::new(files)?;
     let sdl = host.load("SDL3")?;
