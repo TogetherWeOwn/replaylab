@@ -145,6 +145,21 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(p.shown, other)
         self.assertFalse(p.playing)
 
+    def test_changing_game_clears_the_old_view_and_ignores_a_late_result(self):
+        p = self.player
+        p.render.invoke()
+        self.reply(self.reader.queue.get_nowait())
+        self.assertTrue(p.cache)
+        p.jump(1)
+        old = self.reader.queue.get_nowait()
+        self.app.build.set("27678042")
+        p.change_game()
+        self.assertIsNone(p.canvas.raw)
+        self.reply(old)
+        self.assertIsNone(p.shown)
+        self.assertIsNone(p.packet)
+        self.assertFalse(p.cache)
+
     def test_failed_preload_holds_last_displayed_frame(self):
         p = self.player
         p.play_button.invoke()

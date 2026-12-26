@@ -108,6 +108,10 @@ Edit custom.json. Use classes from the classes command. For example, set "classe
 
 Use "installed" or the saved Steam build number as a string in build. Keep game copies on your own PC. The copy includes stock render resources and a minimal local manifest. Steam stays untouched. Saving a build cannot restore files already replaced by an update. A replay's header identifies the client version. The local manifest identifies the Steam build. The native worker must also support those exact game libraries.
 
+The inspect command shows the client read from each recording and any matching Steam builds known to the renderer. These builds are candidates. Use builds to see which copies are on disk. A matching client number alone cannot certify the game files. Studio checks the selected build and its recorded source before capture.
+
+When Steam is updating or the installed version is unsupported, the desktop starts on the newest readable saved build with a capture profile, if available. The list still shows problems in Activity. An explicit job profile retains its own choice. For example, set "build" to "27678042" to request that saved copy on Zephyr even after an update. Keep different clients in separate jobs.
+
 ## Check the limits
 
 The automatic export keeps the native measured free-camera checks. A person has not reviewed each automatic image. The original client-pairs command remains available for manual review. Uncertain Ivy forms, unstable views, exterior effects and unresolved color-only evidence can exclude a whole view. Missing classes produce no empty negatives. Check samples before large training runs. An exact rendering mask does not establish accuracy on live gameplay.

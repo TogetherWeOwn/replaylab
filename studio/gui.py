@@ -39,6 +39,8 @@ class Studio:
         self.names = {}
         self.records = {}
         self.builds = {}
+        self.catalogs = {}
+        self.active_game = None
         self.events = queue.Queue()
         self.running = False
         self.closing = False
@@ -126,54 +128,69 @@ class Studio:
         return self.builds.get(self.build.get(), {}).get("client")
 
     def change_build(self, *_args):
-        chosen = self.builds.get(self.build.get(), {})
+        key = self.build.get()
+        chosen = self.builds.get(key, {})
+        if self.active_game is not None and self.active_game != (key, chosen):
+            self.player.change_game()
+        self.active_game = key, chosen
+        self.names.clear()
+        self.names.update(self.catalogs.get(key, {}))
         self.client_info.set(
             f"Client {chosen['client']}   /   {chosen['build']}"
+            + ("" if key in self.catalogs else "  ·  unavailable")
             if chosen
             else "Build unavailable"
         )
+        self.jobs.populate_classes()
         self.library.populate()
-        if self.player.shown and self.player.shown.build != self.build.get():
-            self.player.close()
-            self.player.status.set(
-                "Build changed. Show frame to load this game version."
-            )
+        match = self.player.match.get()
+        if match.isdigit() and int(match) in self.records:
+            selected = self.player.heroes.get(self.player.hero.get())
+            self.player.hero_choices(int(match), selected)
 
     def classes(self):
         return self.jobs.selected()
 
     def refresh(self):
-        build = self.build.get()
-
         def load():
-            errors = []
             records = {r["match_id"]: r for r in lib.local()}
-            versions = {str(i["build"]): i for i in lib.saved()}
-            names = {}
-            try:
-                versions["installed"] = lib.doctor()[1]
-            except (OSError, ValueError, RuntimeError) as error:
-                errors.append(str(error))
-            try:
-                names = lib.targets(build)["names"]
-            except (OSError, ValueError, RuntimeError, KeyError) as error:
-                errors.append(str(error))
-            return records, versions, names, errors
+            versions, errors = lib.builds()
+            profiles = lib.capture_profiles()
+            catalogs = {}
+            for key, info in versions.items():
+                if profiles.get(info["build"]) != info["client"]:
+                    errors.append(f"No capture profile for build {info['build']}.")
+                    continue
+                try:
+                    roster = lib.targets(key)
+                    lib.require(
+                        (roster["build"], roster["client"])
+                        == (info["build"], info["client"]),
+                        "The game changed during discovery.",
+                    )
+                    catalogs[key] = roster["names"]
+                except (OSError, ValueError, RuntimeError, KeyError) as error:
+                    errors.append(f"Build {key} unavailable. {error}")
+            return records, versions, catalogs, errors
 
         def display(result):
-            self.records, self.builds, names, errors = result
-            self.names.update(names)
-            self.buildlist.configure(
-                values=[
-                    "installed",
-                    *sorted(set(self.builds) - {"installed"}, reverse=True),
-                ]
-            )
-            self.change_build()
-            self.jobs.populate_classes()
+            first = not self.builds and not self.records
+            self.records, self.builds, self.catalogs, errors = result
+            self.buildlist.configure(values=list(self.builds) or ["installed"])
+            if first and self.catalogs and self.build.get() not in self.catalogs:
+                self.build.set(next(iter(self.catalogs)))
+            else:
+                self.change_build()
             self.player.set_records()
-            if errors:
+            for issue in errors:
+                self.log(issue, "bad")
+            if errors and not self.catalogs:
                 self.report(" ".join(errors))
+            elif errors:
+                self.note(
+                    f"Using {self.build.get()}. Some game versions are unavailable. See Activity.",
+                    GOLD,
+                )
             else:
                 self.note(
                     f"{len(self.records)} local replays   ·   {len(lib.CLASSES)} classes   ·   Choose a match to begin."

@@ -128,6 +128,11 @@ class Library(ttk.Frame):
         self.tree.delete(*self.tree.get_children())
         look = self.query.get().strip()
         choice = self.app.client()
+        available = {
+            entry["client"]: key
+            for key, entry in reversed(self.app.builds.items())
+            if key in self.app.catalogs
+        }
         data = self.public if self.remote else self.app.records.values()
         for row in data:
             mid = row["match_id"]
@@ -148,18 +153,20 @@ class Library(ttk.Frame):
             dur = row.get("duration_s")
             duration = f"{dur // 60}m {dur % 60:02}s" if dur else "—"
             size = f"{local['bytes'] / 1048576:.1f} MB" if local else "—"
-            status = (
-                ("On disk" if not choice or client == choice else f"Needs {client}")
-                if local
-                else datetime.datetime.fromtimestamp(row["start_time"]).strftime(
+            if not local:
+                status = datetime.datetime.fromtimestamp(row["start_time"]).strftime(
                     "%b %d   %H:%M"
                 )
-            )
-            tag = (
-                ("ready" if not choice or client == choice else "older")
-                if local
-                else "public"
-            )
+                tag = "public"
+            elif client == choice and self.app.build.get() in self.app.catalogs:
+                status, tag = "On disk", "ready"
+            else:
+                status = (
+                    f"Use {available[client]}"
+                    if client in available
+                    else f"Needs {client}"
+                )
+                tag = "older"
             self.tree.insert(
                 "",
                 "end",
