@@ -49,6 +49,8 @@ The renderer checks the skull's lifetime, health, state and team against a gun h
 
 For an orb, choose `--kind orb --render-classes soul_ready` for the open window or `--kind orb --before --render-classes soul_closed` for the earlier closed window. Both commands can also take the same list of multiple selected classes. The target must belong to the requested phase even when the list includes both phases.
 
+Without a subclass filter, Studio rotates between orb subclasses before spending the camera search budget. It starts with subclass `494398941` when present. This is the trooper orb in the verified open and closed controls. Use `--subclass` to study one family. Isolation, capture timing and the visual checks below still apply to every candidate.
+
 A selected orb batch checks the recorded slot, serial, launch and state against the render inventory. If the image lacks a recognizable open shell, the open candidate stays in the batch as `held`. If an open shell appears during the closed interval, that candidate is held too. Studio repeats those checks when it verifies a proposal from this batch. The visual check covers the teal open shell. Other colors can go unrecognized. A closed shell still needs visual confirmation. An empty view never establishes a closed shell.
 
 On client 6965 an orb can have a valid shooting interval and no drawable mesh. The offline renderer can omit the particle that shows the orb in the game. Check the original image before accepting a box. The command keeps a held capture for inspection and omits it from the review proposals.
