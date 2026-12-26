@@ -48,7 +48,7 @@ def png(path, mid, width, height, rgba=False):
     )
 
 
-def measure_event(capture, receipt, mid, identity):
+def measure_event(capture, receipt, mid, identity, render):
     # Real zlib D24S8 pass streams. A single actor owns a 32 x 40 region.
     width, height = 1280, 720
     area = width * height * 4
@@ -82,7 +82,23 @@ def measure_event(capture, receipt, mid, identity):
         dict(
             schema=8,
             display=display,
-            actors=[dict(entity=12, serial=7, drawable=True)],
+            selection=dict(classes=render, excluded=[]),
+            actors=[
+                dict(
+                    entity=12,
+                    serial=7,
+                    drawable=True,
+                    kind="CNecro_HauntingSkullEntity"
+                    if identity == "deadhead"
+                    else "CItemXP",
+                    team=2,
+                    token=0,
+                    origin=[4.0, 5.0, 6.0],
+                    model="models/particle/blend/necro_skull.vmdl"
+                    if identity == "deadhead"
+                    else None,
+                )
+            ],
             passes=passes,
             color_patches=[],
         ),
@@ -95,6 +111,7 @@ def measure_event(capture, receipt, mid, identity):
         entity=12,
         serial=7,
         identity=identity,
+        scene_origin=[4.0, 5.0, 6.0],
         event_class="C_Necro_HauntingSkullEntity@@"
         if identity == "deadhead"
         else "C_ItemXP@@",
@@ -280,7 +297,7 @@ def renderer():
             },
         }
         if measured:
-            measure_event(capture, receipt, mid, target["identity"])
+            measure_event(capture, receipt, mid, target["identity"], render)
         row = {
             "match": mid,
             "tick": 2100,
@@ -333,6 +350,7 @@ def renderer():
         save(
             capture / "visibility.json",
             {
+                "selection": {"classes": render, "excluded": []},
                 "color_patches": [],
                 "display": {
                     "citadel_player_glow_disabled": True,
@@ -630,12 +648,22 @@ def check():
             "display",
             "passes",
             "actors",
+            "selection",
+            "excluded",
+            "model",
+            "team",
             "effects",
             "serial",
         ):
             proof = read(visibility)
             if field == "effects":
                 proof[field] = ["trail"]
+            elif field == "excluded":
+                proof["selection"]["excluded"] = [12]
+            elif field == "model":
+                proof["actors"][0]["model"] = "other.vmdl"
+            elif field == "team":
+                proof["actors"][0]["team"] = 3
             elif field == "serial":
                 proof["actors"][0]["serial"] += 1
             else:

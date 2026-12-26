@@ -196,10 +196,11 @@ impl<'a> Export<'a> {
         );
         let objects = study["objects"].as_array().context("Missing objects")?;
         let catalog = crate::studio::entities()?;
-        if read(&batch.join("batch.json"))?["client"]
-            .get("render_classes")
-            .is_some()
-        {
+        if let Some(keys) = read(&batch.join("batch.json"))?["client"].get("render_classes") {
+            ensure!(
+                proof["selection"]["classes"] == *keys && proof["selection"]["excluded"].is_array(),
+                "Changed renderer selection"
+            );
             ensure!(
                 proof["color_patches"].is_array()
                     && proof["color_patches"] == study["color_patches"],
