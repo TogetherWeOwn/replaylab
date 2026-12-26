@@ -230,7 +230,7 @@ $pair=@('trooper_medic_sapphire','trooper_ranged_sapphire')
 $job=@{matches=@(160831735);classes=$pair;build='installed';download=$false;size=640;study_stride=16;max_views=33;min_gap=64;encounters='all';views=@{'160831735'=@(36)}}
 Write-ReplayProfile "$work\pair.json" $job
 .\rust.cmd run "$work\pair.json" "$work\First"
-.\rust.cmd verify "$work\First"
+.\rust.cmd verify "$work\First" --masks --require-hidden hero_6
 $job.classes=$pair+@('hero_6')
 Write-ReplayProfile "$work\expanded.json" $job
 .\rust.cmd expand "$work\expanded.json" "$work\First"
@@ -252,11 +252,11 @@ Write-ReplayProfile "$work\waves.json" $job
 .\rust.cmd platform "$work\Waves" "$work\Waves.zip"
 ~~~
 
-Check the original capture at tick 19628, view 36. Abrams #95 serial 300 must be absent in rendering and the reconstructed actor mask. A missing label alone cannot establish that. The earlier baseline was 67,820 pixels. Studio only checks the renderer's selection receipt and the evidence it receives.
+Check the original capture at tick 19628, view 36. Abrams #95 serial 300 must be absent in rendering and the reconstructed actor mask. A missing label alone cannot establish that. The earlier baseline was 67,820 pixels. Use **Check masks** in Studio or `verify JOB --masks`. This opens the original 16-bit pixel IDs and checks the label edges at native resolution. For jobs with a saved draw list the command also reconstructs the repeated depth passes and checks omitted actors and color patches. `--require-hidden hero_6` requires at least one draw with an actual omitted Abrams. It fails if the hero remains drawable in any checked camera. Older archives without retained captures report zero depth checks and cannot prove a hidden hero. Manual and event frames appear separately as `other_frames`. Keep the job's original work folders.
 
 The active revision is named in active.json. Expansion adds permanent IDs without recapturing prior images. The first three IDs in this example stay 0, 1 and 2. Legacy images without exclusion evidence require review before packaging. Use an independent match for validation. ZIP creation requires usable training and validation images. Either match may yield no evidence in a real replay.
 
-Collection checkpoints one match at a time in collection.json. Run the same command to continue. The default goals require both 1,500 training positives and 10,000 instances for every selected class. A zero count is still a deficit. Use `--positives` and `--instances` to change the goals. An unresolved review or disk limit stops the wave. Discovery is off by default. It requires download enabled in the input profile and an explicit discovery limit. A download attempt consumes its allowance before the request.
+Collection checkpoints one match at a time in collection.json. Run the same command to continue. The default goals require both 1,500 training positives and 10,000 instances for every selected class. A zero count is still a deficit. Use `--positives` and `--instances` to change the goals. An unresolved review pauses ordinary collection. Continuous collection can advance to the next replay. Both stop at the storage limit. Discovery is off by default. It requires download enabled in the input profile and an explicit discovery limit. A download attempt consumes its allowance before the request.
 
 ### Select recorded states
 

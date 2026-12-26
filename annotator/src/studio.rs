@@ -91,6 +91,12 @@ enum Action {
     },
     Verify {
         dataset: PathBuf,
+        /// Recheck native ID masks and repeated depth captures in the original job folder.
+        #[arg(long)]
+        masks: bool,
+        /// Require a specific hero to have been hidden in an original draw.
+        #[arg(long, requires = "masks")]
+        require_hidden: Option<String>,
     },
     #[command(alias = "preview")]
     Previews {
@@ -434,7 +440,17 @@ pub fn run(args: &[OsString]) -> Result<()> {
             );
             crate::dataset::filter(&data::dataset(&source), &output, &names, !no_previews)?;
         }
-        Action::Verify { dataset } => println!("{}", crate::ledger::inspect(&dataset, false)?),
+        Action::Verify {
+            dataset,
+            masks,
+            require_hidden,
+        } => {
+            let mut result = crate::ledger::inspect(&dataset, false)?;
+            if masks {
+                result["masks"] = crate::mask_check::verify(&dataset, require_hidden.as_deref())?;
+            }
+            println!("{result}");
+        }
         Action::Previews { dataset } => {
             crate::ledger::inspect(&dataset, true)?;
         }
