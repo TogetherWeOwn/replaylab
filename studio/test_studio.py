@@ -9,6 +9,65 @@ import library as lib
 
 
 class TestStudio(unittest.TestCase):
+    def test_archive_preserves_stock_regional_packages_only(self):
+        source = {"build": 27678042, "client": 6965}
+        with tempfile.TemporaryDirectory() as d:
+            game = Path(d) / "game"
+            builds = Path(d) / "builds"
+            stock = {
+                "citadel/pak01_dir.vpk",
+                "citadel_brazilian/pak01_dir.vpk",
+                "citadel_brazilian/pak01_000.vpk",
+                "citadel_ukrainian/pak01_dir.vpk",
+                "citadel_lv/maps/ui/hero_prefabs/drifter.vpk",
+            }
+            extras = {
+                "citadel_custom/pak01_dir.vpk",
+                "citadel_brazilian/addons/pak01_dir.vpk",
+                "citadel_brazilian/pak01_mod.vpk",
+                "citadel_brazilian/pak01_001.vpk",
+                "citadel_brazilian/cfg/user_settings.cfg",
+                "citadel_lv/maps/ui/hero_prefabs/custom.vpk",
+            }
+            for name in stock | extras:
+                path = game / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+            with (
+                patch.object(lib, "BUILDS", builds),
+                patch.object(lib, "doctor", return_value=(game, source)),
+            ):
+                lib.archive()
+                saved = builds / "27678042/steamapps/common/Deadlock/game"
+                files = {
+                    f.relative_to(saved).as_posix()
+                    for f in saved.rglob("*")
+                    if f.is_file()
+                }
+                self.assertEqual(files, stock)
+                package = "citadel_brazilian/pak01_dir.vpk"
+                (game / package).write_bytes(b"updated")
+                lib.archive()
+                self.assertEqual((saved / package).read_bytes(), package.encode())
+                (saved / package).write_bytes(b"damaged")
+                with self.assertRaises(ValueError):
+                    lib.verify_build("27678042")
+
+    def test_archive_ignores_linked_regional_packages(self):
+        with tempfile.TemporaryDirectory() as d:
+            game = Path(d).resolve()
+            source = game / "custom"
+            source.mkdir()
+            package = source / "pak01_dir.vpk"
+            package.write_bytes(b"mod")
+            (game / "citadel_italian").mkdir()
+            try:
+                (game / "citadel_french").symlink_to(source, target_is_directory=True)
+                (game / "citadel_italian/pak01_dir.vpk").symlink_to(package)
+            except OSError as error:
+                self.skipTest(f"Cannot create test links here: {error}")
+            self.assertEqual(list(lib.stock_files(game)), [])
+
     def test_build_list_survives_an_unavailable_install_and_a_damaged_snapshot(self):
         source = {"build": 27678042, "client": 6965}
         with (

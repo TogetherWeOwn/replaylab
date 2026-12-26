@@ -112,6 +112,8 @@ Edit custom.json. Use classes from the classes command. For example, set "classe
 
 Use "installed" or the saved Steam build number as a string in build. Keep game copies on your own PC. The copy includes stock render resources and a minimal local manifest. Steam stays untouched. Saving a build cannot restore files already replaced by an update. A replay's header identifies the client version. The local manifest identifies the Steam build. The native worker must also support those exact game libraries.
 
+Save the current build before a game update. New copies include the installed language archives and the alternate Drifter package from the 6965 inventory. This lets the planner reuse verified character models when the game and its package index match. A first scan can still take several minutes. Saving the same build again checks the existing copy and leaves it unchanged.
+
 The inspect command shows the client read from each recording and any matching Steam builds known to the renderer. These builds are candidates. Use builds to see which copies are on disk. A matching client number alone cannot certify the game files. Studio checks the selected build and its recorded source before capture.
 
 When Steam is updating or the installed version is unsupported, the desktop starts on the newest readable saved build with a capture profile, if available. The list still shows problems in Activity. An explicit job profile retains its own choice. For example, set "build" to "27678042" to request that saved copy on Zephyr even after an update. Keep different clients in separate jobs.
