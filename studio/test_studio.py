@@ -1,4 +1,7 @@
 import json
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -200,6 +203,57 @@ class TestStudio(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ds.check({"matches": [1], "classes": invalid})
 
+    def test_filter_cli_requires_completed_review_before_walker_subset(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / "for-review"
+            source.mkdir()
+            image = root / "sample.png"
+            image.write_bytes(b"synthetic frame")
+            job = ds.check({"matches": [1], "classes": ["walker", "soul_ready"]})
+            row = {"match": 1, "view": 0, "sha256": "review"}
+            study = {
+                "tick": 100,
+                "camera": [0, 0, 0],
+                "color_patches": [],
+                "objects": [{"class": "walker", "bbox": [20, 30, 80, 90]}],
+            }
+            sample = (study, image, lib.sha(image), "mask")
+            with patch.object(ds, "sample", return_value=(sample, None)):
+                ds.export(
+                    ds.capture_config(job), {}, {1: "demo"}, [(root, [row])], source
+                )
+            measured = root / "dataset"
+            shutil.copytree(source, measured)
+            marker = source / "review-classes.json"
+            lib.save(marker, ds.requested(job["classes"]))
+            output = root / "new" / "walker"
+
+            def filter_walker(folder):
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        Path(__file__).with_name("cli.py"),
+                        "filter",
+                        folder,
+                        output,
+                        "walker",
+                        "--no-previews",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
+            refused = filter_walker(source)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("Annotate", refused.stderr)
+            self.assertFalse(output.parent.exists())
+            self.assertEqual(lib.read(marker), ["walker", "soul_ready"])
+            completed = filter_walker(measured)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(lib.read(output / "classes.json"), ["walker"])
+            self.assertEqual(ds.verify(output)["boxes"], {"walker": 1})
+
     def test_batch_forwards_only_selected_objectives_and_refuses_a_changed_resume(self):
         source = {"build": 27678042, "client": 6965}
         config = ds.check(
@@ -292,6 +346,14 @@ class TestStudio(unittest.TestCase):
                         "receipt": receipt,
                         "queue": lib.sha(folder / "event-plan.json"),
                     }
+                    if "held" in folder.parts:
+                        row = {
+                            **row,
+                            "status": "held",
+                            "reason": "Unknown NPC #3267 serial 13",
+                        }
+                        del row["receipt"]
+                        shutil.rmtree(capture)
                     lib.save(capture.parent / "result.json", row)
                     lib.save(
                         folder / "summary.json",
@@ -318,6 +380,15 @@ class TestStudio(unittest.TestCase):
                     self.assertEqual(report["boxes"], {})
                     self.assertEqual(ds.generate(job, dest), report)
                     self.assertEqual(worker.call_count, 2)
+                    failed = root / "held"
+                    with self.assertRaisesRegex(ValueError, "No eligible captures"):
+                        ds.generate(job, failed)
+                    self.assertFalse((failed / "for-review").exists())
+                    hold = json.loads((failed / "held.jsonl").read_text())
+                    self.assertEqual(
+                        (hold["class"], hold["reason"]),
+                        (key, "Unknown NPC #3267 serial 13"),
+                    )
                     review = dest / "for-review"
                     self.assertEqual(lib.read(review / "review-classes.json"), [key])
                     image = next((review / "events/val").glob("*.png"))

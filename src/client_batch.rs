@@ -976,7 +976,11 @@ impl EventBatch {
                 let held: Rejection = read(&rejection)?;
                 held.check()?;
                 item["status"] = json!("held");
-                item["reason"] = json!(held.reason);
+                item["reason"] = json!(format!(
+                    "Match {} tick {} target #{} serial {}: {}",
+                    self.match_id, row["tick"], row["target"], row["serial"], held.reason
+                ));
+                eprintln!("{}", item["reason"]);
             } else {
                 let frame: Value = read(&capture.join("frame.json"))?;
                 let proof: Value = read(&capture.join("visibility.json"))?;
@@ -984,6 +988,14 @@ impl EventBatch {
                 let data = &frame["source"];
                 let target: crate::transient::Target =
                     serde_json::from_value(row["identity"].clone())?;
+                let runtime = &frame["frame"]["subjects"][1];
+                let expected_class = match target {
+                    crate::transient::Target::OrbWindow => ["CItemXP@@", "C_ItemXP@@"],
+                    crate::transient::Target::Deadhead => [
+                        "CNecro_HauntingSkullEntity@@",
+                        "C_Necro_HauntingSkullEntity@@",
+                    ],
+                };
                 let pose = json!([
                     row["position"][0],
                     row["position"][1],
@@ -1012,6 +1024,14 @@ impl EventBatch {
                         && data["version"] == source.client
                         && frame["frame"]["tick"] == row["tick"]
                         && frame["frame"]["engine_tick"] == row["engine"]
+                        && frame["frame"]["observer_mode"] == 4
+                        && data["unit"]["identity"] == row["identity"]
+                        && data["unit"]["tick"] == row["tick"]
+                        && data["unit"]["engine_tick"] == row["engine"]
+                        && frame["frame"]["subjects"][1]["identity"] == row["identity"]
+                        && runtime["event_class"]
+                            .as_str()
+                            .is_some_and(|s| expected_class.contains(&s))
                         && frame["frame"]["subjects"][1]["entity"] == row["target"]
                         && frame["frame"]["subjects"][1]["serial"] == row["serial"]
                         && proof["display"]["citadel_player_glow_disabled"] == true
@@ -1020,7 +1040,7 @@ impl EventBatch {
                 );
                 item["status"] = json!("proposal");
                 item["class"] = json!(target.key());
-                item["receipt"] = json!({"requested":row,"png_hash":image,"match_id":self.match_id,"demo_sha256":digest,
+                item["receipt"] = json!({"requested":row,"runtime":frame["frame"]["subjects"][1],"png_hash":image,"match_id":self.match_id,"demo_sha256":digest,
                     "reported_demo_tick":camera.tick,"reported_engine_tick":camera.engine,"dimensions":[1280,720],"view":"clean",
                     "evidence":crate::transient::Evidence::Proposal{queue:queue.clone(),capture:sha(&capture.join("frame.json"))?}});
             }

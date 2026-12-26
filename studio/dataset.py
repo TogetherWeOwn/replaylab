@@ -105,7 +105,7 @@ def review_keys(job):
     return list(ENTITIES) if job["classes"] == ["everything"] else job["classes"]
 
 
-def event_batches(mid, c, source, digest, work, plan_only=False):
+def event_batches(mid, c, source, digest, work, plan_only=False, *, holds=None):
     keys = c.get("events", [])
     if not keys:
         return
@@ -176,6 +176,8 @@ def event_batches(mid, c, source, digest, work, plan_only=False):
                 "Event result changed",
             )
             if row["status"] == "held":
+                if holds is not None:
+                    holds.append({**row, "class": key})
                 print(key, row["reason"], flush=True)
                 continue
             receipt = row["receipt"]
@@ -192,10 +194,12 @@ def event_batches(mid, c, source, digest, work, plan_only=False):
             raise RuntimeError("Paused at an event batch boundary")
 
 
-def stage_events(c, source, records, work, stage):
+def stage_events(c, source, records, work, stage, holds):
     rows = []
     for mid, digest in records.items():
-        for key, i, image, receipt in event_batches(mid, c, source, digest, work):
+        for key, i, image, receipt in event_batches(
+            mid, c, source, digest, work, holds=holds
+        ):
             split = split_for(c, mid)
             name = f"m{mid}-{key}-{i}"
             target = stage / "events" / split / (name + ".png")
@@ -836,13 +840,20 @@ def generate(config, root):
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             stage = Path(tmp) / "dataset"
             stage.mkdir()
+            event_holds = []
             proposals = (
-                stage_events(c, source, records, work, stage) if c.get("events") else 0
+                stage_events(c, source, records, work, stage, event_holds)
+                if c.get("events")
+                else 0
             )
             report = export(
                 c, source, records, batches(c, source, records, work), stage
             )
             if c.get("events"):
+                with (stage / "held.jsonl").open("a", encoding="utf-8") as log:
+                    for hold in event_holds:
+                        print(json.dumps(hold), file=log)
+                report["event_holds"] = len(event_holds)
                 report["proposals"] = proposals
                 save(stage / "report.json", report)
             require(doctor(c["build"])[1] == source, "Game updated during export")
@@ -872,6 +883,10 @@ def refilter(root, output, names):
     require(
         not output.exists() and not output.is_relative_to(root),
         "Select a new output outside the original dataset",
+    )
+    require(
+        not (root / "review-classes.json").exists(),
+        "Cannot filter an unresolved review. Open the job in Annotate and export confirmed frames.",
     )
     report = verify(root)
     available = read(root / "classes.json")
