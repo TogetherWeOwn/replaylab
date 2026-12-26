@@ -69,15 +69,18 @@ def sha(path):
 
 
 def batch_program(folder, options):
+    current = BIN.with_name("replaylab-studio.exe")
     fast = BIN.with_name("replaylab-batch.exe")
     if "--resume" in options:
         expected = read(Path(folder) / "batch.json")["producer_sha256"]
-        for binary in (BIN, fast):
+        for binary in (current, fast, BIN):
             if binary.is_file() and sha(binary) == expected:
                 return binary
         raise ValueError(
             "Restore the exact ReplayLab executable that began this batch."
         )
+    if current.is_file():
+        return current
     if "--share-scene" in options and fast.is_file():
         return fast
     return BIN

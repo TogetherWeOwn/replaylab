@@ -139,6 +139,7 @@ fn track(
 struct Measurement {
     surfaces: Vec<Region>,
     all_attached: bool,
+    contact_count: usize,
     neighbours: BTreeSet<u16>,
 }
 
@@ -193,12 +194,13 @@ fn measure(
         "Glass did not reproduce the measured color patch"
     );
     ensure!(
-        opaque_pixels < u64::from(pad) || contacts.len() >= pad as usize,
+        opaque_pixels < u64::from(pad) || !contacts.is_empty(),
         "Detached glass"
     );
     Ok(Measurement {
         surfaces,
         all_attached,
+        contact_count: contacts.len(),
         neighbours: adjacent,
     })
 }
@@ -273,12 +275,16 @@ pub(crate) fn restore(
     }
 
     let mut shared_edge = false;
+    let mut other_actor = None;
     for (_, measurement) in &measurements {
         for &other in &measurement.neighbours {
             ensure!(
-                measurements.iter().any(|(patch, _)| patch.entity == other),
-                "Glass touches another actor"
+                active.iter().any(|actor| actor.entity == other),
+                "Glass touches an unverified actor"
             );
+            if !measurements.iter().any(|(patch, _)| patch.entity == other) {
+                other_actor = Some(other);
+            }
             shared_edge = true;
         }
     }
@@ -292,6 +298,12 @@ pub(crate) fn restore(
             opaque_pixels >= u64::from(ids.width() / 320),
             UnusableView(format!(
                 "Specimen {entity} has too few visible pixels to verify glass"
+            ))
+        );
+        ensure!(
+            measurement.contact_count >= (ids.width() / 320) as usize,
+            UnusableView(format!(
+                "Specimen {entity} has too little contact with its glass"
             ))
         );
         let [left, top, right, bottom] = opaque_bbox;
@@ -312,13 +324,21 @@ pub(crate) fn restore(
                 UnusableView(format!("Specimen {entity} has disconnected glass"))
             );
         } else {
-            ensure!(upper, "Glass is outside the upper body of its Specimen");
+            ensure!(
+                upper,
+                UnusableView(format!(
+                    "Specimen {entity} has glass outside the upper body"
+                ))
+            );
         }
         additions.push(Addition {
             entity,
             opaque_bbox,
             added_pixels: measurement.surfaces.iter().map(Region::len).sum(),
         });
+    }
+    if let Some(other) = other_actor {
+        return Err(UnusableView(format!("Glass touches measured actor {other}")).into());
     }
     ensure!(
         !shared_edge,
@@ -415,13 +435,27 @@ mod tests {
                 .err()
                 .expect("shared edge rejected");
             assert_eq!(mask, original);
-            if err.is::<UnusableView>() {
+            if err.is::<UnusableView>() && neighbour == 43 {
                 assert_eq!(err.to_string(), "Glass touches another measured Specimen");
+            } else if err.is::<UnusableView>() {
+                assert_eq!(err.to_string(), "Glass touches measured actor 54");
             }
             Ok(err.is::<UnusableView>())
         };
         assert!(check(&record, 43)?);
         assert!(!check(&record, 54)?);
+        let mut known = record.clone();
+        known["actors"].as_array_mut().unwrap().push(json!({
+            "entity":54,"kind":"CNPC_FamiliarHelper","team":2,"serial":5,
+            "origin":[0.,0.,0.],"drawable":true,
+            "model":"models/abilities/familiar/familiar_helper_npc.vmdl"
+        }));
+        assert!(check(&known, 54)?);
+        known["actors"][2]["drawable"] = json!(false);
+        assert!(!check(&known, 54)?);
+        known["actors"][2]["drawable"] = json!(true);
+        known["glass"][1]["sha256"] = json!("broken");
+        assert!(!check(&known, 54)?);
         let mut bad_later = record.clone();
         bad_later["glass"][1]["sha256"] = json!("broken");
         assert!(!check(&bad_later, 43)?);
@@ -597,6 +631,21 @@ mod tests {
         let merged = run(&record, &opaque)?;
         assert_eq!(dataset::bounds(&merged)[&42].0, [120, 45, 132, 90]);
         assert_eq!(merged[(122, 45)][0], 0);
+        let mut cropped = opaque.clone();
+        for y in 56..90 {
+            for x in 120..132 {
+                cropped[(x, y)] = Luma([0]);
+            }
+        }
+        let held = run(&record, &cropped).unwrap_err();
+        assert!(held.is::<UnusableView>());
+        assert_eq!(
+            held.to_string(),
+            "Specimen 42 has glass outside the upper body"
+        );
+        let mut bad = record.clone();
+        bad["color_patches"][0]["pixels"] = json!(53);
+        assert!(!run(&bad, &cropped).unwrap_err().is::<UnusableView>());
         let mut split = opaque.clone();
         for y in 45..54 {
             split[(126, y)] = Luma([42]);
@@ -622,6 +671,15 @@ mod tests {
             detached[(x, 55)] = Luma([0]);
         }
         assert!(!run(&record, &detached).unwrap_err().is::<UnusableView>());
+        let mut thin = detached.clone();
+        thin[(124, 55)] = Luma([42]);
+        let held = run(&record, &thin).unwrap_err();
+        assert!(held.is::<UnusableView>());
+        assert_eq!(
+            held.to_string(),
+            "Specimen 42 has too little contact with its glass"
+        );
+        assert!(!run(&bad, &thin).unwrap_err().is::<UnusableView>());
         for (pointer, value) in [
             ("/actors/0/token", json!(77)),
             ("/color_patches/0/pixels", json!(53)),
@@ -635,6 +693,7 @@ mod tests {
         let stride = colors.len() / 6;
         colors.copy_within(0..stride, stride * 4);
         fs::write(path, &colors)?;
+        assert!(!run(&record, &cropped).unwrap_err().is::<UnusableView>());
         assert!(!run(&pieces, &split).unwrap_err().is::<UnusableView>());
         assert!(!run(&record, &sliver).unwrap_err().is::<UnusableView>());
         assert!(run(&record, &opaque).is_err());
