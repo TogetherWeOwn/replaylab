@@ -302,7 +302,7 @@ impl Sequence<'_, '_> {
                     "Missing client tick"
                 );
                 if (!held || continuing) && step <= lead {
-                    world.simulate(dt)?;
+                    world.simulate(dt, history != 0)?;
                     if history != 0
                         && first_seen.is_none()
                         && p.members()?.has(shot.unit.entity)
@@ -310,6 +310,8 @@ impl Sequence<'_, '_> {
                     {
                         first_seen = Some(p.tick());
                     }
+                } else if history != 0 && step == lead + 1 {
+                    world.replay_frame(0.)?;
                 } else if held && !follow && (pose_start + 4..=pose_start + 5).contains(&step) {
                     world.simulate_frame(dt)?;
                 }

@@ -2,6 +2,7 @@
 use super::{ffi::*, start::Runtime};
 use anyhow::{Context, Result, ensure};
 use std::ffi::CString;
+use std::sync::atomic::Ordering;
 
 pub(super) const GLOW: [&str; 2] = [
     "citadel_player_glow_disabled",
@@ -133,6 +134,66 @@ impl Display {
     }
 }
 impl Drop for Display {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+pub(super) struct ReplayTiming(Vec<(Setting, f32, f32)>);
+
+impl ReplayTiming {
+    pub fn from_game(rt: &Runtime) -> Result<Self> {
+        let host = rt.host;
+        ensure!(
+            (host.files.build, host.files.version) == (27678042, 6965),
+            "Unverified replay clock"
+        );
+        let kv = host.config.load(Ordering::Acquire);
+        ensure!(kv != 0, "Missing game configuration");
+        let number = host
+            .module("tier0")?
+            .symbol(c"?GetInt@KeyValues@@QEBAHPEBDH@Z")?;
+        let variables = Variables::new(rt)?;
+        let mut settings = Self(Vec::new());
+        for (name, expected) in [("cl_updaterate", 128), ("cl_interp_ratio", 0)] {
+            let path = CString::new(format!("ConVars/{name}"))?;
+            let value = call!(number,I,P=>kv,S=>path.as_ptr(),I=>-1);
+            ensure!(value == expected, "Unexpected game setting for {name}");
+            let setting = variables.lookup(name)?.context("Missing replay setting")?;
+            let Value::Float(old) = setting.read()? else {
+                anyhow::bail!("Unexpected type for {name}");
+            };
+            ensure!(old.is_finite(), "Invalid {name}");
+            settings.0.push((setting, old, value as f32));
+            let item = &mut settings.0.last_mut().unwrap().0;
+            if old != value as f32 {
+                item.apply(&value.to_string())?;
+            }
+            ensure!(
+                item.read()? == Value::Float(value as f32),
+                "Cannot set {name}"
+            );
+        }
+        Ok(settings)
+    }
+
+    pub fn restore(&mut self) -> Result<()> {
+        while let Some((mut item, old, expected)) = self.0.pop() {
+            let current = item.read()?;
+            if current != Value::Float(old) {
+                item.apply(&old.to_string())?;
+                ensure!(
+                    item.read()? == Value::Float(old),
+                    "Replay setting not restored"
+                );
+            }
+            ensure!(current == Value::Float(expected), "Replay timing changed");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReplayTiming {
     fn drop(&mut self) {
         let _ = self.restore();
     }

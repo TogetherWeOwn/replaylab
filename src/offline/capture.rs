@@ -13,7 +13,7 @@ use super::{
 };
 use super::{
     actors::{Selection, rear},
-    display::Display,
+    display::{Display, ReplayTiming},
     frames::Samples,
     probes::Probes,
 };
@@ -564,6 +564,15 @@ impl CaptureJob {
                 !self.no_spectator_glow || public || (local.is_some() && rt.host.files.extended),
                 "Unsupported original recording"
             );
+            let mut timing = if first.lead() > WARMUP {
+                ensure!(
+                    public && shots.len() == 1,
+                    "Orb timing requires one original view"
+                );
+                Some(ReplayTiming::from_game(rt)?)
+            } else {
+                None
+            };
             let mut rows = World::playback(rt, &path, &recording, first, first.lead(), |world| {
                 Display::with(rt, self.no_spectator_glow, |display| {
                     let mut meta = world.player.metadata.clone();
@@ -652,6 +661,9 @@ impl CaptureJob {
                     Ok(rows)
                 })
             })?;
+            if let Some(timing) = &mut timing {
+                timing.restore()?;
+            }
             let modules = rt.host.verify_loaded()?;
             let errors = log.snapshot()?;
             for (_, row) in &mut rows {
