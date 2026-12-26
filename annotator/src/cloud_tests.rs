@@ -16,6 +16,8 @@ struct Fake {
     change: RefCell<Option<(&'static str, Value)>>,
     puts: Cell<usize>,
     uploaded: RefCell<Vec<u8>>,
+    archives: RefCell<Vec<Vec<u8>>>,
+    settle_after_wait: Cell<bool>,
     fail: Cell<&'static str>,
     cents: Cell<u64>,
 }
@@ -29,6 +31,14 @@ impl Fake {
     }
 }
 impl Transport for Fake {
+    fn wait_for_ingest(&self, _: u32) -> bool {
+        if self.settle_after_wait.replace(false) {
+            self.remote.borrow_mut()["status"] = json!("ready");
+            return true;
+        }
+        false
+    }
+
     fn api(&self, path: &str, body: Option<Value>) -> Result<Value> {
         self.calls.borrow_mut().push((path.into(), body.clone()));
         if self.fail.get() == path {
@@ -37,6 +47,8 @@ impl Transport for Fake {
         let b = body.unwrap_or_default();
         Ok(match path {
             "account/summary" => json!({"username":"lab"}),
+            "storage" => json!({"usage":{"storage":{"current":1000,
+                "limit":if self.fail.get()=="quota" {1024} else {200_000}}}}),
             "projects/lab/private" => {
                 let p = self.project.borrow();
                 json!({"project":p.as_ref().ok_or(NotFound)?})
@@ -91,6 +103,7 @@ impl Transport for Fake {
             }
             "upload/signed-url" => {
                 assert_eq!(b["assetId"], "d1");
+                self.uploaded.borrow_mut().clear();
                 if self.multipart.get() {
                     json!({"sessionId":"session_1","multipart":{"partSize":b["totalBytes"].as_u64().unwrap()/2+1,"parts":[{"partNumber":1,"url":"https://s3.amazonaws.com/1?sig=private"},{"partNumber":2,"url":"https://s3.amazonaws.com/2?sig=private"}]}})
                 } else {
@@ -108,7 +121,26 @@ impl Transport for Fake {
                 json!({"success":true,"file":{"size":self.uploaded.borrow().len(),"contentType":"application/zip"}})
             }
             "datasets/lab/demo/ingest" => {
-                assert_eq!(b, json!({"sessionId":"session_1"}));
+                let mut archives = self.archives.borrow_mut();
+                if self.count("storage") != 0 {
+                    let split = ["train", "val"][archives.len()];
+                    assert_eq!(b, json!({"sessionId":"session_1","targetSplit":split}));
+                } else {
+                    assert_eq!(b, json!({"sessionId":"session_1"}));
+                }
+                archives.push(self.uploaded.borrow().clone());
+                if self.count("storage") != 0 {
+                    let mut remote = self.remote.borrow_mut();
+                    let n = archives.len();
+                    remote["imageCount"] = json!(n);
+                    remote["annotationCount"] = json!(n);
+                    remote["splits"] = json!({"train":1,"val":n-1,"test":0,"labeled":n});
+                    remote["updatedAt"] = json!(format!("stamp{n}"));
+                    remote["status"] = json!(if n == 1 { "processing" } else { "ready" });
+                }
+                if self.fail.get() == "lost response" {
+                    bail!("Lost response after ingest");
+                }
                 json!({"jobId":"job1","status":"queued"})
             }
             "datasets/lab/demo" => json!({"dataset":*self.remote.borrow()}),
@@ -209,6 +241,15 @@ impl Fixture {
             state: &self.state,
         }
         .run(a)
+    }
+    fn two_parts(&self) -> Result<Outcome> {
+        fs::create_dir_all(&self.state)?;
+        Session {
+            form: &self.form,
+            api: &self.api,
+            state: &self.state,
+        }
+        .upload(1000)
     }
     fn ready(&self) -> Result<()> {
         self.run(Action::Upload)?;
@@ -358,6 +399,99 @@ fn prepare_checks_private_project_and_never_uses_an_unexpected_model() -> Result
     assert_eq!(f.api.count("models"), 1);
     assert_eq!(f.api.count("training/start"), 0);
     assert_eq!(f.api.count("datasets"), 0);
+    Ok(())
+}
+#[test]
+fn upload_uses_a_single_id_map_and_survives_interrupted_ingest() -> Result<()> {
+    for mode in ["automatic", "processing", "lost response"] {
+        let f = Fixture::new()?;
+        if mode == "automatic" {
+            f.api.settle_after_wait.set(true);
+        } else {
+            f.api.fail.set(mode);
+            assert!(f.two_parts().is_err());
+            assert_eq!(f.api.count("datasets/lab/demo/ingest"), 1);
+            assert!(f.run(Action::Estimate).is_err());
+            assert_eq!(f.api.count("training/start/estimate"), 0);
+            f.api.fail.set("");
+            f.api.remote.borrow_mut()["status"] = json!("ready");
+        }
+        let Outcome::Message(summary) = f.two_parts()? else {
+            panic!()
+        };
+        assert!(summary.starts_with("Verified private dataset"));
+        assert_eq!(f.api.count("datasets"), 1);
+        assert_eq!(f.api.count("datasets/lab/demo/ingest"), 2);
+        assert!(f.two_parts().is_err());
+        assert_eq!(f.api.puts.get(), 2);
+        assert_eq!(f.api.count("training/start"), 0);
+        f.run(Action::Check)?;
+        for (i, split) in ["train", "val"].iter().enumerate() {
+            let archives = f.api.archives.borrow();
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&archives[i]))?;
+            assert_eq!(zip.len(), 3);
+            for name in [
+                format!("images/{split}/a{i}.png"),
+                format!("labels/{split}/a{i}.txt"),
+                "data.yaml".to_owned(),
+            ] {
+                let mut bytes = vec![];
+                zip.by_name(&name)?.read_to_end(&mut bytes)?;
+                assert_eq!(bytes, fs::read(f.form.folder.join(name))?);
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn no_part_after_a_changed_class_map_split_or_short_quota() -> Result<()> {
+    let f = Fixture::new()?;
+    f.api.fail.set("quota");
+    assert!(f.two_parts().is_err());
+    assert_eq!(f.api.count("datasets"), 0);
+    for (name, value) in [
+        ("splits", json!({"train":0,"val":1,"test":0,"labeled":1})),
+        ("annotationCount", json!(0)),
+        ("classNames", json!(["hero_1", "walker"])),
+        ("visibility", json!("public")),
+    ] {
+        let f = Fixture::new()?;
+        assert!(f.two_parts().is_err());
+        f.api.remote.borrow_mut()["status"] = json!("ready");
+        f.api.remote.borrow_mut()[name] = value;
+        assert!(f.two_parts().is_err());
+        assert_eq!(f.api.puts.get(), 1);
+        assert_eq!(f.api.count("datasets/lab/demo/ingest"), 1);
+    }
+    Ok(())
+}
+#[test]
+fn staged_files_still_have_to_match_the_verified_wave() -> Result<()> {
+    let f = Fixture::new()?;
+    let plan = Plan::read(&f.form.folder, 1000)?;
+    let root = &f.form.folder;
+    assert_eq!(plan.only_split(0), Some("train"));
+    assert_eq!(plan.only_split(1), Some("val"));
+    assert!(plan.remaining_bytes(0) > plan.remaining_bytes(1));
+    assert_eq!(plan.remaining_bytes(2), 0);
+    fs::write(root.join("labels/val/a1.txt"), "0 0.5 0.5 0.1 0.1\n")?;
+    assert!(plan.write(1, &root.join("changed.zip")).is_err());
+    assert_eq!(f.api.puts.get(), 0);
+    Ok(())
+}
+#[test]
+fn the_last_lost_response_cannot_duplicate_an_upload() -> Result<()> {
+    let f = Fixture::new()?;
+    f.api.fail.set("lost response");
+    assert!(f.run(Action::Upload).is_err());
+    f.api.fail.set("");
+    assert!(f.run(Action::Check).is_err());
+    f.api.remote.borrow_mut()["status"] = json!("ready");
+    f.run(Action::Upload)?;
+    f.run(Action::Check)?;
+    assert_eq!(f.api.count("datasets"), 1);
+    assert_eq!(f.api.count("upload/signed-url"), 1);
+    assert_eq!(f.api.count("datasets/lab/demo/ingest"), 1);
     Ok(())
 }
 #[test]

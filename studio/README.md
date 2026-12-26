@@ -370,7 +370,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Check the Platform project and model' }
 .\replaylab.cmd cloud check $job $owner $dataset
 ~~~
 
-Prepare creates a missing private project or detection model. It reads both back, rejects a different workspace or a renamed model, and does not start training. Upload sends the verified data privately. It builds and removes a temporary archive for you. If ingestion is processing, repeat check. A changed export needs a new dataset slug. After verification, request a cost estimate.
+Prepare creates a missing private project or detection model. It reads both back, rejects a different workspace or a renamed model, and does not start training. Upload sends the verified data privately. It keeps each image with its labels and the original class map. Large exports are divided into temporary ZIPs of at most 30,000 images with a 3.8 billion byte payload allowance per archive. These fit below the [documented per-upload limits](https://docs.ultralytics.com/platform/data/datasets/). The uploader checks remaining workspace storage for a multi-part dataset and waits for each import to match the cumulative split and annotation counts before sending more. It writes one temporary archive at a time. Allow about 4 GB of free space on the Windows temporary drive.
+
+If the command stops midway, resume with the same upload command and unchanged export. The saved progress contains counts and dataset identity. A lost ingest response can be reconciled only if the remote totals match. A mismatch or uncertain import stops the transfer. When only the final import is processing, repeat the check command. A changed export needs a new dataset slug. After verification, request a cost estimate.
 
 ~~~powershell
 $settings = @($job, $owner, $dataset, $project, $model, '--gpu', 'rtx-4090', '--weights', 'yolo26n.pt', '--epochs', '100', '--imgsz', '640', '--batch', '16')
