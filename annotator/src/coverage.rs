@@ -1792,4 +1792,58 @@ mod scheduler {
         assert_eq!(c.run_with(tmp.path(), &mut fake)?["done"], json!([20]));
         Ok(())
     }
+
+    #[test]
+    fn remove_failed_match_without_discarding_its_wave() -> Result<()> {
+        for (legacy, missing) in [(false, false), (true, false), (false, true), (true, true)] {
+            let tmp = tempfile::tempdir()?;
+            let home = tmp.path();
+            let mut c = job(home)?;
+            c.discover = 0;
+            let mut fake = Fake {
+                replies: [Reply::Ready(true), Reply::Ready(true)].into(),
+                fail_render: true,
+                ..Fake::default()
+            };
+            for mid in [22, 20] {
+                fake.fetch(home, "installed", mid, 48)?;
+            }
+            let mut profile = read(&c.profile)?;
+            profile["matches"] = json!([22]);
+            ledger::replace(&c.profile, &profile)?;
+            assert_eq!(
+                c.run_with(home, &mut fake).unwrap_err().to_string(),
+                "renderer failed"
+            );
+            let path = c.output.join("collection.json");
+            if legacy {
+                let mut state = read(&path)?;
+                state["pending"]["22"] = json!("renderer failed");
+                for key in ["capture_error", "capture_client"] {
+                    state.as_object_mut().unwrap().remove(key);
+                }
+                ledger::replace(&path, &state)?;
+            }
+            if missing {
+                fs::rename(home.join("library/22"), home.join("offline-22"))?;
+            }
+            let saved = c.output.join("collection/22.json");
+            let before = sha(&saved)?;
+            profile["matches"] = json!([20]);
+            ledger::replace(&c.profile, &profile)?;
+            fake.fail_render = false;
+            for _ in 0..2 {
+                let state = c.run_with(home, &mut fake)?;
+                assert_eq!(state["done"], json!([20]));
+                assert_eq!(state["pending"], json!({}));
+                assert!(!has_pending(&c.output)?);
+                assert_eq!(sha(&saved)?, before);
+            }
+            assert_eq!(
+                fake.targets.iter().map(|r| r.0).collect::<Vec<_>>(),
+                [22, 20]
+            );
+        }
+        Ok(())
+    }
 }

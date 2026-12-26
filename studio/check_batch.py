@@ -537,6 +537,21 @@ def check():
         assert read(checkpoint)["done"] == [10]
         assert read(recovery / "waves/10/job.json")["budget_gib"] == 70
         assert read(recovery / "waves/10/job.json")["reserve_gib"] == 2
+        wrong = root / "library/22/22.dem"
+        wrong.parent.mkdir()
+        wrong.write_bytes((root / "library/20/20.dem").read_bytes().replace(b"6965", b"6962"))
+        save(wrong.parent / "verified.json", {
+            "match_id": 22, "client": 6962, "bytes": wrong.stat().st_size, "sha256": sha(wrong)
+        })
+        resume[-1] = "2"
+        save(profile, read(profile) | {"matches": [10, 22]})
+        run(*resume, valid=False)
+        assert "wrong version" in read(checkpoint)["capture_error"]["message"]
+        save(profile, read(profile) | {"matches": [10, 20]})
+        run(*resume)
+        assert read(checkpoint)["done"] == [10, 20]
+        assert "22" not in read(checkpoint)["pending"]
+        assert not json.loads(run("coverage", recovery))["review_required"]
         save(profile, job)
         collection = root / "collect"
         goals = ["--positives", "1", "--instances", "2"]
