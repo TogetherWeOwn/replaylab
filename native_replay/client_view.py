@@ -7,7 +7,7 @@ import struct
 
 from engine_host import F, I, P, S, require
 
-from client_plan import confirm_pose
+from client_plan import FollowShot, confirm_pose, require_view
 from client_start import B, integer, invoke, ptr, shown
 
 Float = C.c_float
@@ -205,14 +205,29 @@ def camera_at(world, observer, request):
     target = invoke(obs, 32, P)
     confirmed = F(P, I)(client_api.local_pawn)(0) == spectator
     require(
-        mode == 4
-        and not target
-        and class_id(rt.modules, spectator) == "C_CitadelObserverPawn@@"
+        class_id(rt.modules, spectator) == "C_CitadelObserverPawn@@"
         and confirmed
         and ptr(spectator) == client_api.observer_pawn_type,
-        "inactive roaming spectator",
+        "Inactive replay observer",
     )
-    confirm_pose(xyz + rot + (fov,), request)
+    if isinstance(request, FollowShot):
+        pawn, meta = actor(p, request.hero, ready=False)
+        require_view(
+            mode == 2
+            and target == pawn
+            and meta["type"] == "player"
+            and class_id(rt.modules, pawn) == "C_CitadelPlayerPawn@@"
+            and integer(pawn + 0x1640) == request.hero_id
+            and C.c_ubyte.from_address(pawn + 0x3EF).value == request.team,
+            "Observer lost the selected hero",
+        )
+        require_view(
+            any(xyz) and math.dist(xyz, meta["scene_origin"]) < 1024,
+            "Unsettled follow camera",
+        )
+    else:
+        require(mode == 4 and not target, "inactive roaming spectator")
+        confirm_pose(xyz + rot + (fov,), request)
     require(
         not B.from_address(ptr(client_api.director_state) + 0x58).value,
         "Client changed spectator director",
@@ -226,7 +241,7 @@ def camera_at(world, observer, request):
     return xyz + rot + (fov,)
 
 
-def completed(world, view, interval):
+def completed(world, view, interval, *, mode=4):
     player = world.player
     client_api = player.runtime.client
     local, session = player.local, world.session
@@ -251,5 +266,5 @@ def completed(world, view, interval):
         "clocks": clocks,
         "camera": view,
         "session_camera": target,
-        "observer_mode": 4,
+        "observer_mode": mode,
     }

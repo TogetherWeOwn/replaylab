@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from engine_host import F, I, P, S, require, rs
 
 from client_demo import WARMUP, World
-from client_plan import Shot
+from client_plan import FollowShot, Shot
 from client_start import B, integer, invoke, ptr, shown
 from client_view import (
     D,
@@ -290,7 +290,7 @@ class HeldView:
 
 def capture(
     world: World,
-    shot: Shot,
+    shot: Shot | FollowShot,
     critical,
     endpoints,
     probes=None,
@@ -306,6 +306,15 @@ def capture(
     rend = host.interfaces["RenderService_001"]
     chain, hwnd = rt.surface.chain, rt.surface.hwnd
     local, session = p.local, world.session
+    follow = isinstance(shot, FollowShot)
+    subjects = (shot.hero,) if follow else (shot.hero, shot.unit)
+    continuing = follow and held is not None
+    lead = shot.tick - p.relative if continuing else WARMUP
+    if follow:
+        require(
+            probes and 1 <= lead <= 128 and probes.lead == lead,
+            "Invalid follow interval",
+        )
     observer = held.observer if held else spectator(p, shot)
     offset = held.last_step if held else 0
     dispatch, event_data, game_time = events(world)
@@ -369,8 +378,8 @@ def capture(
         )
 
     def require_view():
-        view = camera_at(world, observer, shot.pose)
-        for subject in (shot.hero, shot.unit):
+        view = camera_at(world, observer, shot if follow else shot.pose)
+        for subject in subjects:
             measuring = probes and any(
                 a.entity == subject.entity for a in probes.hidden
             )
@@ -400,14 +409,14 @@ def capture(
         and ptr(ptr(scene) + 26 * 8) == scbase + 0x1018D0,
         "Unexpected render device",
     )
-    first_draw = WARMUP + 1 if held else WARMUP - 2
+    first_draw = max(1, lead - 2) if follow else (WARMUP + 1 if held else WARMUP - 2)
     steps = probes.steps() if probes else range(WARMUP + 1)
     for step in steps:
         endpoints.check()
         if held and step == 0:
             require(
-                p.relative == shot.tick
-                and p.tick == shot.engine_tick
+                p.relative == shot.tick - (lead if continuing else 0)
+                and p.tick == shot.engine_tick - (lead if continuing else 0)
                 and frame_identities(p)["identity_sha256"] == held.identity,
                 "Replay changed between cameras",
             )
@@ -419,17 +428,17 @@ def capture(
             invoke(gpu, 171, None, (I, 6))
             host.invoke(rs, 14, None)
             host.invoke("VMaterialSystem2_001", 20, None)
-            if not held and 0 < step <= WARMUP:
+            if (not held or continuing) and 0 < step <= lead:
                 p.deliver(p.read())
-            advancing = WARMUP if held else min(step, WARMUP)
+            advancing = lead if held and not continuing else min(step, lead)
             require(
-                p.relative == shot.tick - WARMUP + advancing
-                and p.tick == shot.engine_tick - WARMUP + advancing,
+                p.relative == shot.tick - lead + advancing
+                and p.tick == shot.engine_tick - lead + advancing,
                 "Missing client tick",
             )
-            if not held and step <= WARMUP:
+            if (not held or continuing) and step <= lead:
                 simulate(world, interval, dispatch, event_data)
-            elif held and step in (4, 5):
+            elif held and not continuing and step in (4, 5):
                 simulate_frame(interval, dispatch, event_data)
             draw = step >= first_draw
             if draw:
@@ -447,9 +456,9 @@ def capture(
                 )
             if probes:
                 probes.begin(p, step)
-            if step >= 3:
+            if step >= 3 or continuing:
                 pre_output(offset + step)
-            if step == 3:
+            if step == 3 and not follow:
                 free_camera(client_api, *observer, shot.pose)
             if draw:
                 require_view()
@@ -497,16 +506,14 @@ def capture(
                 if probes:
                     probes.restore(p)
                 view = require_view()
-                state = completed(world, view, interval)
-                if step <= WARMUP or (
+                state = completed(world, view, interval, mode=2 if follow else 4)
+                if step <= lead or (
                     probes and not probes.primary and probes.sampled(step)
                 ):
                     data = read_buffer(rt)
                 if (not probes and step == WARMUP) or (probes and probes.sampled(step)):
                     state.update(frame_identities(p))
-                    state["subjects"] = [
-                        actor(p, sub)[1] for sub in (shot.hero, shot.unit)
-                    ]
+                    state["subjects"] = [actor(p, sub)[1] for sub in subjects]
                     if probes:
                         rgba = read_buffer(rt) if probes.primary else data
                         probes.measure(p, step, state, rgba)

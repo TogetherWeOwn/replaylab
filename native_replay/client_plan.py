@@ -53,6 +53,24 @@ class Shot:
     build: int
 
 
+@dataclass(frozen=True)
+class FollowShot:
+    match: int
+    tick: int
+    engine_tick: int
+    hero: Subject
+    hero_id: int
+    team: int
+    eye: tuple[float, float]
+    recording: str
+    version: int
+    build: int
+
+    @property
+    def original(self):
+        return self.recording
+
+
 def read_document(path):
     def unique(pairs):
         obj = dict(pairs)
