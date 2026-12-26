@@ -632,6 +632,7 @@ impl CaptureJob {
                             let path = folder.join("arrival.png");
                             save_png(&path, width, height, &arrival)?;
                             row["arrival_sha256"] = json!(sha(&path)?);
+                            row["orb_files_readable"] = json!(rt.host.orb_files()?);
                         }
                         if let Some(probes) = probes {
                             row["visibility_sha256"] = json!(probes.write(width as usize)?);

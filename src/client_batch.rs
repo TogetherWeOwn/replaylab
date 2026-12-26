@@ -1082,6 +1082,19 @@ impl EventBatch {
                         &serde_json::from_value(proof)?,
                         start,
                     )?;
+                    let center = serde_json::from_value(row["center"].clone())?;
+                    let shell = |name| -> Result<_> {
+                        let pixels = image::open(capture.join(name))?.into_rgb8();
+                        Ok(crate::orb_shell::bounds(&pixels, center))
+                    };
+                    item["history"] = json!({
+                        "seek_tick":start,
+                        "index_first_net":row["event"]["launch"]["first_net"],
+                        "client_first_net":frame["frame"]["orb_first_seen_engine_tick"],
+                        "arrival_open_shell":shell("arrival.png")?,
+                        "settled_open_shell":shell("frame.png")?,
+                        "files_readable":frame["orb_files_readable"]
+                    });
                     Some("Orb playback diagnostic only")
                 } else if let Some(units) = &skull_units {
                     let proof = serde_json::from_value(proof)?;

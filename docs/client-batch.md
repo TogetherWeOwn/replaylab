@@ -68,6 +68,8 @@ The regular run starts eight ticks before the target. The diagnostic run seeks 2
 
 Compare `frame.json` → `frame.orb_first_seen_engine_tick` with `event-plan.json` → `rows[0].event.launch.first_net`. The first counts the earliest frame the offline client reported the requested slot and serial during this run. The second comes from the recording index and can be coarser. Neither measures pixels. Remove `--render-classes soul_ready` from both commands to isolate the selection effect. Use new paths each time.
 
+Each completed diagnostic records a `history` object in `result.json`. The two `open_shell` fields contain teal shell bounds or `null`. These fields cannot confirm a closed orb. The `files_readable` map records which particle files and sphere model the client could open from its GAME search path after drawing. An open file alone cannot prove the engine created or drew its effect.
+
 ## Trace hero positions and aim
 
 Run `hero-track` on a verified match in the local library. This reads replay packets without starting the game. Use a new output file. The default keeps every eligible tick. For a smaller file, use `--stride 64` to sample once per second or add `--offset 32` to shift those samples by half a second.
