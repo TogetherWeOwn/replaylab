@@ -94,7 +94,7 @@ struct Rejection {
 }
 
 struct Worker {
-    scripts: tempfile::TempDir,
+    _selection_dir: Option<tempfile::TempDir>,
     game: PathBuf,
     selection: Option<PathBuf>,
 }
@@ -268,20 +268,19 @@ impl HeroArgs {
 
 impl Worker {
     fn new(game: &Path, home: &Path, classes: &[String]) -> Result<Self> {
-        let scripts = tempfile::tempdir()?;
-        for (name, data) in FILES {
-            fs::write(scripts.path().join(name), data)?;
-        }
+        let mut dir = None;
         let selection = if classes.is_empty() {
             None
         } else {
-            let file = scripts.path().join("render-set.json");
+            let tmp = tempfile::tempdir()?;
+            let file = tmp.path().join("render-set.json");
             let units = crate::npc::Catalog::current(home)?.render_units(classes);
             crate::write(&file, &json!({"classes": classes, "units": units}))?;
+            dir = Some(tmp);
             Some(file)
         };
         Ok(Self {
-            scripts,
+            _selection_dir: dir,
             game: game.to_owned(),
             selection,
         })
@@ -296,47 +295,41 @@ impl Worker {
         capture: &Path,
         no_glow: bool,
     ) -> Result<Option<Rejection>> {
-        let mut cmd = Command::new("python");
-        cmd.args(["-I", "-B"])
-            .arg(self.scripts.path().join("play.py"))
-            .arg("--game")
-            .arg(&self.game)
-            .arg("--demo")
-            .arg(demo)
-            .arg("--plan")
-            .arg(plan)
-            .arg("--view")
-            .arg(view.to_string())
-            .args(["--width", "1280", "--measure", "--output"])
-            .arg(capture)
-            .stdin(Stdio::null());
-        if no_glow {
-            cmd.arg("--no-spectator-glow");
+        let job = crate::offline::CaptureJob {
+            request: crate::offline::Request {
+                game: self.game.clone(),
+                demo: demo.to_owned(),
+                plan: plan.to_owned(),
+                view,
+                also: also.to_vec(),
+                device: false,
+                rewrite: None,
+            },
+            output: capture.to_owned(),
+            width: 1280,
+            measure: true,
+            no_spectator_glow: no_glow,
+            render_set: self.selection.clone(),
+        };
+        match job.run() {
+            Ok(()) => {
+                ensure!(capture.is_dir(), "Worker omitted its capture");
+                Ok(None)
+            }
+            Err(error) => {
+                if let Some(held) = error.downcast_ref::<crate::offline::Held>()
+                    && !capture.try_exists()?
+                {
+                    let rejection = Rejection {
+                        status: "held".to_owned(),
+                        reason: held.0.clone(),
+                    };
+                    rejection.check()?;
+                    return Ok(Some(rejection));
+                }
+                Err(error)
+            }
         }
-        if let Some(path) = &self.selection {
-            cmd.arg("--render-set").arg(path);
-        }
-        if !also.is_empty() {
-            cmd.arg("--also").args(also.iter().map(u32::to_string));
-        }
-        let result = cmd
-            .output()
-            .context("Start the replay client worker with Python 3.11 or newer")?;
-        if result.status.success() {
-            ensure!(capture.is_dir(), "Worker omitted its capture");
-            return Ok(None);
-        }
-        if result.status.code() == Some(3) && !capture.try_exists()? {
-            let rejection: Rejection =
-                serde_json::from_slice(&result.stdout).context("Missing camera rejection")?;
-            rejection.check()?;
-            return Ok(Some(rejection));
-        }
-        bail!(
-            "Client worker {}. {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr).trim()
-        )
     }
 
     fn shared_captures(&self, job: &Planned, views: &Cameras) -> Result<()> {

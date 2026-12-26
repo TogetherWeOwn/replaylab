@@ -33,7 +33,7 @@ pub(crate) struct Addition {
     added_pixels: usize,
 }
 
-fn specimen(a: &Actor) -> bool {
+pub(crate) fn specimen(a: &Actor) -> bool {
     a.drawable
         && a.kind == "CNPC_TrooperNeutral"
         && a.team == 4
@@ -50,7 +50,7 @@ fn neighbours((x, y): Point) -> [Point; 4] {
     ]
 }
 
-fn components(mut points: Region, minimum: usize) -> Vec<Region> {
+pub(crate) fn components(mut points: Region, minimum: usize) -> Vec<Region> {
     let mut result = Vec::new();
     while let Some(first) = points.pop_first() {
         let mut group = Region::from([first]);

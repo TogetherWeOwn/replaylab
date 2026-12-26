@@ -1,0 +1,136 @@
+//! Apply local display choices only while the offline client has a replay open.
+use super::{ffi::*, start::Runtime};
+use anyhow::{Context, Result, ensure};
+use std::ffi::CString;
+
+pub(super) const GLOW: [&str; 2] = [
+    "citadel_player_glow_disabled",
+    "citadel_trooper_glow_disabled",
+];
+
+pub(super) struct Variables {
+    tier: P,
+    pub service: P,
+}
+pub(super) struct Setting {
+    reference: [P; 2],
+    set: P,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Value {
+    Bool(bool),
+    Int(I),
+    Float(f32),
+}
+impl Variables {
+    pub fn new(rt: &Runtime) -> Result<Self> {
+        let tier = rt.host.module("tier0")?.base;
+        let service = ptr(tier + 0x3a1768);
+        ensure!(
+            service != 0 && ptr(service) == tier + 0x313208,
+            "Unexpected variable service"
+        );
+        Ok(Self { tier, service })
+    }
+    pub fn lookup(&self, name: &str) -> Result<Option<Setting>> {
+        let text = CString::new(name)?;
+        let mut key = 0xffffffffu64;
+        let buffer = out(&mut key);
+        ensure!(
+            method!(self.service,11,P,P=>buffer,S=>text.as_ptr(),I=>0) == buffer,
+            "Variable lookup failed"
+        );
+        if key & 0xffff == 0xffff {
+            return Ok(None);
+        }
+        let mut reference = [0usize; 2];
+        call!(self.tier+0x20ebb0,P,P=>out(&mut reference),u64=>key,I=>-1);
+        ensure!(
+            reference[1] != 0 && cstring(ptr(reference[1]))? == name,
+            "Unexpected variable"
+        );
+        Ok(Some(Setting {
+            reference,
+            set: self.tier + 0x210470,
+        }))
+    }
+}
+impl Setting {
+    pub fn read(&self) -> Result<Value> {
+        let obj = self.reference[1];
+        let value = obj + 0x58;
+        Ok(match read::<i16>(obj + 0x28) {
+            0 => Value::Bool(flag(value)),
+            5 => Value::Int(int(value)),
+            9 => Value::Float(float(value)),
+            _ => anyhow::bail!("Unexpected variable type"),
+        })
+    }
+    pub fn apply(&mut self, text: &str) -> Result<()> {
+        let text = CString::new(text)?;
+        call!(self.set,(),P=>out(&mut self.reference),I=>0,S=>text.as_ptr());
+        Ok(())
+    }
+}
+pub(super) struct Display(Vec<(Setting, bool)>);
+impl Display {
+    fn disable(rt: &Runtime) -> Result<Self> {
+        let variables = Variables::new(rt)?;
+        let mut settings = Self(vec![]);
+        for name in GLOW {
+            let item = variables
+                .lookup(name)?
+                .context("Missing spectator display switch")?;
+            let Value::Bool(old) = item.read()? else {
+                anyhow::bail!("Expected a replay display switch")
+            };
+            settings.0.push((item, old));
+            if !old {
+                settings.0.last_mut().unwrap().0.apply("1")?;
+            }
+        }
+        settings.check()?;
+        Ok(settings)
+    }
+    pub fn check(&self) -> Result<()> {
+        for (setting, _) in &self.0 {
+            ensure!(
+                setting.read()? == Value::Bool(true),
+                "Spectator glow changed"
+            );
+        }
+        Ok(())
+    }
+    fn restore(&mut self) -> Result<()> {
+        while let Some((mut item, old)) = self.0.pop() {
+            if !old {
+                item.apply("0")?;
+                ensure!(
+                    item.read()? == Value::Bool(false),
+                    "Could not restore spectator glow"
+                );
+            }
+        }
+        Ok(())
+    }
+    pub fn with<T>(
+        rt: &Runtime,
+        no_glow: bool,
+        action: impl FnOnce(Option<&Display>) -> Result<T>,
+    ) -> Result<T> {
+        if !no_glow {
+            return action(None);
+        }
+        let mut settings = Self::disable(rt)?;
+        let value = action(Some(&settings));
+        let check = settings.check();
+        settings.restore()?;
+        check?;
+        value
+    }
+}
+impl Drop for Display {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}

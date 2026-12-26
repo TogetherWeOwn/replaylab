@@ -1,0 +1,375 @@
+//! Render a settled camera while the replay clock stays fixed for visibility passes.
+use super::{
+    Shot,
+    boundary::Offline,
+    diagnostics::Listener,
+    ffi::*,
+    host::RS,
+    player::{Player, WARMUP, World},
+    stage,
+    start::Runtime,
+    surface::shown,
+    view::{Camera, Observer, completed},
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+struct Graphics<'a> {
+    scene: P,
+    service: P,
+    gpu: P,
+    device: P,
+    pool: P,
+    chain: P,
+    hwnd: P,
+    thread_id: u32,
+    messages: &'a Listener,
+}
+impl<'a> Graphics<'a> {
+    fn new(rt: &Runtime, messages: &'a Listener) -> Result<Self> {
+        let surface = rt.target()?;
+        let host = rt.host;
+        let scene = host.get("SceneSystem_002")?;
+        let scbase = host.module("scenesystem")?.base;
+        ensure!(
+            slot(scene, 193) == scbase + 0x145b90
+                && slot(scene, 194) == scbase + 0x145c50
+                && slot(scene, 26) == scbase + 0x1018d0,
+            "Scene lock interface differs"
+        );
+        let thread_id = unsafe { GetCurrentThreadId() };
+        ensure!(thread_id != 0, "Unknown thread");
+        let tier = host.module("tier0")?;
+        let pool = ptr(tier.symbol(c"g_pThreadPool")?);
+        ensure!(
+            pool != 0 && slot(pool, 18) == tier.base + 0xa5280,
+            "Invalid thread pool"
+        );
+        ensure!(
+            ptr(rt.client.server_engine) == host.get("Source2EngineToServer001")?
+                && ptr(rt.client.physics) == host.get("VPhysics2_Interface_001")?,
+            "Missing frame service"
+        );
+        let gpu = host.get("RenderDevice003")?;
+        let device = ptr(gpu + 0x1f1 * 8);
+        let dx = host.module("rendersystemdx11")?.base;
+        ensure!(
+            device != 0
+                && device == rt.device
+                && slot(gpu, 16) == dx + 0x3f780
+                && slot(gpu, 17) == dx + 0x2e790
+                && slot(gpu, 18) == dx + 0x2e840
+                && slot(gpu, 74) == dx + 0x3fa20,
+            "Frame device mismatch"
+        );
+        Ok(Self {
+            scene,
+            service: host.get("RenderService_001")?,
+            gpu,
+            device,
+            pool,
+            chain: surface.chain,
+            hwnd: surface.hwnd,
+            thread_id,
+            messages,
+        })
+    }
+    fn owned(&self) -> bool {
+        read::<u32>(self.scene + 0x2b88) == self.thread_id
+    }
+    fn check_lock(&self) -> Result<()> {
+        ensure!(
+            read::<u16>(self.scene + 0x2b84) == 1 && self.owned(),
+            "Scene lock mismatch"
+        );
+        Ok(())
+    }
+    fn enter(&self) -> Result<()> {
+        method!(self.scene, 193, ());
+        self.check_lock()
+    }
+    fn leave(&self) -> Result<()> {
+        self.check_lock()?;
+        method!(self.scene,194,(),B=>true);
+        ensure!(!self.owned(), "Unbalanced scene lock");
+        Ok(())
+    }
+    fn locked<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.enter()?;
+        let result = action();
+        if self.owned() {
+            self.leave()?;
+        }
+        result
+    }
+    fn check(&self, point: &str) -> Result<()> {
+        let hr = method!(self.device, 39, I);
+        self.messages.check()?;
+        ensure!(
+            hr == 0 && !shown(self.hwnd),
+            "Graphics unavailable at {point} {hr:#x}"
+        );
+        Ok(())
+    }
+    fn request(&self, step: I, first: bool, session: P) -> Result<()> {
+        self.check("preflight")?;
+        ensure!(
+            int(self.gpu + 0x20) == step && (first || flag(session + 0x32c3)),
+            "Graphics and loop clocks disagree"
+        );
+        method!(self.service, 36, ());
+        ensure!(
+            method!(self.service, 37, B) && !shown(self.hwnd),
+            "Hidden frame request failed"
+        );
+        Ok(())
+    }
+    fn flush(&self, world: &World, draw: bool) -> Result<()> {
+        self.leave()?;
+        method!(self.scene, 26, B);
+        method!(self.pool, 18, B);
+        self.enter()?;
+        if draw {
+            world.change_thread(false)?;
+            self.check("completed scene")?;
+            method!(self.gpu, 17, ());
+            method!(self.gpu,18,(),P=>self.chain);
+            self.check("flushed")?;
+        }
+        Ok(())
+    }
+    fn present(&self, rt: &Runtime, dt: f32, draw: bool, endpoints: &mut Offline) -> Result<()> {
+        self.check("leaving")?;
+        let before = int(self.gpu + 0x20);
+        let presented = method!(self.gpu,16,B,P=>if draw{self.chain}else{0},P=>0,I=>0,I=>0);
+        ensure!(int(self.gpu + 0x20) == before + 1, "Frame clock mismatch");
+        self.check("closed")?;
+        rt.end_frame(dt)?;
+        endpoints.check()?;
+        ensure!(presented == draw, "Unexpected presentation status");
+        Ok(())
+    }
+}
+pub(super) struct HeldView {
+    observer: Observer,
+    last_step: u32,
+    identity: String,
+}
+pub(super) struct Capture {
+    pub pixels: Vec<u8>,
+    pub frame: Value,
+    pub held: HeldView,
+}
+pub(super) trait Samples {
+    fn last_step(&self) -> u32;
+    fn sampled(&self, step: u32) -> bool;
+    fn is_hidden(&self, id: u16) -> bool;
+    fn begin(&mut self, p: &Player, step: u32) -> Result<()>;
+    fn restore(&mut self, p: &Player) -> Result<()>;
+    fn measure(&mut self, p: &Player, step: u32, frame: &Value, pixels: &[u8]) -> Result<()>;
+}
+pub(super) struct Sequence<'a, 'b> {
+    pub world: &'a World<'b>,
+    pub messages: &'a Listener,
+    pub shot: &'a Shot,
+    pub follow: Option<(u32, u8)>,
+    pub advance_free: bool,
+    pub held: Option<&'a HeldView>,
+}
+impl Sequence<'_, '_> {
+    fn subjects(&self, samples: Option<&dyn Samples>, at_end: bool) -> Result<Vec<Value>> {
+        let p = &self.world.player;
+        let mut subjects = Vec::with_capacity(2);
+        let event = self.shot.unit.event.is_some();
+        for subject in [&self.shot.hero, &self.shot.unit] {
+            if !at_end
+                && subject
+                    .event
+                    .as_ref()
+                    .is_some_and(|e| p.relative() < e.tick)
+            {
+                continue;
+            }
+            let ready = !(event || samples.is_some_and(|s| s.is_hidden(subject.entity)));
+            subjects.push(p.actor(subject, ready)?.1);
+            if self.follow.is_some() {
+                break;
+            }
+        }
+        Ok(subjects)
+    }
+    fn camera(&self, observer: Observer, samples: Option<&dyn Samples>) -> Result<Camera> {
+        let view = observer.camera(self.world, self.shot, self.follow)?;
+        self.subjects(samples, false)?;
+        Ok(view)
+    }
+    pub fn capture(
+        &self,
+        endpoints: &mut Offline,
+        mut samples: Option<&mut dyn Samples>,
+    ) -> Result<Capture> {
+        let world = self.world;
+        let p = &world.player;
+        let rt = p.rt;
+        let host = rt.host;
+        let shot = self.shot;
+        let follow = self.follow.is_some();
+        let held = self.held.is_some();
+        ensure!(
+            !self.advance_free || (held && samples.is_some() && !follow),
+            "Invalid free camera continuation"
+        );
+        let continuing = (follow || self.advance_free) && held;
+        let lead = if continuing {
+            shot.tick
+                .checked_sub(p.relative())
+                .context("Camera before held frame")?
+        } else {
+            WARMUP
+        };
+        if follow || self.advance_free {
+            ensure!(
+                samples.is_some() && (1..=128).contains(&lead),
+                "Invalid replay interval"
+            );
+        }
+        let (observer, offset) = match self.held {
+            Some(h) => (h.observer, h.last_step),
+            None => (Observer::new(p, shot)?, 0),
+        };
+        let dt = float(p.local + 0xe4);
+        ensure!(dt > 0. && dt < 0.1, "Invalid client tick interval");
+        let gfx = Graphics::new(rt, self.messages)?;
+        let pose_start = if self.advance_free { lead } else { 0 };
+        let first_draw = pose_start
+            + if follow {
+                lead.saturating_sub(2).max(1)
+            } else if held {
+                WARMUP + 1
+            } else {
+                WARMUP - 2
+            };
+        let mut pixels = Vec::new();
+        let mut final_frame = None;
+        let mut step = 0;
+        stage("rendering", "settled camera");
+        loop {
+            endpoints.check()?;
+            if let Some(h) = self.held
+                && step == 0
+            {
+                let shift = if continuing { lead } else { 0 };
+                ensure!(
+                    p.relative() + shift == shot.tick
+                        && p.tick() + shift == shot.engine_tick
+                        && p.identities()?.1 == h.identity,
+                    "Replay changed between cameras"
+                );
+                endpoints.check()?;
+                step += 1;
+                continue;
+            }
+            gfx.locked(|| {
+                gfx.check("enter")?;
+                method!(gfx.gpu,171,(),I=>6);
+                core_call!(host, RS, 14, ());
+                core_call!(host, "VMaterialSystem2_001", 20, ());
+                if (!held || continuing) && step > 0 && step <= lead {
+                    p.next()?;
+                }
+                let advancing = if held && !continuing {
+                    lead
+                } else {
+                    step.min(lead)
+                };
+                ensure!(
+                    p.relative() + lead - advancing == shot.tick
+                        && p.tick() + lead - advancing == shot.engine_tick,
+                    "Missing client tick"
+                );
+                if (!held || continuing) && step <= lead {
+                    world.simulate(dt)?;
+                } else if held && !follow && (pose_start + 4..=pose_start + 5).contains(&step) {
+                    world.simulate_frame(dt)?;
+                }
+                let draw = step >= first_draw;
+                if draw {
+                    self.camera(observer, samples.as_deref())?;
+                    gfx.request((offset + step) as I, step == first_draw, world.session)?;
+                    if let Some(s) = samples.as_deref_mut() {
+                        s.begin(p, step)?;
+                    }
+                }
+                if step >= 3 || continuing {
+                    world.pre_output((offset + step) as I, dt)?;
+                }
+                if step == pose_start + 3 && !follow {
+                    observer.roam(rt, shot.pose)?;
+                }
+                if draw {
+                    self.camera(observer, samples.as_deref())?;
+                    gfx.check("pre-output")?;
+                    method!(gfx.gpu,171,(),I=>1);
+                    world.output(dt)?;
+                } else {
+                    world.advance_without_drawing()?;
+                    method!(gfx.scene, 144, ());
+                    method!(gfx.gpu,171,(),I=>1);
+                }
+                gfx.flush(world, draw)?;
+                if draw {
+                    if let Some(s) = samples.as_deref_mut() {
+                        s.restore(p)?;
+                    }
+                    let view = self.camera(observer, samples.as_deref())?;
+                    let mut state =
+                        completed(world, view, f64::from(dt), if follow { 2 } else { 4 })?;
+                    let sampled = samples.as_ref().map_or(step == WARMUP, |s| s.sampled(step));
+                    if step <= lead || sampled {
+                        let readout = rt.target()?.rgba()?;
+                        if sampled {
+                            let (count, identity) = p.identities()?;
+                            state["entities"] = json!(count);
+                            state["identity_sha256"] = json!(identity);
+                            state["subjects"] = json!(self.subjects(None, true)?);
+                            if let Some(s) = samples.as_deref_mut() {
+                                s.measure(p, step, &state, &readout)?;
+                            }
+                            if final_frame.is_none() {
+                                pixels = readout;
+                            }
+                            final_frame = Some(state);
+                        }
+                    }
+                    gfx.check("readback")?;
+                }
+                gfx.present(rt, dt, draw, endpoints)
+            })?;
+            let last = samples.as_ref().map_or(WARMUP, |s| s.last_step());
+            ensure!(step <= last && last <= 4096, "Invalid capture sequence");
+            if step == last {
+                break;
+            }
+            step += 1;
+        }
+        gfx.check("finished")?;
+        let frame = final_frame.context("No recorded image")?;
+        ensure!(
+            frame["tick"] == shot.tick && frame["engine_tick"] == shot.engine_tick,
+            "Mismatched final tick"
+        );
+        let identity = frame["identity_sha256"]
+            .as_str()
+            .context("No identities")?
+            .to_owned();
+        Ok(Capture {
+            pixels,
+            frame,
+            held: HeldView {
+                observer,
+                last_step: offset + step,
+                identity,
+            },
+        })
+    }
+}
