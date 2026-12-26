@@ -833,7 +833,10 @@ mod tests {
         p.save()?;
         let mut legacy = serde_json::to_value(&p)?;
         legacy.as_object_mut().unwrap().remove("source_classes");
-        legacy["frames"][0].as_object_mut().unwrap().remove("replay");
+        legacy["frames"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("replay");
         let state = root.join(STATE);
         fs::write(&state, legacy.to_string())?;
         let reopened = Project::open(root)?;

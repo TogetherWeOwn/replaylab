@@ -701,6 +701,10 @@ def refilter(root, output, names):
         not output.exists() and not output.is_relative_to(root),
         "Select a new output outside the original dataset",
     )
+    require(
+        not (root / "review-classes.json").exists(),
+        "Cannot filter an unresolved review. Open the job in Annotate and export confirmed frames.",
+    )
     report = verify(root)
     available = read(root / "classes.json")
     classes = selected(names)
