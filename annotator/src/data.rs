@@ -672,6 +672,48 @@ impl Project {
         Ok(f.boxes.len() - n)
     }
     pub fn export(&self, out: &Path) -> Result<usize> {
+        self.export_with_masks(out, &BTreeMap::new())
+    }
+
+    /// Keep automatic rows in their original audit format. An imported mask is
+    /// never a human review, and a saved edit must never be auto-confirmed.
+    pub fn collect_wave(root: &Path, out: &Path) -> Result<bool> {
+        crate::dataset::verify(root, false)?;
+        let mut p = Self::open(root)?;
+        let mut masks = BTreeMap::new();
+        if !root.join(STATE).try_exists()? {
+            for line in fs::read_to_string(root.join("audit.jsonl"))?.lines() {
+                let row: Value = serde_json::from_str(line)?;
+                let id = row["id"].as_str().context("Missing ID")?;
+                let split = row["split"].as_str().context("Missing split")?;
+                let path = p.root.join("images").join(split).join(format!("{id}.png"));
+                ensure!(
+                    row["mask"]
+                        .as_str()
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                        && row["objects"]
+                            .as_array()
+                            .is_some_and(|items| !items.is_empty()
+                                && items
+                                    .iter()
+                                    .all(|o| o["pixels"].as_u64().is_some_and(|n| n > 0))),
+                    "Missing measured objects"
+                );
+                masks.insert(path, row);
+            }
+            for frame in &mut p.frames {
+                if masks.contains_key(&frame.path) {
+                    frame.confirmed = true;
+                }
+            }
+        }
+        if p.frames.iter().any(|f| !f.confirmed) {
+            return Ok(false);
+        }
+        p.export_with_masks(out, &masks)?;
+        Ok(true)
+    }
+    fn export_with_masks(&self, out: &Path, masks: &BTreeMap<PathBuf, Value>) -> Result<usize> {
         ensure!(!out.exists(), "Choose a new export folder");
         let keys = self.export_ids()?;
         ensure!(!self.selected.is_empty(), "Select at least one class");
@@ -751,7 +793,7 @@ impl Project {
                 "Repeated image {}",
                 f.path.display()
             );
-            let id = if measured {
+            let id = if measured || masks.contains_key(&f.path) {
                 f.path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -829,11 +871,21 @@ impl Project {
             fs::write(label, &txt)?;
             preview::draw(im, &marks, &keys, &keys)
                 .save(dest.join(format!("previews/{s}-{id}.png")))?;
-            writeln!(
-                audit,
-                "{}",
-                json!({"id":id,"split":s,"group":group,"match":replay.match_id,"recording":replay.demo_sha256,"image":hash(&fs::read(png)?),"labels":hash(txt.as_bytes()),"boxes":labels,"reviewed":!measured,"event_original":origin,"evidence":f.evidence})
-            )?;
+            if let Some(original) = masks.get(&f.path) {
+                let mut row = original.clone();
+                ensure!(
+                    row["image"] == f.hash && row["split"] == *s && row["id"] == id,
+                    "Measured frame changed"
+                );
+                row["labels"] = json!(hash(txt.as_bytes()));
+                writeln!(audit, "{row}")?;
+            } else {
+                writeln!(
+                    audit,
+                    "{}",
+                    json!({"id":id,"split":s,"group":group,"match":replay.match_id,"recording":replay.demo_sha256,"image":hash(&fs::read(png)?),"labels":hash(txt.as_bytes()),"boxes":labels,"reviewed":!measured,"event_original":origin,"evidence":f.evidence})
+                )?;
+            }
             splits.insert(s.as_str());
         }
         drop(audit);

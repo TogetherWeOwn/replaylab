@@ -368,7 +368,17 @@ pub fn run(args: &[OsString]) -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&crate::coverage::report(&folder, None, &goals)?)?
         ),
-        Action::Collect(action) => println!("{}", serde_json::to_string_pretty(&action.run()?)?),
+        Action::Collect(action) => {
+            let state = action.run()?;
+            println!("{}", serde_json::to_string_pretty(&state)?);
+            if action.continuous && state["reason"] != "paused" {
+                ensure!(
+                    state["reason"] == "complete",
+                    "Collection incomplete ({})",
+                    state["reason"]
+                );
+            }
+        }
         Action::Player(request) => request.render()?,
         Action::Gui { profile, dataset } => crate::desktop::open(profile, dataset)?,
         Action::Plan { profile } => {

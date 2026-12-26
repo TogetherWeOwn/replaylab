@@ -666,6 +666,50 @@ def check():
         assert read(waves / "collection.json")["done"] == [10, 20]
         assert json.loads(run("coverage", waves))["classes"][0]["instances"] == 1
         run("platform", waves, root / "events-waves.zip")
+        both = measured / "grouped"
+        save(profile, job | {"classes": ["deadhead", "hero_1"], "matches": [10, 20]})
+        args = [
+            "collect",
+            profile,
+            both,
+            "--continuous",
+            "--max-matches",
+            "2",
+            "--positives",
+            "1",
+            "--instances",
+            "2",
+        ]
+        for _ in range(2):
+            run(*args, valid=False)
+            result = read(both / "collection.json")
+            assert result["done"] == [10, 20] and result["reason"] == "wave limit", (
+                result
+            )
+            assert result["coverage"]["review_required"] is False
+            assert [
+                (r["key"], r["positives"], r["instances"])
+                for r in result["coverage"]["classes"]
+            ] == [("deadhead", 1, 1), ("hero_1", 1, 1)]
+        run(*args[:-1], "1")
+        run("platform", both, root / "combined.zip")
+        unconfirmed = root / "grouped-proposals"
+        run("collect", profile, unconfirmed, "--continuous", valid=False)
+        hold = read(unconfirmed / "collection.json")
+        assert hold["reason"] == "review" and hold["done"] == []
+        assert json.loads(run("coverage", unconfirmed))["review_required"]
+        assert not (unconfirmed / "active.json").exists()
+        small = json.loads(run("states", "--preset", "shootable-small"))["classes"]
+        assert json.loads(run("states", "--preset", "shootable-small-with-souls"))[
+            "classes"
+        ] == small + ["soul_ready"]
+        save(profile, job | {"classes": ["neutral_midboss"]})
+        run("collect", profile, root / "manual", "--continuous", valid=False)
+        manual = read(root / "manual/collection.json")
+        assert (
+            manual["reason"] == "manual classes require review"
+            and not manual["coverage"]["complete"]
+        )
         save(profile, job | {"classes": ["soul_ready"]})
         blocked = root / "all-held"
         for _ in range(2):

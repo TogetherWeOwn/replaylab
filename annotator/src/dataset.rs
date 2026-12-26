@@ -34,6 +34,15 @@ fn labels(keys: &[String], objects: &[Value], size: u32) -> Result<String> {
     Ok(text)
 }
 
+#[derive(Debug)]
+pub struct NoEligibleFrames(std::path::PathBuf);
+impl std::fmt::Display for NoEligibleFrames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "No eligible frames. Inspect {}", self.0.display())
+    }
+}
+impl std::error::Error for NoEligibleFrames {}
+
 pub struct Export<'a> {
     root: &'a Path,
     keys: Vec<String>,
@@ -295,7 +304,7 @@ impl<'a> Export<'a> {
                 &mut file,
             )?;
             file.persist(&path)?;
-            anyhow::bail!("No eligible frames. Inspect {}", path.display());
+            return Err(NoEligibleFrames(path).into());
         }
         Ok(())
     }

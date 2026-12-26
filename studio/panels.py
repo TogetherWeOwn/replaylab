@@ -372,6 +372,7 @@ class Jobs(ttk.Frame):
         for text, key in [
             ("Shootable", "shootable"),
             ("Small only", "shootable-small"),
+            ("Small + souls", "shootable-small-with-souls"),
             ("Open souls", "souls"),
             ("Exclude large", "exclude"),
         ]:
@@ -459,7 +460,9 @@ class Jobs(ttk.Frame):
             if name == "exclude"
             else spec["shootable_for_souls" if name == "souls" else "shootable"]
         )
-        if name in ("exclude", "shootable-small"):
+        if name == "shootable-small-with-souls":
+            keys.add("soul_ready")
+        if name in ("exclude", "shootable-small", "shootable-small-with-souls"):
             keys.difference_update(spec["large"])
         self.classbox.selection_clear(0, "end")
         for i, k in enumerate(lib.ENTITIES):

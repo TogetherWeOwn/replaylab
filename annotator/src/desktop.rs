@@ -398,6 +398,7 @@ impl Desktop {
             for (label, preset) in [
                 ("Shootable", "shootable"),
                 ("Small only", "shootable-small"),
+                ("Small + souls", "shootable-small-with-souls"),
                 ("Open souls", "souls"),
                 ("Events", "events"),
             ] {
