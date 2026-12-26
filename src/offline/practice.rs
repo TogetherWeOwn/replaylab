@@ -77,22 +77,27 @@ pub(super) fn game_path(game: Option<&Path>) -> Result<PathBuf> {
     Ok(active)
 }
 pub(super) fn destination<'a>(out: &'a Path, inputs: &[&Path]) -> Result<&'a Path> {
+    ensure!(
+        out.file_name().is_some() && !out.try_exists()? && !out.is_symlink(),
+        "Expected a new output directory"
+    );
     let parent = out.parent().context("Invalid output folder")?;
-    let anchor = parent
-        .ancestors()
-        .find(|p| p.exists())
-        .context("No output parent")?
-        .canonicalize()?;
+    let mut anchor = parent;
+    while !anchor.try_exists()? {
+        ensure!(
+            anchor.file_name().is_some() && !anchor.is_symlink(),
+            "Ambiguous output directory"
+        );
+        anchor = anchor.parent().context("No output parent")?;
+    }
+    let existing = anchor.canonicalize()?;
+    ensure!(existing.is_dir(), "Output parent is not a directory");
     for root in inputs {
         ensure!(
-            !anchor.starts_with(root.canonicalize()?),
+            !existing.starts_with(root.canonicalize()?),
             "Keep output outside the game and input folders"
         );
     }
-    ensure!(
-        !out.try_exists()? && !out.is_symlink(),
-        "Destination already exists"
-    );
     Ok(parent)
 }
 impl PracticeCommand {
@@ -348,6 +353,19 @@ mod tests {
         assert!(destination(&path, &[&input]).is_err());
         assert!(!input.join("new").exists());
         assert!(!t.path().join("missing").exists());
+        Ok(())
+    }
+    #[test]
+    fn parent_components_work_when_the_real_parent_can_be_checked() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let first = t.path().join("game");
+        let second = t.path().join("practice");
+        std::fs::create_dir(&first)?;
+        std::fs::create_dir(&second)?;
+        let inputs = [&*first, &*second];
+        assert!(destination(&first.join("../results/next"), &inputs).is_ok());
+        assert!(destination(&first.join("../practice/results/next"), &inputs).is_err());
+        assert!(destination(&t.path().join("practice"), &inputs).is_err());
         Ok(())
     }
 }
