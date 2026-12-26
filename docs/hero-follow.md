@@ -2,7 +2,7 @@
 
 Use these commands to follow the same hero across a finished replay. You can show the hero, hide the hero from the draw or capture both versions. ReplayLab saves review images without a HUD. It produces no annotations in this mode.
 
-Use the Windows release executable, Python 3.11 or newer on PATH and a verified match in the local library. For rendering, close Deadlock and keep the matching Steam installation available. Put all output outside the game and repository. Use a fresh path for each run.
+Use the Windows release executable and a verified match in the local library. For rendering, close Deadlock and keep the matching Steam installation available. Put all output outside the game and repository. Use a fresh path for each run.
 
 ## Count the images first
 
@@ -37,7 +37,7 @@ Use `visible` for ordinary spectator views, `hidden` to omit the followed charac
 
 Inspect each output folder's PNGs beside its `review.json`. Check the warnings and missing resource names. A working camera can still show wall fades or spectator effects. Both versions follow the same pawn in the replay. Hiding affects the draw. It leaves movement, camera collision and the rest of the simulation intact. Projectiles, particles, shadows or equipment can have separate owners. Check their appearance before selecting frames.
 
-Each worker checks the selected pawn, the replay clock, the camera and a repeat depth draw. In paired mode the two passes must agree on the camera and scene. Hiding must reveal at least one farther pixel and bring no depth pixel closer. A sequence uses separate workers for the two settings. A single pair starts hidden and restores the hero while the scene stays frozen. A change count alone does not establish a label. A failed view check splits a group for individual retries. A held observation records its reason without an image. The opening sequence may use a distant cinematic camera. ReplayLab holds those views if the camera is too far from the pawn. Invalid inputs and engine errors stop the run.
+Each worker checks the selected pawn, the replay clock, the camera and a repeat depth draw. In paired mode the two passes must agree on the camera and scene. Hiding must reveal at least one farther pixel and bring no depth pixel closer. A sequence uses separate workers for the two settings. A single pair starts hidden and restores the hero while the scene stays frozen. A change count alone does not establish a label. ReplayLab checks the original player and camera for each repeated draw. The Rust heatmap reader accepts previously sealed review folders. Resume a capture with the version that created it. A failed view check splits a group for individual retries. A held observation records its reason without an image. The opening sequence may use a distant cinematic camera. ReplayLab holds those views if the camera is too far from the pawn. Invalid inputs and engine errors stop the run.
 
 Restart with the same executable, track, recording, installation and options. Add `--resume` to reuse verified work. Each group holds up to eight views by default. Change `--chunk` to a number from 1 to 32 on a new run to trade restart cost against startup time. A gap larger than 128 ticks requires a new worker. Keep the two versions and every view of one match together in any later dataset split.
 

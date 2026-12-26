@@ -330,7 +330,7 @@ fn bindings(files: &BTreeMap<String, String>, profile: &str) -> Result<Option<Ex
     Ok(variant.extended_build)
 }
 
-fn recorded_world(groups: &Value, match_id: Option<u32>, build: u64) -> bool {
+pub(crate) fn recorded_world(groups: &Value, match_id: Option<u32>, build: u64) -> bool {
     let Some(groups) = groups.as_array() else {
         return false;
     };
