@@ -18,6 +18,33 @@ pub fn type_key(class: &str) -> String {
     format!("net_{}", class.to_ascii_lowercase())
 }
 
+pub fn item_alias(class: &str, team: u8) -> Option<&'static str> {
+    Some(match class {
+        "CCitadel_Destroyable_Building" => match team {
+            2 => "shrine_amber",
+            3 => "shrine_sapphire",
+            _ => return None,
+        },
+        "CCitadel_Priest_SlideTrap" => "priest_slide_trap",
+        "CCitadel_BreakableProp" => "breakable_prop",
+        "CCitadel_Pickup_ArtistDrawing" => "pickup_artist_drawing",
+        "CCitadel_Pickup_AssignedCurrencies" => "pickup_assigned_currencies",
+        "CCitadel_Pickup_Gold" => "pickup_gold",
+        "CCitadel_Pickup_Health" => "pickup_health",
+        "CCitadel_Pickup_Modifier" => "pickup_modifier",
+        "CCitadel_Pickup_NecroDeath" => "pickup_necro_death",
+        "CCitadel_Pickup_SoulBag" => "pickup_soul_bag",
+        "CCitadel_Hideout_Ball" => "citadel_hideout_ball",
+        "CCitadelViscousBall" => "citadel_viscous_ball",
+        "CCitadel_FissureWall" => "citadel_fissure_wall",
+        "CCitadel_Bounce_Pad" => "citadel_bounce_pad",
+        "CCitadel_CatAnimating" => "citadel_cat_animating",
+        "CCitadel_SpiderAnimating" => "citadel_spider_animating",
+        "CCitadel_Artist_StrokeBlocker" => "citadel_artist_strokeblocker",
+        _ => return None,
+    })
+}
+
 pub fn state_key(class: &str, field: &str, value: i32) -> String {
     let sign = if value < 0 { "minus_" } else { "" };
     format!(

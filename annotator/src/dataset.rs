@@ -1,4 +1,4 @@
-use crate::{data, library::*, preview};
+use crate::{data, library::*, preview, transient::ReviewTarget};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -32,6 +32,154 @@ fn labels(keys: &[String], objects: &[Value], size: u32) -> Result<String> {
         ));
     }
     Ok(text)
+}
+
+fn review_targets(row: &Value, study: &Value, proof: &Value) -> Result<Vec<ReviewTarget>> {
+    let advertised = row["status"] == "review_recorded_entities";
+    if !advertised {
+        ensure!(
+            row.get("manual").is_none() && study.get("manual").is_none(),
+            "Unreported manual targets"
+        );
+        return Ok(vec![]);
+    }
+    let targets: Vec<ReviewTarget> = serde_json::from_value(row["manual"].clone())?;
+    let select = &proof["selection"];
+    let classes = select["classes"]
+        .as_array()
+        .context("Missing selected states")?;
+    let excluded = select["excluded"]
+        .as_array()
+        .context("Missing exclusions")?;
+    ensure!(
+        !targets.is_empty() && row["manual"] == study["manual"],
+        "Changed review targets"
+    );
+    let mut ids = BTreeSet::new();
+    for t in &targets {
+        ensure!(
+            t.entity > 0
+                && t.entity < 16384
+                && t.serial < 131072
+                && ids.insert(t.entity)
+                && crate::targets::manual(&t.key)
+                && classes.iter().any(|k| *k == t.key)
+                && !excluded.contains(&json!(t.entity)),
+            "Invalid manual target"
+        );
+        let inventory = if let Some([l, top, r, b]) = t.bbox {
+            ensure!(
+                l < r
+                    && r <= 1280
+                    && top < b
+                    && b <= 720
+                    && t.pixels > 0
+                    && t.pixels <= u64::from((r - l) * (b - top)),
+                "Invalid suggested bounds"
+            );
+            &proof["actors"]
+        } else {
+            ensure!(t.pixels == 0, "Item lacks a measured rectangle");
+            &select["items"]
+        };
+        let entry = inventory
+            .as_array()
+            .context("Missing entity inventory")?
+            .iter()
+            .find(|e| {
+                e["entity"] == t.entity
+                    && e["serial"] == t.serial
+                    && e["drawable"] == true
+                    && (t.bbox.is_some() || e["excluded"] == false)
+            })
+            .context("Missing drawn entity")?;
+        let class = entry["kind"].as_str().context("Missing entity type")?;
+        let state = &select["states"][t.entity.to_string()];
+        if t.key.starts_with("net_") || t.key == "soul_expired" {
+            ensure!(
+                t.key == crate::replay_types::type_key(class)
+                    || (state["class"] == class
+                        && state["serial"] == t.serial
+                        && state["key"] == t.key),
+                "Changed entity state"
+            );
+        } else {
+            let team: u8 = serde_json::from_value(entry["team"].clone())?;
+            ensure!(
+                t.bbox.is_none()
+                    && (crate::replay_types::item_alias(class, team) == Some(t.key.as_str())
+                        || (class == "CCitadel_Destroyable_Building"
+                            && t.key == "destroyable_building")),
+                "Changed item class"
+            );
+        }
+    }
+    Ok(targets)
+}
+
+#[test]
+fn selected_states_require_the_same_drawn_slot_and_a_visible_mask_for_boxes() -> Result<()> {
+    let skull = "net_cnecro_hauntingskullentity__m_eskullstate_2";
+    let trap = "net_ccitadel_priest_slidetrap";
+    let actors = json!([
+        {"entity":3267,"serial":13,"key":skull,"bbox":[653,348,701,403],"pixels":1790},
+        {"entity":7,"serial":5,"key":trap,"bbox":null,"pixels":0}
+    ]);
+    let row = json!({"status":"review_recorded_entities","manual":actors});
+    let proof = json!({"actors":[{"entity":3267,"serial":13,"kind":"CNecro_HauntingSkullEntity","drawable":true}],
+    "selection":{"classes":[skull,trap],"excluded":[],
+        "states":{"3267":{"class":"CNecro_HauntingSkullEntity","serial":13,"key":skull}},
+        "items":[{"kind":"CCitadel_Priest_SlideTrap","entity":7,"serial":5,"team":2,"excluded":false,"drawable":true}]
+    }});
+    let found = review_targets(&row, &row, &proof)?;
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].bbox, Some([653, 348, 701, 403]));
+    assert!(found[1].bbox.is_none());
+    for (field, wrong) in [
+        ("/actors/0/serial", json!(14)),
+        ("/actors/0/drawable", json!(false)),
+        ("/selection/states/3267/serial", json!(14)),
+        ("/selection/states/3267/key", json!("deadhead")),
+        ("/selection/items/0/excluded", json!(true)),
+        ("/selection/items/0/drawable", json!(false)),
+        ("/selection/items/0/kind", json!("CItemXP")),
+        ("/selection/excluded", json!([3267])),
+    ] {
+        let mut changed = proof.clone();
+        *changed.pointer_mut(field).unwrap() = wrong;
+        assert!(review_targets(&row, &row, &changed).is_err(), "{field}");
+    }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("for-review");
+    fs::create_dir(&root)?;
+    let png = tmp.path().join("visible.png");
+    image::RgbImage::new(640, 640).save(&png)?;
+    let mut export = Export::new(&root, vec![], 640)?;
+    let names = [skull.to_string(), trap.to_string()];
+    let item = json!({"id":"m12-t3296-v0","match":12,"split":"train","view":0,"tick":3296,"camera":[0,0,0,0,0,0,106],
+        "mask":"e".repeat(64),"objects":[],"manual":actors,"image":sha(&png)?});
+    export.add(&png, item)?;
+    export.finish(
+        &json!({"build":27678042,"client":6965}),
+        Some(&names),
+        Some(&names),
+    )?;
+    verify(&root, false)?;
+    let mut project = data::Project::open(&root)?;
+    assert_eq!(project.frames[0].boxes.len(), 1);
+    assert_eq!(project.frames[0].boxes[0].key, skull);
+    assert_eq!(project.frames[0].boxes[0].source, "suggested");
+    assert!(!project.frames[0].confirmed);
+    let target = tmp.path().join("released");
+    assert!(!data::Project::collect_wave(&root, &target)?);
+    assert!(!target.exists());
+    assert!(crate::platform::inspect(&root).is_err());
+    project.frames[0].confirmed = true;
+    project.save()?;
+    assert!(data::Project::collect_wave(&root, &target)?);
+    assert_eq!(crate::ledger::keys(&target)?, names);
+    assert_eq!(data::Project::open(&target)?.frames[0].boxes.len(), 1);
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -151,7 +299,7 @@ impl<'a> Export<'a> {
         ensure!(read(&dir.join("result.json"))? == *row, "Changed result");
         if !matches!(
             row["status"].as_str(),
-            Some("awaiting_visual_review" | "review_color_effects")
+            Some("awaiting_visual_review" | "review_color_effects" | "review_recorded_entities")
         ) {
             return self.hold(
                 row,
@@ -195,6 +343,7 @@ impl<'a> Export<'a> {
             "Frame or mask changed"
         );
         let objects = study["objects"].as_array().context("Missing objects")?;
+        let manual = review_targets(row, study, &proof)?;
         let catalog = crate::studio::entities();
         if let Some(keys) = read(&batch.join("batch.json"))?["client"].get("render_classes") {
             ensure!(
@@ -212,9 +361,14 @@ impl<'a> Export<'a> {
                     .all(|obj| self.keys.iter().any(|key| obj["class"] == *key)),
                 "Renderer returned a deselected measured actor"
             );
+        } else {
+            ensure!(
+                manual.is_empty(),
+                "Recorded states require a selected render"
+            );
         }
         ensure!(
-            !objects.is_empty()
+            (!objects.is_empty() || !manual.is_empty())
                 && objects
                     .iter()
                     .all(|o| o["pixels"].as_u64().is_some_and(|n| n > 0)
@@ -251,6 +405,10 @@ impl<'a> Export<'a> {
         };
         let tick = row["tick"].as_u64().context("Missing tick")?;
         let item = json!({"id":format!("m{mid}-t{tick}-v{view}"),"match":mid,"split":split,"tick":tick,"view":view,"camera":study["camera"],"objects":objects,"recording":recording,"image":digest,"mask":doc["mask"],"review":row["sha256"],"patches":study["color_patches"]});
+        let mut item = item;
+        if !manual.is_empty() {
+            item["manual"] = json!(manual);
+        }
         self.add(&image, item)
     }
     fn add(&mut self, image: &Path, mut item: Value) -> Result<()> {
@@ -258,10 +416,10 @@ impl<'a> Export<'a> {
         ensure!(item["image"] == digest, "Changed training image");
         let objects = item["objects"].as_array_mut().context("Missing objects")?;
         objects.retain(|o| self.keys.iter().any(|k| o["class"] == *k));
-        if objects.is_empty() {
+        if objects.is_empty() && item.get("manual").is_none() {
             return self.hold(&item, "No selected class");
         }
-        let identity = json!([item["camera"], item["mask"]]).to_string();
+        let identity = json!([item["camera"], item["mask"], item["manual"]]).to_string();
         if self.seen.contains(&identity) || self.seen.contains(&digest) {
             return self.hold(&item, "Repeated frame or mask");
         }
@@ -406,6 +564,16 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
     let mut totals = BTreeMap::<String, usize>::new();
     let mut groups = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let review = root.join("review-classes.json");
+    let requested = if review.try_exists()? {
+        let names = read(&review)?;
+        if let Some(rendered) = report.get("render_classes") {
+            ensure!(*rendered == names, "Changed review class list");
+        }
+        serde_json::from_value::<BTreeSet<String>>(names)?
+    } else {
+        BTreeSet::new()
+    };
     for row in rows(root)? {
         let row = row?;
         let split = row["split"].as_str().context("Missing split")?;
@@ -426,8 +594,17 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
         let txt = root.join("labels").join(split).join(format!("{id}.txt"));
         let objects = row["objects"].as_array().context("Missing objects")?;
         let text = labels(&keys, objects, size)?;
+        let manual: Vec<ReviewTarget> = row
+            .get("manual")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
         ensure!(
-            !objects.is_empty()
+            (!objects.is_empty() || !manual.is_empty())
+                && manual
+                    .iter()
+                    .all(|t| requested.contains(&t.key) && crate::targets::manual(&t.key))
                 && sha(&image)? == row["image"]
                 && sha(&txt)? == row["labels"]
                 && fs::read_to_string(txt)?.replace("\r\n", "\n") == text,

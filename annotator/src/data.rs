@@ -362,6 +362,41 @@ impl Project {
                         ),
                     })
                 }
+                for target in &row.manual {
+                    ensure!(
+                        choice.is_file()
+                            && p.selected.contains(&target.key)
+                            && crate::targets::manual(&target.key),
+                        "Unconfirmed state outside its review folder"
+                    );
+                    if let Some([l, t, r, b]) = target.bbox {
+                        ensure!(
+                            l < r && r <= 1280 && t < b && b <= 720 && target.pixels > 0,
+                            "Invalid state bounds"
+                        );
+                        let bbox = if (w, h) == (1280, 720) {
+                            [l, t, r, b]
+                        } else {
+                            ensure!(w == h && matches!(w, 320 | 640), "Invalid state image");
+                            preview::Label {
+                                cls: 0,
+                                box_yolo: [
+                                    (l + r) as f64 / 2560.,
+                                    (t + b + 560) as f64 / 2560.,
+                                    (r - l) as f64 / 1280.,
+                                    (b - t) as f64 / 1280.,
+                                ],
+                            }
+                            .rect(w, h)
+                        };
+                        boxes.push(Label {
+                            key: target.key.clone(),
+                            bbox,
+                            source: "suggested".into(),
+                            original_xywh: None,
+                        });
+                    }
+                }
                 let (replay, group) = row.identity()?;
                 p.frames.push(Frame {
                     replay,
@@ -1006,6 +1041,8 @@ pub fn check_yaml(root: &Path, keys: &[String], splits: &BTreeSet<&str>) -> Resu
 #[derive(Deserialize)]
 pub struct AuditRow {
     pub id: String,
+    #[serde(default)]
+    pub manual: Vec<crate::transient::ReviewTarget>,
     pub split: String,
     pub image: String,
     pub labels: String,

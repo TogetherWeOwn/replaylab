@@ -115,6 +115,10 @@ fn validate(folder: &Path, mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> R
     for line in BufReader::new(fs::File::open(root.join("audit.jsonl"))?).lines() {
         let line = line?;
         let row: data::AuditRow = serde_json::from_str(&line)?;
+        ensure!(
+            row.manual.is_empty(),
+            "Finish recorded state review before packaging"
+        );
         // Bind reuse to the audit, including reviewed status and receipt digest.
         digest.update(data::hash(line.as_bytes()));
         let id = row.id.as_str();
