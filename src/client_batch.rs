@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -177,13 +176,6 @@ const FILES: &[(&str, &[u8])] = scripts!(
     "client_modules.json",
 );
 
-const HERO_FILES: &[(&str, &[u8])] = scripts!(
-    "hero_batch.py",
-    "hero_worker.py",
-    "hero_plan.py",
-    "hero_heatmap.py",
-);
-
 #[derive(Args)]
 pub(crate) struct PracticeCameras {
     /// Local practice folder with a server audit and recording.
@@ -220,48 +212,6 @@ impl PracticeCameras {
             .status()
             .context("Start the practice planner with Python 3.11 or newer")?;
         ensure!(status.success(), "Practice planner exited with {status}");
-        Ok(())
-    }
-}
-
-#[derive(Args)]
-pub(crate) struct HeroArgs {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    args: Vec<OsString>,
-}
-
-impl HeroArgs {
-    pub(crate) fn batch(self, home: &Path) -> Result<()> {
-        let render = self.args.iter().any(|a| a == "--render");
-        self.run(home, "hero_batch.py", render)
-    }
-
-    pub(crate) fn heatmap(self, home: &Path) -> Result<()> {
-        self.run(home, "hero_heatmap.py", false)
-    }
-
-    fn run(self, home: &Path, script: &str, render: bool) -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        for (name, data) in FILES.iter().chain(HERO_FILES) {
-            fs::write(dir.path().join(name), data)?;
-        }
-        let mut command = Command::new("python");
-        command
-            .args(["-I", "-B"])
-            .arg(dir.path().join(script))
-            .env("REPLAYLAB_HOME", home);
-        if render {
-            let game = install::identity()?.0;
-            command
-                .arg("--game")
-                .arg(game.parent().context("Missing game root")?);
-        }
-        let result = command
-            .args(self.args)
-            .stdin(Stdio::null())
-            .status()
-            .context("Start the replay helper with Python 3.11 or newer")?;
-        ensure!(result.success(), "Replay helper exited with {result}");
         Ok(())
     }
 }

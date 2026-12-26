@@ -51,7 +51,7 @@ pub(super) fn save_png(file: &Path, width: u32, height: u32, rgba: &[u8]) -> Res
     )?;
     Ok(())
 }
-fn check_entries(dir: &Path, expected: impl IntoIterator<Item = String>) -> Result<()> {
+pub(super) fn check_entries(dir: &Path, expected: impl IntoIterator<Item = String>) -> Result<()> {
     let mut left: BTreeSet<_> = expected.into_iter().collect();
     for entry in dir.read_dir()? {
         let entry = entry?;

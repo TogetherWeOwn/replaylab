@@ -210,26 +210,37 @@ pub(super) fn show(
     visible: bool,
 ) -> Result<()> {
     for a in members {
-        let entity = p.entity(a.entity)?;
-        let rc = ptr(entity.obj + 0x338);
-        ensure!(
-            entity.serial == a.serial
-                && rc != 0
-                && ptr(rc) == binding.render_type
-                && ptr(rc + 8) == entity.obj
-                && flag(rc + 0x58) != visible
-                && flag(rc + 0xa8),
-            "Render component changed for actor {}",
-            a.entity
-        );
-        let children = int(rc + 0x38);
-        ensure!(
-            (0..=48).contains(&children) && (children == 0 || ptr(rc + 0x40) != 0),
-            "Invalid render attachment list"
-        );
-        call!(binding.enable_rendering,(),P=>rc,B=>visible);
-        ensure!(flag(rc + 0x58) == visible, "Rendering state did not change");
+        show_member(p, a.entity, a.serial, binding, visible)?;
     }
+    Ok(())
+}
+pub(super) fn show_member(
+    p: &Player,
+    id: u16,
+    serial: u32,
+    binding: &Component,
+    visible: bool,
+) -> Result<()> {
+    let entity = p.entity(id)?;
+    let rc = ptr(entity.obj + 0x338);
+    ensure!(
+        entity.serial == serial
+            && rc != 0
+            && ptr(rc) == binding.render_type
+            && ptr(rc + 8) == entity.obj
+            && flag(rc + 0x58) != visible
+            && flag(rc + 0xa8),
+        "Render component changed for actor {}",
+        id
+    );
+    let children = int(rc + 0x38);
+    ensure!(
+        (0..=48).contains(&children) && (children == 0 || ptr(rc + 0x40) != 0),
+        "Invalid render attachment list"
+    );
+    call!(binding.enable_rendering,(),P=>rc,B=>visible);
+    ensure!(flag(rc + 0x58) == visible, "Rendering state did not change");
+
     Ok(())
 }
 #[cfg(test)]

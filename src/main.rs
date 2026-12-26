@@ -91,11 +91,11 @@ enum Action {
         offset: u32,
     },
     /// Count or capture native spectator views. Defaults to one sample per second per living hero.
-    #[command(disable_help_flag = true)]
-    HeroBatch(engine::batch::HeroArgs),
+    HeroBatch(offline::HeroBatch),
+    #[command(hide = true)]
+    HeroWorker,
     /// Plot hero movement with recorded aim or measured spectator cameras.
-    #[command(disable_help_flag = true)]
-    HeroHeatmap(engine::batch::HeroArgs),
+    HeroHeatmap(offline::HeroHeatmap),
     /// Place measured spectator angles behind the matching hero in a local practice replay.
     PracticeCameras(engine::batch::PracticeCameras),
     /// Plan verified recordings, render HUD-free encounters and prepare an empty review.
@@ -779,8 +779,9 @@ fn main() -> Result<()> {
         } => {
             replay::hero_tracks::write(&dir, match_id, &out, stride, offset)?;
         }
-        Action::HeroBatch(a) => a.batch(&dir)?,
-        Action::HeroHeatmap(a) => a.heatmap(&dir)?,
+        Action::HeroBatch(a) => a.run(&dir)?,
+        Action::HeroWorker => offline::worker(offline::follow_worker)?,
+        Action::HeroHeatmap(a) => a.run()?,
         Action::PracticeCameras(a) => a.run()?,
         Action::Index {
             input,
