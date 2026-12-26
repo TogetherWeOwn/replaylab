@@ -97,6 +97,32 @@ pub fn search(query: &str) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     #[test]
+    fn exclude_large_reports_the_same_keys_for_cli_search_and_preset() -> Result<()> {
+        let all = describe(Some("everything"), 6965, 27678042)?;
+        let blocked: Vec<String> = serde_json::from_value(all["large"].clone())?;
+        let choices: BTreeSet<String> = serde_json::from_value(all["classes"].clone())?;
+        assert!(blocked.iter().all(|key| choices.contains(key)));
+        assert_eq!(blocked.iter().collect::<BTreeSet<_>>().len(), blocked.len());
+        for (prefix, expected) in [
+            ("net_cnpc_boss_tier2", true),
+            ("net_cnpc_boss_tier3", true),
+            ("net_cnpc_midboss", true),
+            ("net_cnpc_barrackboss", true),
+            ("net_cnpc_shieldedsentry", false),
+            ("net_ccitadel_priest_slidetrap", false),
+        ] {
+            let rows = search(prefix)?;
+            assert!(rows.len() > 1);
+            for row in rows {
+                let key = row["key"].as_str().unwrap();
+                assert_eq!(row["large"], expected, "{key}");
+                assert_eq!(blocked.iter().any(|k| k == key), expected, "{key}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn select_recorded_states_and_keep_old_ids() -> Result<()> {
         let all = crate::batch::selection(&["everything".into()])?.requested;
         let skull = "net_cnecro_hauntingskullentity__m_eskullstate_2";
