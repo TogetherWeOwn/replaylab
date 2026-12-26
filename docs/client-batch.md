@@ -53,7 +53,22 @@ Without a subclass filter, Studio rotates between orb subclasses before spending
 
 A selected orb batch checks the recorded slot, serial, launch and state against the render inventory. If the image lacks a recognizable open shell, the open candidate stays in the batch as `held`. If an open shell appears during the closed interval, that candidate is held too. Studio repeats those checks when it verifies a proposal from this batch. The visual check covers the teal open shell. Other colors can go unrecognized. A closed shell still needs visual confirmation. An empty view never establishes a closed shell.
 
-On client 6965 an orb can have a valid shooting interval and no drawable mesh. The offline renderer can omit the particle that shows the orb in the game. Check the original image before accepting a box. The command keeps a held capture for inspection and omits it from the review proposals.
+On the verified Deadlock client 6965, Steam build 27678042, a soul orb can have no drawable actor mesh. Its shell is a particle effect. New orb batches start 275 ticks before the target, run the game's own effect clock through the launch and use the update rate and interpolation ratio from `citadel/gameinfo.gi`. At the target, the renderer freezes the clock for the remaining visibility passes. The settings apply only inside the replay worker. Other event kinds and older plans keep their previous seek.
+
+### Check the open and closed orb from one launch
+
+Use the original match 160831926 and its event index. Use a fresh folder for each run. These commands exercise the same renderer as a normal event batch.
+
+```powershell
+& $lab event-batch $index "$work\open" --match-id 160831926 --kind orb --start 5448 --stop 5449 --limit 1 --subclass 494398941 --render-classes soul_ready
+& $lab event-batch $index "$work\closed" --match-id 160831926 --kind orb --start 5424 --stop 5425 --limit 1 --subclass 494398941 --render-classes soul_closed --before
+```
+
+Look in each `view-000000\capture` folder. `arrival.png` is the first draw at the target. `frame.png` is the first measured image after 64 more draws at that same tick. The two shots use different camera angles. Both should show entity 3256, serial 82. The earlier shell is dark and intact. The later one has a bright opening. For a diagnostic run, add `--orb-history` and use a new folder. It holds every result, even if a shell appears. To isolate the effect of selection, omit `--render-classes` and its value.
+
+The `history` entry in `result.json` records the seek, first observed engine tick, two open-shell bounds and six resource checks. The index can be coarser than playback. The client must see the requested slot and serial by the first indexed observation. In the example, both report engine tick 9189. When the client sees the orb too late, the batch holds the view. A readable file does not establish that the effect was drawn. A null box means the teal open shell detector found no match. A closed orb and an empty view can both return null.
+
+The command produces review candidates. It writes no training labels. Preserve `arrival.png` with the original capture. The reviewer checks its digest for these plans.
 
 ## Trace hero positions and aim
 

@@ -858,6 +858,9 @@ mod tests {
 
 #[derive(Args)]
 pub(crate) struct EventBatch {
+    /// Keep diagnostic orb captures out of proposals, even when the shell is visible.
+    #[arg(long)]
+    orb_history: bool,
     /// Sample the intact soul shell before it can be shot.
     #[arg(long)]
     before: bool,
@@ -890,6 +893,10 @@ impl EventBatch {
     pub(crate) fn run(mut self, home: &Path) -> Result<()> {
         use crate::plan::events::{self, Kind};
         use crate::transient::Target;
+        ensure!(
+            !self.orb_history || self.kind == Kind::Orb,
+            "--orb-history requires --kind orb"
+        );
         if let Some(ref path) = self.render_class_file {
             self.render_classes = read_render_keys(path)?;
         }
@@ -939,6 +946,9 @@ impl EventBatch {
             "Event index changed"
         );
         plan["status"] = json!("studio_event_review");
+        if self.kind == Kind::Orb {
+            crate::offline::prepare_orbs(&mut plan, self.orb_history)?;
+        }
         plan["interval"] = json!([self.start, self.stop]);
         plan["producer_sha256"] = json!(sha(&std::env::current_exe()?)?);
         if !self.render_classes.is_empty() {
@@ -1057,7 +1067,40 @@ impl EventBatch {
                 let mut receipt = json!({"requested":row,"runtime":frame["frame"]["subjects"][1],"png_hash":image,"match_id":self.match_id,"demo_sha256":digest,
                     "reported_demo_tick":camera.tick,"reported_engine_tick":camera.engine,"dimensions":[1280,720],"view":"clean",
                     "evidence":crate::transient::Evidence::Proposal{queue:queue.clone(),capture:sha(&capture.join("frame.json"))?}});
-                let hold = if let Some(units) = &skull_units {
+                let seek = crate::offline::orb_seek(&plan, row)?;
+                ensure!(
+                    data["unit"].get("seek_tick") == seek.map(Value::from).as_ref(),
+                    "Changed replay history"
+                );
+                if let Some(start) = seek {
+                    crate::offline::check_orb_history(
+                        &capture,
+                        &frame,
+                        &serde_json::from_value(proof.clone())?,
+                        start,
+                    )?;
+                    let center = serde_json::from_value(row["center"].clone())?;
+                    let shell = |name| -> Result<_> {
+                        let pixels = image::open(capture.join(name))?.into_rgb8();
+                        Ok(crate::orb_shell::bounds(&pixels, center))
+                    };
+                    item["history"] = json!({
+                        "seek_tick":start,
+                        "index_first_net":row["event"]["launch"]["first_net"],
+                        "client_first_net":frame["frame"]["orb_first_seen_engine_tick"],
+                        "arrival_open_shell":shell("arrival.png")?,
+                        "settled_open_shell":shell("frame.png")?,
+                        "files_readable":frame["orb_files_readable"]
+                    });
+                }
+                let hold = if self.orb_history {
+                    Some("Orb playback diagnostic only")
+                } else if seek.is_some()
+                    && number(&frame["frame"]["orb_first_seen_engine_tick"])?
+                        > number(&row["event"]["launch"]["first_net"])?
+                {
+                    Some("Orb appeared after the first indexed observation")
+                } else if let Some(units) = &skull_units {
                     let proof = serde_json::from_value(proof)?;
                     match crate::event_mask::deadhead(&capture, &frame, &proof, row, units)? {
                         Some(measured) => {
@@ -1073,6 +1116,11 @@ impl EventBatch {
                         target.key(),
                         &capture.join("frame.png"),
                     )?
+                } else if seek.is_some() {
+                    crate::orb_shell::phase_hold(
+                        target.key(),
+                        !item["history"]["settled_open_shell"].is_null(),
+                    )
                 } else {
                     None
                 };

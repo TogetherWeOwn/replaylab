@@ -40,7 +40,7 @@ impl World<'_> {
         event.0[40..42].fill(1);
         event
     }
-    pub fn simulate(&self, interval: f32) -> Result<()> {
+    pub fn simulate(&self, interval: f32, advance_effects: bool) -> Result<()> {
         let p = &self.player;
         let base = p.rt.base;
         let ns = p.rt.host.get("NetworkClientService_001")?;
@@ -65,8 +65,29 @@ impl World<'_> {
             slot(p.local, 25) == base + 0x659d0,
             "Invalid playback routine"
         );
-        self.simulate_frame(interval)?;
+        if advance_effects {
+            self.replay_frame(interval)?;
+        } else {
+            self.simulate_frame(interval)?;
+        }
         ensure!(!flag(ns + 0x6a), "Pending client change");
+        Ok(())
+    }
+    pub fn replay_frame(&self, elapsed: f32) -> Result<()> {
+        let p = &self.player;
+        p.verify()?;
+        ensure!(
+            ptr(p.rt.client.loop_state) == p.local + 0x90
+                && slot(p.local, 11) == p.rt.base + 0x5d670
+                && slot(p.local, 25) == p.rt.base + 0x659d0,
+            "Invalid local replay clock"
+        );
+        method!(p.local,11,(),f32=>elapsed);
+        self.simulate_frame(elapsed)?;
+        ensure!(
+            float(p.local + 0xc4) == elapsed,
+            "Client effect clock drifted"
+        );
         Ok(())
     }
     pub fn simulate_frame(&self, interval: f32) -> Result<()> {

@@ -418,6 +418,25 @@ impl Host {
         }
         Ok(())
     }
+    pub(super) fn orb_files(&self) -> Result<BTreeMap<&'static str, bool>> {
+        let mut files = BTreeMap::new();
+        for path in [
+            c"particles/generic/spirit_orb_ambient.vpcf_c",
+            c"particles/generic/spirit_orb_ambient_model.vpcf_c",
+            c"particles/generic/spirit_orb_ambient_trail_dark.vpcf_c",
+            c"particles/generic/spirit_orb_ambient_enemy.vpcf_c",
+            c"particles/generic/spirit_orb_ambient_enemy_model.vpcf_c",
+            c"models/particle/aligned_sphere_fx_model.vmdl_c",
+        ] {
+            let file =
+                core_call!(self,FS,13,P,S=>path.as_ptr(),S=>c"rb".as_ptr(),S=>c"GAME".as_ptr());
+            if file != 0 {
+                core_call!(self,FS,14,(),P=>file);
+            }
+            files.insert(path.to_str()?, file != 0);
+        }
+        Ok(files)
+    }
     fn game_config(&self) -> Result<()> {
         let tier = self.module("tier0")?;
         let bytes = std::fs::read(self.files.game.join("citadel/gameinfo.gi"))?;

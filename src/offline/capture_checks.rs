@@ -3,6 +3,42 @@ use flate2::{Compression, write::ZlibEncoder};
 use serde_json::Value;
 use std::io::Write;
 
+#[test]
+fn orb_history_checks_the_arrival_image_and_all_extra_draws() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("arrival.png");
+    save_png(&path, 2, 1, &[10, 20, 30, 255, 40, 50, 60, 255])?;
+    let passes: Vec<_> = (0..8)
+        .map(|i| {
+            json!({
+                "step":72+8*i, "removed":[], "z_sha256":"a".repeat(64),"d24s8_sha256":"b".repeat(64)
+            })
+        })
+        .collect();
+    let proof: Proof = serde_json::from_value(json!({"schema":8, "actors":[], "passes":passes}))?;
+    let row = json!({"frame":{"tick":3000,"engine_tick":5000,"orb_first_seen_engine_tick":4952},
+        "endpoint_checks":796, "source":{"unit":{"seek_tick":2725}},
+        "arrival_sha256":sha(&path)?,"width":2,"height":1});
+    let check = |data: &Value| check_orb_history(dir.path(), data, &proof, 2725);
+    check(&row)?;
+    for (key, bad) in [
+        ("/endpoint_checks", 262),
+        ("/endpoint_checks", 795),
+        ("/endpoint_checks", 797),
+        ("/source/unit/seek_tick", 2726),
+        ("/width", 3),
+        ("/frame/orb_first_seen_engine_tick", 4724),
+        ("/frame/orb_first_seen_engine_tick", 5001),
+    ] {
+        let mut changed = row.clone();
+        *changed.pointer_mut(key).unwrap() = json!(bad);
+        assert!(check(&changed).is_err(), "{key}");
+    }
+    fs::write(&path, b"wrong bytes")?;
+    assert!(check(&row).is_err());
+    Ok(())
+}
+
 fn verify_fixture(change: impl FnOnce(&mut Value, &mut Value)) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

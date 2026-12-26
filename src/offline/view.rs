@@ -29,7 +29,7 @@ pub(super) fn require_view(ok: bool, reason: impl Into<String>) -> Result<()> {
 }
 pub(super) struct Members([u64; 256]);
 impl Members {
-    fn has(&self, idx: u16) -> bool {
+    pub(super) fn has(&self, idx: u16) -> bool {
         self.0
             .get(usize::from(idx / 64))
             .is_some_and(|&n| n & (1u64 << (idx % 64)) != 0)

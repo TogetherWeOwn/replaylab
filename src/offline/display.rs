@@ -2,6 +2,7 @@
 use super::{ffi::*, start::Runtime};
 use anyhow::{Context, Result, ensure};
 use std::ffi::CString;
+use std::sync::atomic::Ordering;
 
 pub(super) const GLOW: [&str; 2] = [
     "citadel_player_glow_disabled",
@@ -74,6 +75,18 @@ impl Setting {
         call!(self.set,(),P=>out(&mut self.reference),I=>0,S=>text.as_ptr());
         Ok(())
     }
+    fn restore_timing(&mut self, old: f32, expected: f32) -> Result<()> {
+        let current = self.read()?;
+        if current != Value::Float(old) {
+            self.apply(&old.to_string())?;
+            ensure!(
+                self.read()? == Value::Float(old),
+                "Replay setting not restored"
+            );
+        }
+        ensure!(current == Value::Float(expected), "Replay timing changed");
+        Ok(())
+    }
 }
 pub(super) struct Display(Vec<(Setting, bool)>);
 impl Display {
@@ -135,5 +148,93 @@ impl Display {
 impl Drop for Display {
     fn drop(&mut self) {
         let _ = self.restore();
+    }
+}
+
+pub(super) struct ReplayTiming(Vec<(Setting, f32, f32)>);
+
+impl ReplayTiming {
+    pub fn from_game(rt: &Runtime) -> Result<Self> {
+        let host = rt.host;
+        ensure!(
+            (host.files.build, host.files.version) == (27678042, 6965),
+            "Unverified replay clock"
+        );
+        let kv = host.config.load(Ordering::Acquire);
+        ensure!(kv != 0, "Missing game configuration");
+        let number = host
+            .module("tier0")?
+            .symbol(c"?GetInt@KeyValues@@QEBAHPEBDH@Z")?;
+        let variables = Variables::new(rt)?;
+        let mut settings = Self(Vec::new());
+        for (name, expected) in [("cl_updaterate", 128), ("cl_interp_ratio", 0)] {
+            let path = CString::new(format!("ConVars/{name}"))?;
+            let value = call!(number,I,P=>kv,S=>path.as_ptr(),I=>-1);
+            ensure!(value == expected, "Unexpected game setting for {name}");
+            let setting = variables.lookup(name)?.context("Missing replay setting")?;
+            let Value::Float(old) = setting.read()? else {
+                anyhow::bail!("Unexpected type for {name}");
+            };
+            ensure!(old.is_finite(), "Invalid {name}");
+            settings.0.push((setting, old, value as f32));
+            let item = &mut settings.0.last_mut().unwrap().0;
+            if old != value as f32 {
+                item.apply(&value.to_string())?;
+            }
+            ensure!(
+                item.read()? == Value::Float(value as f32),
+                "Cannot set {name}"
+            );
+        }
+        Ok(settings)
+    }
+
+    pub fn restore(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        while let Some((mut item, old, expected)) = self.0.pop() {
+            result = result.and(item.restore_timing(old, expected));
+        }
+        result
+    }
+}
+
+impl Drop for ReplayTiming {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+#[test]
+fn timing_mismatch_still_restores_the_first_variable() {
+    unsafe extern "system" fn apply(reference: P, _: I, text: S) {
+        let setting = ptr(reference + size_of::<P>());
+        if cstring(text as P).as_deref().ok() == Some("64") {
+            unsafe { ((setting + 0x58) as *mut f32).write_unaligned(64.) };
+        }
+    }
+    let variable = |data: &mut [u32; 24], initial: f32| {
+        data[0x28 / 4] = 9;
+        data[0x58 / 4] = initial.to_bits();
+        Setting {
+            reference: [0, out(data)],
+            set: apply as *const () as P,
+        }
+    };
+    for explicit in [false, true] {
+        let (mut rate, mut ratio) = ([0; 24], [0; 24]);
+        let mut settings = ReplayTiming(vec![
+            (variable(&mut rate, 128.), 64., 128.),
+            (variable(&mut ratio, 2.), 2., 0.),
+        ]);
+        if explicit {
+            assert_eq!(
+                settings.restore().unwrap_err().to_string(),
+                "Replay timing changed"
+            );
+            assert_eq!(f32::from_bits(rate[0x58 / 4]), 64.);
+        }
+        drop(settings);
+        assert_eq!(f32::from_bits(rate[0x58 / 4]), 64.);
+        assert_eq!(f32::from_bits(ratio[0x58 / 4]), 2.);
     }
 }

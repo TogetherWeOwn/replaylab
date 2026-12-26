@@ -13,7 +13,7 @@ use super::{
 };
 use super::{
     actors::{Selection, rear},
-    display::Display,
+    display::{Display, ReplayTiming},
     frames::Samples,
     probes::Probes,
 };
@@ -32,6 +32,35 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn digest(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
+}
+pub(crate) fn check_orb_history(
+    folder: &Path,
+    row: &Value,
+    proof: &Proof,
+    start: u32,
+) -> Result<()> {
+    let number = super::plan::natural;
+    let frame = &row["frame"];
+    let end = number(&frame["tick"])?;
+    let engine = number(&frame["engine_tick"])?;
+    let first = number(&frame["orb_first_seen_engine_tick"])?;
+    let arrival = folder.join("arrival.png");
+    ensure!(
+        row["source"]["unit"]["seek_tick"] == start
+            && end.checked_sub(start) == Some(crate::sequence::SEEK_LEAD)
+            && engine >= end
+            && (engine - crate::sequence::SEEK_LEAD..=engine).contains(&first)
+            && arrival.symlink_metadata()?.is_file()
+            && row["arrival_sha256"] == sha(&arrival)?
+            && image::image_dimensions(&arrival)?
+                == (number(&row["width"])?, number(&row["height"])?),
+        "Inconsistent orb playback or arrival image"
+    );
+    let checks = number(&row["endpoint_checks"])?;
+    let measured = checks
+        .checked_sub(2 * (crate::sequence::SEEK_LEAD - WARMUP))
+        .context("Missing orb history checks")?;
+    client_depth::check_timeline(proof.schema, &proof.passes, measured as usize)
 }
 pub(super) fn save(p: &Path, v: &impl serde::Serialize) -> Result<()> {
     serde_json::to_writer_pretty(File::create_new(p)?, v)?;
@@ -375,13 +404,16 @@ impl CaptureJob {
             let raw = document(&path)?;
             let proof: Proof = serde_json::from_value(raw.clone())?;
             proof.check_color_patches(width, height)?;
-            client_depth::check_timeline(
-                proof.schema,
-                &proof.passes,
-                row["endpoint_checks"]
-                    .as_u64()
-                    .context("Missing offline checks")? as usize,
-            )?;
+            if let Some(start) = shot.unit.event.as_ref().and_then(|e| e.seek_tick) {
+                check_orb_history(folder, &row, &proof, start)?;
+                files.push("arrival.png".into());
+            } else {
+                client_depth::check_timeline(
+                    proof.schema,
+                    &proof.passes,
+                    serde_json::from_value(row["endpoint_checks"].clone())?,
+                )?;
+            }
             let public =
                 self.local.is_none() && installed.extended && self.request.rewrite.is_none();
             if self.local.is_some() && self.no_spectator_glow {
@@ -489,7 +521,7 @@ impl CaptureJob {
             }
         } else {
             ensure!(
-                row["endpoint_checks"] == 4 + 2 * (WARMUP + 1)
+                row["endpoint_checks"] == 4 + 2 * (shot.lead() + 1)
                     && row.get("visibility_sha256").is_none(),
                 "Incorrect offline checks"
             );
@@ -532,7 +564,16 @@ impl CaptureJob {
                 !self.no_spectator_glow || public || (local.is_some() && rt.host.files.extended),
                 "Unsupported original recording"
             );
-            let mut rows = World::playback(rt, &path, &recording, first, WARMUP, |world| {
+            let mut timing = if first.lead() > WARMUP {
+                ensure!(
+                    public && shots.len() == 1,
+                    "Orb timing requires one original view"
+                );
+                Some(ReplayTiming::from_game(rt)?)
+            } else {
+                None
+            };
+            let mut rows = World::playback(rt, &path, &recording, first, first.lead(), |world| {
                 Display::with(rt, self.no_spectator_glow, |display| {
                     let mut meta = world.player.metadata.clone();
                     meta["groups"] = json!(world.groups);
@@ -596,6 +637,12 @@ impl CaptureJob {
                         let mut row = json!({"schema":1,"use":"review_only","source":shot,"frame":result.frame,"index":meta,"endpoint_checks":endpoints.checks-start+4,
                       "rgba_sha256":digest(&result.pixels),"png_sha256":sha(&image)?,"labels_produced":false,"width":width,"height":height,
                       "pipeline":"Citadel","client_profile":digest(files::PROFILES),"render_profile":digest(files::CORE)});
+                        if let Some(arrival) = result.arrival {
+                            let path = folder.join("arrival.png");
+                            save_png(&path, width, height, &arrival)?;
+                            row["arrival_sha256"] = json!(sha(&path)?);
+                            row["orb_files_readable"] = json!(rt.host.orb_files()?);
+                        }
                         if let Some(probes) = probes {
                             row["visibility_sha256"] = json!(probes.write(width as usize)?);
                             ensure!(
@@ -614,6 +661,9 @@ impl CaptureJob {
                     Ok(rows)
                 })
             })?;
+            if let Some(timing) = &mut timing {
+                timing.restore()?;
+            }
             let modules = rt.host.verify_loaded()?;
             let errors = log.snapshot()?;
             for (_, row) in &mut rows {

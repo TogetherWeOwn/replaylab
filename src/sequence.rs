@@ -126,6 +126,7 @@ impl Batch {
         Ok(())
     }
 }
+pub(crate) const SEEK_LEAD: u32 = 275;
 fn seek(row: &Value) -> Result<String> {
     let target: u32 = serde_json::from_value(row["tick"].clone())?;
     let net: u32 = serde_json::from_value(row["engine"].clone())?;
@@ -133,7 +134,7 @@ fn seek(row: &Value) -> Result<String> {
         (1920..=4_000_000).contains(&target) && row["mode"] == "fly",
         "Expected an in-range free camera target"
     );
-    let lead = 275;
+    let lead = SEEK_LEAD;
     let r = readout::Reading {
         tick: target - lead,
         engine: net.checked_sub(lead).context("Clock underflow")?,

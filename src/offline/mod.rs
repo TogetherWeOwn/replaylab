@@ -35,7 +35,8 @@ mod recording;
 mod start;
 mod surface;
 mod view;
-pub(crate) use capture::{CaptureJob, render_worker};
+pub(crate) use capture::{CaptureJob, check_orb_history, render_worker};
+pub(crate) use plan::{orb_seek, prepare_orbs};
 pub(crate) use view::Held;
 fn stage(task: &str, key: &str) {
     if std::env::var_os("REPLAYLAB_DIAGNOSTICS").is_some() {
@@ -136,6 +137,10 @@ impl Request {
     fn shots(&self, game: &Path, audit: Option<&Value>) -> Result<Vec<Shot>> {
         let study = Study::open(&self.plan, game, &self.demo, audit)?;
         let first = study.shot(self.view)?;
+        ensure!(
+            self.also.is_empty() || first.lead() == player::WARMUP,
+            "Orb history requires a fresh replay for each view"
+        );
         let mut views = vec![first];
         for &n in &self.also {
             let v = study.shot(n)?;
@@ -356,11 +361,11 @@ pub(crate) fn device_check() -> Result<()> {
             rt.host.files.build == shot.build && rt.host.files.version == shot.version,
             "Client does not match the recording"
         );
-        player::World::playback(rt, &path, &recording, shot, player::WARMUP, |world| {
+        player::World::playback(rt, &path, &recording, shot, shot.lead(), |world| {
             endpoints.check()?;
             world.player.verify()?;
             ensure!(
-                world.player.relative().checked_add(player::WARMUP) == Some(shot.tick),
+                world.player.relative().checked_add(shot.lead()) == Some(shot.tick),
                 "Unexpected pre-roll clock"
             );
             Ok(())
