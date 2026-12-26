@@ -1,6 +1,5 @@
-use crate::{data, preview};
+use crate::{data, events, preview};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -9,15 +8,6 @@ use std::{
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-#[derive(Deserialize)]
-struct Entry {
-    id: String,
-    split: String,
-    image: String,
-    labels: String,
-    r#match: Option<u64>,
-    group: Option<String>,
-}
 fn checked(root: &Path, rel: &str, expected: &str) -> Result<Vec<u8>> {
     let path = root.join(rel);
     ensure!(
@@ -62,15 +52,16 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut ids = BTreeSet::new();
     let mut images = BTreeSet::new();
-    let mut groups = BTreeMap::new();
+    let mut identities = Vec::new();
+    let mut frame_splits = Vec::new();
     let mut splits = BTreeSet::new();
     let mut train_labels = 0;
     for line in BufReader::new(fs::File::open(root.join("audit.jsonl"))?).lines() {
-        let row: Entry = serde_json::from_str(&line?)?;
-        let id = row.id;
-        let s = row.split;
+        let row: data::AuditRow = serde_json::from_str(&line?)?;
+        let id = row.id.as_str();
+        let s = row.split.as_str();
         ensure!(
-            data::split_ok(&s)
+            data::split_ok(s)
                 && !id.is_empty()
                 && id
                     .bytes()
@@ -78,19 +69,16 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
                 && ids.insert(id.to_ascii_lowercase()),
             "Duplicate frame or invalid split"
         );
-        let group = row
-            .r#match
-            .map(|n| n.to_string())
-            .or(row.group)
-            .context("No replay group")?;
-        ensure!(
-            !group.is_empty() && groups.insert(group, s.clone()).is_none_or(|old| old == s),
-            "One replay occurs in more than one split"
-        );
         let path = format!("images/{s}/{id}.png");
         let txt = format!("labels/{s}/{id}.txt");
         let bytes = checked(&root, &path, &row.image)?;
         let annotation = checked(&root, &txt, &row.labels)?;
+        let labels = std::str::from_utf8(&annotation)?;
+        row.check_classes(labels, &keys)?;
+        let (mut replay, group) = row.identity()?;
+        replay.merge(events::metadata(&root.join(&path), &row.image)?.0)?;
+        identities.push((replay, group));
+        frame_splits.push(s.to_owned());
         let im = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.to_rgb8();
         ensure!(
             im.width() > 9
@@ -99,7 +87,7 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
             "Duplicate or too small image {id}"
         );
         let mut boxes = BTreeSet::new();
-        for l in std::str::from_utf8(&annotation)?.lines() {
+        for l in labels.lines() {
             let b = preview::Label::parse(l, keys.len())?;
             ensure!(
                 boxes.insert((b.cls, b.box_yolo.map(f64::to_bits))),
@@ -113,7 +101,15 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
         zip.write_all(&bytes)?;
         zip.start_file(txt, options)?;
         zip.write_all(&annotation)?;
-        splits.insert(s);
+        splits.insert(s.to_owned());
+    }
+    data::resolve_replays(&mut identities)?;
+    let mut groups = BTreeMap::new();
+    for ((_, group), split) in identities.into_iter().zip(&frame_splits) {
+        ensure!(
+            groups.insert(group, split).is_none_or(|old| old == split),
+            "One replay occurs in more than one split"
+        );
     }
     let splits = splits.iter().map(String::as_str).collect::<BTreeSet<_>>();
     ensure!(
@@ -134,6 +130,97 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::data::{Label, Project};
+    fn pair(root: &Path) -> Result<[serde_json::Value; 2]> {
+        fs::write(root.join("classes.json"), r#"["walker","patron_amber"]"#)?;
+        fs::write(
+            root.join("data.yaml"),
+            "train: images/train\nval: images/val\ntest: null\nnames:\n  0: walker\n  1: patron_amber\n",
+        )?;
+        let mut rows = [serde_json::Value::Null, serde_json::Value::Null];
+        for (i, split) in ["train", "val"].iter().enumerate() {
+            let path = root.join(format!("images/{split}/a{i}.png"));
+            let label = root.join(format!("labels/{split}/a{i}.txt"));
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::create_dir_all(label.parent().unwrap())?;
+            image::RgbImage::new(32 + i as u32, 32).save(&path)?;
+            let line = "0 0.5 0.5 0.25 0.25\n";
+            fs::write(label, line)?;
+            rows[i] = serde_json::json!({"id":format!("a{i}"), "split":split, "match":i+1,
+                "image":data::hash(&fs::read(path)?), "labels":data::hash(line.as_bytes()),
+                "objects":[{"class":"walker"}]});
+        }
+        Ok(rows)
+    }
+
+    fn archive(root: &Path, rows: &[serde_json::Value; 2]) -> Result<usize> {
+        fs::write(
+            root.join("audit.jsonl"),
+            format!("{}\n{}\n", rows[0], rows[1]),
+        )?;
+        package(root, &root.join("data.zip"))
+    }
+
+    #[test]
+    fn zip_checks_both_kinds_of_class_evidence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut rows = pair(root)?;
+        fs::write(root.join("classes.json"), r#"["patron_amber","walker"]"#)?;
+        fs::write(
+            root.join("data.yaml"),
+            "train: images/train\nval: images/val\ntest: null\nnames:\n  0: patron_amber\n  1: walker\n",
+        )?;
+        assert!(archive(root, &rows).is_err());
+        assert!(!root.join("data.zip").exists());
+        for row in &mut rows {
+            row.as_object_mut().unwrap().remove("objects");
+            row["boxes"] = serde_json::json!([{"key":"walker","source":"manual"}]);
+        }
+        assert!(archive(root, &rows).is_err());
+        assert!(!root.join("data.zip").exists());
+        for row in &mut rows {
+            row["boxes"][0]["key"] = serde_json::json!("patron_amber");
+        }
+        assert_eq!(archive(root, &rows)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn zip_rejects_replay_conflicts_across_audit_formats() -> Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let original = pair(root)?;
+        for claims in [
+            [json!({"recording":"abc"}), json!({"recording":"abc"})],
+            [json!({}), json!({"group":"1"})],
+            [
+                json!({"recording":"abc"}),
+                json!({"match":null,"group":"demo-abc"}),
+            ],
+            [
+                json!({"recording":"abc"}),
+                json!({"match":null,"group":"2","recording":"abc"}),
+            ],
+            [json!({}), json!({"match":null,"group":"1"})],
+        ] {
+            let mut rows = original.clone();
+            for (row, claim) in rows.iter_mut().zip(&claims) {
+                row.as_object_mut()
+                    .unwrap()
+                    .extend(claim.as_object().unwrap().clone());
+            }
+            assert!(archive(root, &rows).is_err(), "{claims:?}");
+            assert!(!root.join("data.zip").exists());
+        }
+        let mut legacy = original;
+        legacy[1].as_object_mut().unwrap().remove("match");
+        legacy[1].as_object_mut().unwrap().remove("objects");
+        legacy[1]["group"] = json!("legacy-b");
+        assert_eq!(archive(root, &legacy)?, 2);
+        Ok(())
+    }
+
     #[test]
     fn package_reviewed_data() -> Result<()> {
         let dir = tempfile::tempdir()?;
