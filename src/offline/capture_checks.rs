@@ -19,7 +19,7 @@ fn orb_history_checks_the_arrival_image_and_all_extra_draws() -> Result<()> {
     let row = json!({"frame":{"tick":3000,"engine_tick":5000,"orb_first_seen_engine_tick":4952},
         "endpoint_checks":796, "source":{"unit":{"seek_tick":2725}},
         "arrival_sha256":sha(&path)?,"width":2,"height":1});
-    let check = |data| check_orb_history(dir.path(), data, &proof, 2725);
+    let check = |data: &Value| check_orb_history(dir.path(), data, &proof, 2725);
     check(&row)?;
     for (key, bad) in [
         ("/endpoint_checks", 262),

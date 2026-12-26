@@ -417,5 +417,5 @@ fn orb_history_replays_the_launch_before_selection_and_depth() {
     assert_eq!(draws.next(), Some((274, 7)));
     assert_eq!(draws.next(), Some((275, 8)));
     assert_eq!(draws.find(|&(_, p)| p == 72), Some((339, 72)));
-    assert_eq!(draws.last(), Some((395, 128)));
+    assert_eq!(draws.next_back(), Some((395, 128)));
 }
