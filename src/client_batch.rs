@@ -127,6 +127,46 @@ const HERO_FILES: &[(&str, &[u8])] = scripts!(
 );
 
 #[derive(Args)]
+pub(crate) struct PracticeCameras {
+    /// Local practice folder with a server audit and recording.
+    practice: PathBuf,
+    /// Map folder generated with hero-heatmap --captures.
+    map: PathBuf,
+    /// New review directory outside the game and input folders.
+    out: PathBuf,
+    /// Also capture the given one-based rank twice at the same tick.
+    #[arg(long, value_name = "RANK")]
+    render: Option<std::num::NonZeroU32>,
+}
+
+impl PracticeCameras {
+    pub(crate) fn run(self) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let extra = scripts!("practice.py", "practice_cameras.py", "hero_plan.py");
+        for (name, data) in FILES.iter().chain(extra) {
+            fs::write(dir.path().join(name), data)?;
+        }
+        let game = install::identity()?.0;
+        let aim = dir.path().join("aim.json");
+        replay::hero_tracks::practice_aim(&self.practice, &aim)?;
+        let status = Command::new("python")
+            .args(["-I", "-B"])
+            .arg(dir.path().join("practice_cameras.py"))
+            .arg(game.parent().context("Missing game root")?)
+            .arg(self.practice)
+            .arg(self.map)
+            .arg(aim)
+            .arg(self.out)
+            .arg(self.render.map_or(0, |k| k.get()).to_string())
+            .stdin(Stdio::null())
+            .status()
+            .context("Start the practice planner with Python 3.11 or newer")?;
+        ensure!(status.success(), "Practice planner exited with {status}");
+        Ok(())
+    }
+}
+
+#[derive(Args)]
 pub(crate) struct HeroArgs {
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<OsString>,
