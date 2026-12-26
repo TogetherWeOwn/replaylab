@@ -127,6 +127,10 @@ impl Proof {
             ensure!(
                 patch.entity > previous
                     && self
+                        .selection
+                        .as_ref()
+                        .is_none_or(|selection| !selection.excluded.contains(&patch.entity))
+                    && self
                         .actors
                         .iter()
                         .any(|a| a.entity == patch.entity && a.drawable)
