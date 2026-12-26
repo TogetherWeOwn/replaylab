@@ -404,6 +404,8 @@ mod tests {
             adjacent[(20, y)] = Luma([42]);
             adjacent[(21, y)] = Luma([42]);
         }
+        adjacent[(19, 20)] = Luma([42]);
+        adjacent[(39, 20)] = Luma([43]);
         let check = |input: &serde_json::Value, neighbour: u16| -> Result<bool> {
             let proof: Proof = serde_json::from_value(input.clone())?;
             let mut mask = adjacent.clone();
@@ -413,6 +415,9 @@ mod tests {
                 .err()
                 .expect("shared edge rejected");
             assert_eq!(mask, original);
+            if err.is::<UnusableView>() {
+                assert_eq!(err.to_string(), "Glass touches another measured Specimen");
+            }
             Ok(err.is::<UnusableView>())
         };
         assert!(check(&record, 43)?);
