@@ -1,0 +1,664 @@
+use crate::{
+    archive,
+    dataset::{self, Export},
+    library::*,
+    studio,
+};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Job {
+    matches: Vec<u32>,
+    files: Vec<PathBuf>,
+    build: String,
+    download: bool,
+    budget_gib: u32,
+    classes: Vec<String>,
+    encounters: String,
+    max_views: usize,
+    study_stride: u16,
+    share_scene: bool,
+    min_gap: u32,
+    start: u32,
+    stop: u32,
+    size: u32,
+    validation: Vec<u32>,
+    test: Vec<u32>,
+    views: BTreeMap<String, Vec<usize>>,
+    plans: BTreeMap<String, PathBuf>,
+    reserve_gib: u32,
+}
+
+pub struct Selection {
+    pub measured: Vec<String>,
+    pub review: bool,
+    requested: Vec<String>,
+    extras: Vec<String>,
+}
+
+pub fn selection(names: &[String]) -> Result<Selection> {
+    let base: Vec<String> = serde_json::from_str(include_str!("../../studio/classes.json"))?;
+    let catalogue = studio::entities()?;
+    let automatic: Vec<_> = catalogue
+        .iter()
+        .filter(|r| r.2)
+        .map(|r| r.0.clone())
+        .collect();
+    let requested = match names {
+        [k] if k == "*" => base.clone(),
+        [k] if k == "all" => automatic.clone(),
+        [k] if k == "everything" => catalogue.iter().map(|r| r.0.clone()).collect(),
+        _ => names.to_vec(),
+    };
+    ensure!(
+        !requested.is_empty()
+            && requested.iter().collect::<BTreeSet<_>>().len() == requested.len()
+            && requested
+                .iter()
+                .all(|k| catalogue.iter().any(|r| r.0 == *k)),
+        "Unknown or repeated class"
+    );
+    let mut measured: Vec<_> = automatic
+        .into_iter()
+        .filter(|k| requested.contains(k))
+        .collect();
+    let review = measured.len() != requested.len();
+    let extras = measured
+        .iter()
+        .filter(|k| !base.contains(k))
+        .cloned()
+        .collect();
+    if measured.is_empty() {
+        measured = base
+    }
+    Ok(Selection {
+        measured,
+        review,
+        requested,
+        extras,
+    })
+}
+
+fn lock(dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(dir.join(".studio.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&file).context("Studio already active")?;
+    Ok(file)
+}
+
+fn pin(file: &Path, value: &Value) -> Result<()> {
+    if file.try_exists()? {
+        ensure!(
+            read(file)? == *value,
+            "Changed job input {}",
+            file.display()
+        );
+        Ok(())
+    } else {
+        save(file, value)
+    }
+}
+
+fn run(cmd: &mut Command) -> Result<()> {
+    let status = cmd.status()?;
+    ensure!(
+        status.success(),
+        "{} failed with {status}",
+        cmd.get_program().to_string_lossy()
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct View {
+    tick: u32,
+    class: String,
+    zone: Value,
+    #[serde(default)]
+    rays: Vec<u32>,
+}
+
+fn choose(
+    views: &[View],
+    job: &Job,
+    mid: u32,
+    preferred: &[String],
+    ranked: BTreeSet<usize>,
+) -> Result<Vec<usize>> {
+    if let Some(ids) = job.views.get(&mid.to_string()) {
+        ensure!(
+            !ids.is_empty()
+                && ids.iter().all(|i| *i < views.len())
+                && ids.iter().collect::<BTreeSet<_>>().len() == ids.len(),
+            "Invalid explicit camera"
+        );
+        return Ok(ids.clone());
+    }
+    let mut candidates: Vec<_> = (0..views.len())
+        .filter(|&i| (job.start..job.stop).contains(&views[i].tick) && !views[i].rays.contains(&0))
+        .collect();
+    candidates.sort_by_key(|&i| (!preferred.contains(&views[i].class), views[i].tick));
+    let mut indices = BTreeMap::new();
+    let mut groups = Vec::<VecDeque<usize>>::new();
+    for i in candidates {
+        let v = &views[i];
+        let index = *indices
+            .entry((&v.class, v.zone.to_string()))
+            .or_insert_with(|| {
+                groups.push(VecDeque::new());
+                groups.len() - 1
+            });
+        groups[index].push_back(i);
+    }
+    let mut selected = vec![];
+    let mut last = vec![None; groups.len()];
+    while groups.iter().any(|g| !g.is_empty()) {
+        for (i, g) in groups.iter_mut().enumerate() {
+            let Some(id) = g.pop_front() else { continue };
+            if last[i].is_none_or(|t| views[id].tick - t >= job.min_gap) {
+                last[i] = Some(views[id].tick);
+                selected.push(id);
+            }
+        }
+    }
+    selected.sort_by_key(|&i| (!preferred.contains(&views[i].class), !ranked.contains(&i)));
+    let mut seen = BTreeSet::new();
+    let (mut unique, other): (Vec<_>, Vec<_>) = selected
+        .into_iter()
+        .partition(|&i| seen.insert(views[i].tick));
+    unique.extend(other);
+    if job.max_views > 0 {
+        unique.truncate(job.max_views)
+    }
+    Ok(unique)
+}
+
+struct Match<'a> {
+    root: &'a Path,
+    work: &'a Path,
+    job: &'a Job,
+    keys: &'a Selection,
+    source: &'a Value,
+    mid: u32,
+    digest: &'a str,
+    split: &'static str,
+}
+
+impl Match<'_> {
+    fn space(&self, count: usize) -> Result<()> {
+        ensure!(
+            fs2::available_space(self.work)?
+                > u64::from(self.job.reserve_gib) * (1 << 30) + count as u64 * (32 << 20),
+            "Storage below reserve"
+        );
+        Ok(())
+    }
+    fn check(&self, queue: &Value) -> Result<()> {
+        ensure!(
+            queue["match_id"] == self.mid
+                && queue["demo"] == self.digest
+                && queue["source"] == *self.source,
+            "Changed event or fight plan"
+        );
+        Ok(())
+    }
+    fn events(&self, mut output: Option<&mut Export>) -> Result<()> {
+        let j = self.job;
+        let mid = self.mid;
+        let index = self.work.join(format!("index-{mid}"));
+        for (key, kind) in [("soul_ready", "orb"), ("deadhead", "deadhead")] {
+            if !self.keys.requested.iter().any(|k| k == key) {
+                continue;
+            }
+            self.space(1)?;
+            if !index.try_exists()? {
+                run(native(self.root, &j.build)?
+                    .arg("index")
+                    .arg(self.root.join(format!("library/{mid}/{mid}.dem")))
+                    .arg(&index)
+                    .args(["--npcs", "--event-evidence", "--stride", "8"]))?;
+            }
+            let folder = self.work.join(format!("{mid}-{key}"));
+            let mut cmd = native(self.root, &j.build)?;
+            let limit = if j.max_views == 0 {
+                128
+            } else {
+                j.max_views.min(128)
+            };
+            cmd.arg("event-batch").arg(&index).arg(&folder).args([
+                "--match-id",
+                &mid.to_string(),
+                "--kind",
+                kind,
+                "--start",
+                &j.start.to_string(),
+                "--stop",
+                &j.stop.to_string(),
+                "--limit",
+                &limit.to_string(),
+            ]);
+            if output.is_none() {
+                cmd.arg("--plan-only");
+            }
+            run(&mut cmd)?;
+            let plan = read(&folder.join("event-plan.json"))?;
+            self.check(&plan)?;
+            ensure!(plan["options"]["kind"] == kind, "Wrong target");
+            let planned = plan["rows"].as_array().context("Missing event plan")?;
+            println!("Match {mid} · {} {key} candidates", planned.len());
+            if let Some(export) = output.as_deref_mut() {
+                let doc = read(&folder.join("summary.json"))?;
+                let rows = doc["views"].as_array().context("Missing views")?;
+                ensure!(
+                    doc["source"] == *self.source
+                        && doc["matches"] == json!([mid])
+                        && doc["demo"] == self.digest
+                        && rows.len() == planned.len(),
+                    "Incomplete event batch"
+                );
+                for (i, row) in rows.iter().enumerate() {
+                    ensure!(
+                        row["view"] == i
+                            && (row["status"] == "held"
+                                || row["receipt"]["demo_sha256"] == self.digest),
+                        "Wrong event receipt"
+                    );
+                    export.event(&folder, row, &planned[i], key, mid, self.split)?;
+                }
+                self.pause()?;
+            }
+        }
+        Ok(())
+    }
+    fn pause(&self) -> Result<()> {
+        ensure!(
+            !self
+                .work
+                .parent()
+                .unwrap()
+                .join("pause.request")
+                .try_exists()?,
+            "Paused at a batch boundary"
+        );
+        Ok(())
+    }
+    fn fights(&self, output: Option<&mut Export>) -> Result<()> {
+        if self
+            .keys
+            .requested
+            .iter()
+            .all(|k| matches!(k.as_str(), "deadhead" | "soul_ready"))
+        {
+            return Ok(());
+        }
+        let j = self.job;
+        let mid = self.mid;
+        let plan = if let Some(path) = j.plans.get(&mid.to_string()) {
+            path.clone()
+        } else {
+            let stride = if j.study_stride > 1 {
+                format!("-stride{}", j.study_stride)
+            } else {
+                String::new()
+            };
+            let dir = self
+                .root
+                .join("Studio/plans")
+                .join(self.source["build"].to_string())
+                .join(format!(
+                    "{mid}-{}-{}{stride}",
+                    j.encounters,
+                    &self.digest[..12]
+                ));
+            if !dir.try_exists()? {
+                fs::create_dir_all(dir.parent().unwrap())?;
+                let mut cmd = native(self.root, &j.build)?;
+                cmd.arg("offline-plan")
+                    .arg(mid.to_string())
+                    .arg(&dir)
+                    .args(["--encounters", &j.encounters]);
+                if j.study_stride > 1 {
+                    cmd.args(["--study-part", &format!("1/{}", j.study_stride)]);
+                }
+                run(&mut cmd)?;
+            }
+            dir
+        };
+        let queue = read(&plan.join("queue.json"))?;
+        self.check(&queue)?;
+        let ranked = queue["rows"]
+            .as_array()
+            .context("Missing camera rows")?
+            .iter()
+            .map(|r| Ok(serde_json::from_value(r["study_view"].clone())?))
+            .collect::<Result<_>>()?;
+        let views: Vec<View> = serde_json::from_reader(fs::File::open(plan.join("views.json"))?)?;
+        let mut ids = choose(&views, j, mid, &self.keys.measured, ranked)?;
+        println!("Match {mid} · {} cameras", ids.len());
+        let Some(export) = output else { return Ok(()) };
+        if j.share_scene && ids.len() > 32 {
+            ids.sort_by_key(|i| views[*i].tick)
+        }
+        pin(
+            &self.work.join(format!("cameras-{mid}.json")),
+            &json!({"ids":ids,"plan":sha(&plan.join("views.json"))?,"queue":sha(&plan.join("queue.json"))?}),
+        )?;
+        for (part, group) in ids.chunks(32).enumerate() {
+            self.space(group.len())?;
+            let dir = self.work.join(format!("{mid}-{part:05}"));
+            let file = dir.join("batch.json");
+            let shared = j.share_scene
+                && group
+                    .iter()
+                    .map(|i| views[*i].tick)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    < group.len();
+            let programs = [
+                "replaylab-entities.exe",
+                "replaylab-studio.exe",
+                "replaylab-batch.exe",
+                "replaylab.exe",
+                "replaylab-previous.exe",
+            ];
+            let bin = std::env::current_exe()?;
+            if file.try_exists()? {
+                let prior = read(&file)?;
+                self.check_client(&prior, group)?;
+                let name = programs
+                    .into_iter()
+                    .find(|name| {
+                        sha(&bin.with_file_name(name))
+                            .is_ok_and(|hash| prior["producer_sha256"] == hash)
+                    })
+                    .context("Restore the producer that began this batch")?;
+                run(program(self.root, &j.build, name)?
+                    .arg("client-batch")
+                    .arg(&dir)
+                    .arg("--resume"))?;
+            } else {
+                if dir.try_exists()? && fs::read_dir(&dir)?.next().is_some() {
+                    let recovered = tempfile::Builder::new()
+                        .prefix("incomplete-")
+                        .tempdir_in(self.work)?
+                        .keep();
+                    fs::rename(&dir, recovered.join("batch"))?;
+                }
+                let name = if !self.keys.extras.is_empty() {
+                    programs[0]
+                } else if bin.with_file_name(programs[1]).is_file() {
+                    programs[1]
+                } else if shared && bin.with_file_name(programs[2]).is_file() {
+                    programs[2]
+                } else {
+                    programs[3]
+                };
+                let mut cmd = program(self.root, &j.build, name)?;
+                cmd.arg("client-batch")
+                    .arg(&dir)
+                    .arg("--plan")
+                    .arg(&plan)
+                    .arg("--views")
+                    .arg(
+                        group
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    )
+                    .arg("--no-spectator-glow");
+                if shared {
+                    cmd.arg("--share-scene");
+                }
+                if !self.keys.extras.is_empty() {
+                    cmd.arg("--extra-targets").arg(self.keys.extras.join(","));
+                }
+                run(&mut cmd)?;
+            }
+            self.check_client(&read(&file)?, group)?;
+            let summary = read(&dir.join("summary.json"))?;
+            let rows = summary["views"].as_array().context("Missing views")?;
+            ensure!(
+                summary["matches"] == json!([mid])
+                    && summary["source"] == *self.source
+                    && rows.len() == group.len(),
+                "Incomplete batch"
+            );
+            for (row, i) in rows.iter().zip(group) {
+                ensure!(
+                    row["view"] == *i && row["match"] == mid,
+                    "Changed view order"
+                );
+                export.measured(&dir, row, self.source, self.digest, self.split)?;
+            }
+            self.pause()?;
+        }
+        Ok(())
+    }
+    fn check_client(&self, doc: &Value, group: &[usize]) -> Result<()> {
+        let client = &doc["client"];
+        ensure!(
+            client["views"] == json!(group)
+                && client.get("extra_targets").cloned().unwrap_or(json!([]))
+                    == json!(self.keys.extras),
+            "Changed cameras or objectives"
+        );
+        Ok(())
+    }
+}
+
+pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBuf> {
+    let root = home()?;
+    let mut value = studio::defaults(&[]);
+    let raw = read(profile)?;
+    value
+        .as_object_mut()
+        .unwrap()
+        .extend(raw.as_object().context("Expected profile")?.clone());
+    let mut job: Job = serde_json::from_value(value.clone())?;
+    ensure!(!job.download, "Use verified local replays for offline jobs");
+    ensure!(
+        job.start < job.stop
+            && job.study_stride > 0
+            && job.budget_gib > 0
+            && job.reserve_gib > 0
+            && matches!(job.size, 320 | 640 | 1280)
+            && matches!(
+                job.encounters.as_str(),
+                "all" | "troopers" | "neutrals" | "summons"
+            )
+            && job.validation.iter().all(|id| !job.test.contains(id))
+            && job.matches.iter().all(|m| *m > 0)
+            && (!job.matches.is_empty() || !job.files.is_empty()),
+        "Invalid job settings"
+    );
+    for path in job.files.iter_mut().chain(job.plans.values_mut()) {
+        *path = std::path::absolute(&*path)?;
+    }
+    value["files"] = json!(job.files);
+    value["plans"] = json!(job.plans);
+    let keys = selection(&job.classes)?;
+    let temporary = if dest.is_none() {
+        Some(tempfile::tempdir()?)
+    } else {
+        None
+    };
+    let out = dest.unwrap_or_else(|| temporary.as_ref().unwrap().path());
+    let _job = lock(out)?;
+    let work = out.join("work");
+    let result = out.join(if keys.review { "for-review" } else { "dataset" });
+    let jobfile = out.join("job.json");
+    ensure!(
+        jobfile.exists() || (!work.exists() && !result.exists()),
+        "Choose a fresh job folder"
+    );
+    pin(&jobfile, &value)?;
+    if keys.review {
+        ensure!(
+            !work.join("inputs.json").exists() || work.join("review-targets.json").exists(),
+            "Resume the original review job in its original Studio"
+        );
+    }
+    if result.try_exists()? {
+        if keys.review {
+            ensure!(
+                read(&result.join("review-classes.json"))? == json!(keys.requested),
+                "Review selection changed"
+            )
+        }
+        ensure!(
+            read(&result.join("classes.json"))? == json!(keys.measured)
+                && dataset::verify(&result, draw && !keys.review)?["size"] == job.size,
+            "Changed export"
+        );
+        return Ok(result);
+    }
+    fs::create_dir_all(&work)?;
+    if keys.review {
+        pin(&work.join("review-targets.json"), &json!(keys.requested))?;
+    }
+    if out.join("pause.request").try_exists()? {
+        fs::remove_file(out.join("pause.request"))?;
+    }
+    let _render = lock(&root.join("Studio/render"))?;
+    if job.build != "installed" {
+        archive::verify(&root, &job.build)?;
+    }
+    let (_, source) = archive::doctor(&root, &job.build)?;
+    ensure!(
+        profiles()?
+            .into_iter()
+            .any(|(b, c)| source["build"] == b && source["client"] == c),
+        "Unsupported renderer profile"
+    );
+    ensure!(
+        keys.extras.is_empty() || (source["client"] == 6965 && source["build"] == 27678042),
+        "Unsupported objectives"
+    );
+    let roster = json_output(native(&root, &job.build)?.args(["roster", "--targets"]))?;
+    let base: Vec<String> = serde_json::from_str(include_str!("../../studio/classes.json"))?;
+    ensure!(
+        roster["order"] == json!(base)
+            && base.iter().all(|k| roster["names"][k].is_string())
+            && roster["client"] == source["client"]
+            && roster["build"] == source["build"],
+        "Changed target catalogue"
+    );
+    let mut ids: BTreeSet<_> = job.matches.iter().copied().collect();
+    ids.extend(studio::import(
+        &root,
+        &job.build,
+        &job.files,
+        job.budget_gib,
+    )?);
+    ensure!(
+        job.validation
+            .iter()
+            .chain(&job.test)
+            .all(|m| ids.contains(m))
+            && job
+                .views
+                .keys()
+                .chain(job.plans.keys())
+                .all(|k| ids.iter().any(|m| m.to_string() == *k)),
+        "Extra match in profile"
+    );
+    let library = local(&root)?;
+    let mut recordings = BTreeMap::new();
+    for mid in ids {
+        let r = library
+            .iter()
+            .find(|r| r.match_id == mid)
+            .context("Replay missing from library")?;
+        ensure!(
+            source["client"] == r.client
+                && sha(&root.join(format!("library/{mid}/{mid}.dem")))? == r.sha256,
+            "Recording changed or wrong version"
+        );
+        recordings.insert(mid, r.sha256.clone());
+    }
+    pin(
+        &work.join("inputs.json"),
+        &json!({"source":source,"recordings":recordings}),
+    )?;
+    let stage = tempfile::tempdir_in(out)?;
+    let mut export = dest
+        .map(|_| Export::new(stage.path(), keys.measured.clone(), job.size))
+        .transpose()?;
+    let matches: Vec<_> = recordings
+        .iter()
+        .map(|(&mid, digest)| Match {
+            root: &root,
+            work: &work,
+            job: &job,
+            keys: &keys,
+            source: &source,
+            mid,
+            digest,
+            split: if job.validation.contains(&mid) {
+                "val"
+            } else if job.test.contains(&mid) {
+                "test"
+            } else {
+                "train"
+            },
+        })
+        .collect();
+    for m in &matches {
+        m.events(export.as_mut())?;
+    }
+    for m in &matches {
+        m.fights(export.as_mut())?;
+    }
+    if let Some(export) = export {
+        ensure!(
+            archive::doctor(&root, &job.build)?.1 == source,
+            "Game updated during capture"
+        );
+        export.retain_empty_holds(out)?;
+        export.finish(&source, keys.review.then_some(&keys.requested))?;
+        dataset::verify(stage.path(), draw && !keys.review)?;
+        fs::rename(stage.path(), &result)?;
+    }
+    Ok(result)
+}
+
+#[test]
+fn selection_and_spacing() -> Result<()> {
+    let all = selection(&["everything".into()])?;
+    assert!(all.review);
+    assert_eq!(all.requested.len(), studio::entities()?.len());
+    assert_eq!(all.measured, selection(&["all".into()])?.measured);
+    assert!(selection(&["deadhead".into(), "deadhead".into()]).is_err());
+    let mut job: Job = serde_json::from_value(studio::defaults(&[1]))?;
+    let views: Vec<_> = [(100, 1), (101, 1), (200, 1), (100, 2), (300, 2)]
+        .into_iter()
+        .map(|(tick, zone)| View {
+            tick,
+            class: "hero_1".into(),
+            zone: json!(zone),
+            rays: vec![1, 1],
+        })
+        .collect();
+    let ranked = BTreeSet::from([3]);
+    assert_eq!(
+        choose(&views, &job, 1, &all.measured, ranked.clone())?,
+        [3, 4, 2, 0]
+    );
+    job.views.insert("1".into(), vec![1, 1]);
+    assert!(choose(&views, &job, 1, &all.measured, ranked).is_err());
+    Ok(())
+}

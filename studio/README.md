@@ -171,3 +171,19 @@ Build the editor with `cargo build --manifest-path annotator/Cargo.toml --releas
 From the studio directory, `.\rust.cmd` accepts `entities`, `local`, `init`, `inspect`, `builds`, `classes`, `save-build`, `import`, `annotate` and `platform` with the original arguments. The commands run inside the Rust editor. Build identification and import use replaylab.exe beside the editor. The original launchers remain available.
 
 Run `python studio/check_native.py annotator/target/release/replaylab-annotate.exe` from the checkout root for a synthetic comparison against the original CLI. The comparison uses Python only as a test driver.
+
+### Run an offline Rust batch
+
+Use the same JSON profile with local match IDs or files and download set to false. The Rust controller runs the existing offline renderer executables. Those executables still require their original capture dependencies. Keep a job with the executable that produced its receipts.
+
+~~~powershell
+.\rust.cmd plan example.json
+.\rust.cmd run example.json D:\GameStudio\Datasets\Native
+.\rust.cmd verify D:\GameStudio\Datasets\Native
+.\rust.cmd previews D:\GameStudio\Datasets\Native
+.\rust.cmd filter D:\GameStudio\Datasets\Native\dataset D:\GameStudio\Datasets\Subset hero_52
+~~~
+
+For a review job, open the job with `.\rust.cmd annotate` and export confirmed frames there. Resume by repeating the original run command. Use the original launcher for review jobs created before support for event cameras.
+
+On Linux, `python3 studio/check_batch.py annotator/target/debug/replaylab-annotate` runs the built controller against temporary fixture executables. It checks the resulting files with the original verifier.

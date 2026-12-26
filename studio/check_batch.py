@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Exercise the compiled Studio with a synthetic offline renderer on Linux."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def save(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def png(path, mid, width, height):
+    def chunk(tag, data):
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data))
+        )
+
+    scanline = b"\0" + bytes([mid, 50, 80]) * width
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(scanline * height))
+        + chunk(b"IEND", b"")
+    )
+
+
+def renderer():
+    root = Path(__file__).parent
+    source = {"client": 6965, "build": 27678042}
+    op, *args = sys.argv[1:]
+
+    def option(key):
+        return args[args.index(key) + 1]
+
+    if op == "doctor":
+        print("Game", root / "game/citadel")
+        print(json.dumps(source))
+        return
+    if op == "roster":
+        keys = read(root / "classes.json")
+        print(json.dumps(source | {"order": keys, "names": dict(zip(keys, keys))}))
+        return
+    if op == "index":
+        Path(args[1]).mkdir()
+        return
+    mid = int(
+        option("--match-id")
+        if op == "event-batch"
+        else args[0]
+        if op == "offline-plan"
+        else Path(args[0]).name.split("-")[0]
+    )
+    digest = sha(root / f"library/{mid}/{mid}.dem")
+    plan = {"source": source, "match_id": mid, "demo": digest}
+    if op == "event-batch":
+        folder = Path(args[1])
+        target = {
+            "identity": "orb_window",
+            "tick": 2100,
+            "engine": 2300,
+            "target": 12,
+            "serial": 7,
+            "mode": "fly",
+            "center": [0.5, 0.5],
+            "clear": 15,
+            "mask": 0,
+            "foreground": 0,
+            "other_candidates": 0,
+            "event": {
+                "clock_seconds": 34,
+                "launch": {
+                    "entity": 12,
+                    "serial": 7,
+                    "launch": 4,
+                    "start": 32,
+                    "open": 33,
+                    "close": 35,
+                    "first_net": 2200,
+                    "last_net": 2340,
+                },
+            },
+        }
+        queue = folder / "event-plan.json"
+        save(queue, plan | {"options": {"kind": option("--kind")}, "rows": [target]})
+        if "--plan-only" in args:
+            return
+        view = folder / "view-000000"
+        capture = view / "capture"
+        png(capture / "frame.png", mid, 1280, 720)
+        unit = {"entity": 12, "serial": 7}
+        clocks = {"tick": 2100, "engine_tick": 2300}
+        save(
+            capture / "frame.json",
+            {
+                "source": clocks
+                | {
+                    "match": mid,
+                    "recording": digest,
+                    "original": digest,
+                    "view": 0,
+                    "unit": unit,
+                    "version": 6965,
+                    "build": 27678042,
+                },
+                "frame": clocks | {"subjects": [{}, unit]},
+                "png_sha256": sha(capture / "frame.png"),
+            },
+        )
+        receipt = {
+            "match_id": mid,
+            "demo_sha256": digest,
+            "requested": target,
+            "reported_demo_tick": 2100,
+            "reported_engine_tick": 2300,
+            "dimensions": [1280, 720],
+            "png_hash": sha(capture / "frame.png"),
+            "view": "clean",
+            "evidence": {
+                "kind": "proposal",
+                "queue": sha(queue),
+                "capture": sha(capture / "frame.json"),
+            },
+        }
+        row = {
+            "match": mid,
+            "tick": 2100,
+            "view": 0,
+            "status": "proposal",
+            "queue": sha(queue),
+            "class": "soul_ready",
+            "receipt": receipt,
+        }
+        if "all-held" in folder.parts or ("part-held" in folder.parts and mid == 10):
+            shutil.rmtree(capture)
+            del row["receipt"]
+            row.update(status="held", reason="Unknown NPC #3267 serial 13")
+        save(view / "result.json", row)
+        save(
+            folder / "summary.json",
+            {"matches": [mid], "source": source, "demo": digest, "views": [row]},
+        )
+        return
+    if op == "offline-plan":
+        folder = Path(args[1])
+        save(folder / "queue.json", plan | {"rows": [{"study_view": 1}]})
+        save(
+            folder / "views.json",
+            [
+                {"class": "hero_1", "zone": 1, "tick": t, "rays": [1, 1]}
+                for t in (2100, 2250)
+            ],
+        )
+        return
+    assert op == "client-batch"
+    batch = Path(args[0])
+    if "--resume" in args:
+        (batch / "resumed").touch()
+        return
+    assert option("--views") == "1,0"
+    save(
+        batch / "batch.json",
+        {"producer_sha256": sha(Path(__file__)), "client": {"views": [1, 0]}},
+    )
+    rows = []
+    for i, tick in ((1, 2250), (0, 2100)):
+        folder = batch / str(mid) / f"view-{i:06}"
+        review = folder / "review"
+        capture = folder / "capture"
+        png(capture / "frame.png", mid, 1280, 720)
+        save(
+            capture / "visibility.json",
+            {
+                "display": {
+                    "citadel_player_glow_disabled": True,
+                    "citadel_trooper_glow_disabled": True,
+                }
+            },
+        )
+        identity = {"match": mid, "view": i, "tick": tick}
+        camera = [mid, 0, 0, 0, 0, 0, 106]
+        save(
+            capture / "frame.json",
+            {
+                "source": identity
+                | {"recording": digest, "build": 27678042, "version": 6965},
+                "frame": {"camera": camera},
+                "png_sha256": sha(capture / "frame.png"),
+                "visibility_sha256": sha(capture / "visibility.json"),
+            },
+        )
+        png(review / "ids.png", mid, 32, 32)
+        png(review / "frame.640.png", mid, 640, 640)
+        objects = [
+            {"id": n, "class": k, "pixels": 100, "bbox": [100 + n, 80, 200 + n, 240]}
+            for n, k in enumerate(["hero_1", "hero_6", "hero_52"])
+        ]
+        study = {
+            "group": f"match-{mid}",
+            "tick": tick,
+            "camera": camera,
+            "capture": {"sha256": sha(capture / "frame.json")},
+            "image": sha(capture / "frame.png"),
+            "practice": None,
+            "recording": digest,
+            "objects": objects,
+            "ivy": [] if i else [[1, 2]],
+            "source": [1280, 720],
+            "color_patches": [],
+        }
+        save(
+            review / "client.json",
+            {
+                "study": study,
+                "mask": sha(review / "ids.png"),
+                "views": ["", sha(review / "frame.640.png")],
+            },
+        )
+        row = identity | {
+            "sha256": sha(review / "client.json"),
+            "capture_sha256": sha(capture / "frame.json"),
+            "status": "awaiting_visual_review",
+        }
+        rows.append(row)
+        save(folder / "result.json", row)
+    save(batch / "summary.json", {"source": source, "matches": [mid], "views": rows})
+
+
+def check():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        native = root / "annotate"
+        shutil.copy2(sys.argv[1], native)
+        helper = root / "replaylab.exe"
+        shutil.copy2(__file__, helper)
+        helper.chmod(0o700)
+        (root / "game/citadel").mkdir(parents=True)
+        shutil.copyfile(Path(__file__).with_name("classes.json"), root / "classes.json")
+        for mid in [10, 20, 30]:
+            demo = root / f"library/{mid}/{mid}.dem"
+            demo.parent.mkdir(parents=True)
+            data = b"\x0a\x08PBDEMS2\0\x32\x15citadel_v6965/citadel"
+            demo.write_bytes(
+                b"PBDEMS2\0" + bytes(8) + bytes([1, 0, len(data)]) + data + bytes([mid])
+            )
+            save(
+                demo.parent / "verified.json",
+                {
+                    "match_id": mid,
+                    "sha256": sha(demo),
+                    "bytes": demo.stat().st_size,
+                    "client": 6965,
+                },
+            )
+
+        def run(*args, valid=True):
+            result = subprocess.run(
+                [native, "studio", *args],
+                env=dict(os.environ, REPLAYLAB_HOME=tmp),
+                capture_output=True,
+                text=True,
+            )
+            if (result.returncode == 0) != valid:
+                raise RuntimeError(f"{args} {result.stdout} {result.stderr}")
+
+        profile = root / "profile.json"
+        job = {
+            "classes": ["hero_52", "hero_1"],
+            "matches": [10, 20, 30],
+            "validation": [20],
+            "test": [30],
+            "reserve_gib": 1,
+        }
+        save(profile, job)
+        run("plan", profile)
+        dest = root / "job"
+        run("run", profile, dest)
+        import dataset
+
+        output = dest / "dataset"
+        report = dataset.verify(output)
+        assert report["images"] == {"train": 1, "val": 1, "test": 1} and report[
+            "skipped"
+        ] == {"Ivy form needs visual review": 3}
+        assert report["boxes"] == {"hero_1": 3, "hero_52": 3}
+        original = output / "images/train/m10-t2250-v1.png"
+        assert (
+            original.read_bytes()
+            != (output / "previews/train-m10-t2250-v1.png").read_bytes()
+        )
+        run("platform", dest, root / "train.zip")
+        run("verify", dest)
+        run("filter", output, root / "subset", "hero_52")
+        assert dataset.verify(root / "subset")["boxes"] == {"hero_52": 3}
+        output.rename(root / "first")
+        run("run", profile, dest)
+        assert (dest / "work/10-00000/resumed").is_file()
+        original.write_bytes(b"changed")
+        run("run", profile, dest, valid=False)
+        save(profile, job | {"classes": ["soul_ready"]})
+        run("run", profile, root / "orbs")
+        blocked = root / "all-held"
+        for _ in range(2):
+            run("run", profile, blocked, valid=False)
+            holds = [
+                json.loads(line)
+                for line in (blocked / "held.jsonl").read_text().splitlines()
+            ]
+            assert [r["match"] for r in holds] == [10, 20, 30]
+            assert all("#3267 serial 13" in r["reason"] for r in holds)
+            assert not (blocked / "for-review").exists()
+        run("run", profile, root / "part-held")
+        partial = root / "part-held/for-review"
+        assert dataset.verify(partial)["proposals"] == 2
+        assert read(partial / "held.jsonl")["match"] == 10
+        review = root / "orbs/for-review"
+        assert dataset.verify(review)["proposals"] == 3
+        assert not list((root / "orbs/work").glob("cameras-*"))
+        run("run", profile, root / "orbs")
+        save(profile, job | {"classes": ["soul_ready", "hero_1"]})
+        run("run", profile, root / "mixed")
+        mixed = root / "mixed/for-review"
+        assert dataset.verify(mixed)["boxes"] == {"hero_1": 3}
+        assert read(mixed / "review-classes.json") == ["soul_ready", "hero_1"]
+        run("filter", mixed, root / "discarded", "hero_1", valid=False)
+        assert not (root / "discarded").exists()
+        run("platform", mixed, root / "unconfirmed.zip", valid=False)
+        assert not (root / "unconfirmed.zip").exists()
+        report_path = mixed / "report.json"
+        event_path = mixed / "events.json"
+        first = read(event_path)[0]
+        png = mixed / "events" / first["split"] / (first["id"] + ".png")
+
+        def rejected():
+            run("verify", mixed, valid=False)
+            run("run", profile, mixed.parent, valid=False)
+            try:
+                dataset.verify(mixed)
+            except ValueError:
+                return
+            raise AssertionError("Python accepted an inconsistent event inventory")
+
+        original = {f: f.read_bytes() for f in (report_path, event_path, png)}
+        for problem in ("count", "missing", "extra", "partial", "legacy"):
+            extra = png.with_name("untracked.json")
+            if problem == "count":
+                png.write_bytes(b"corrupt")
+                report = read(report_path)
+                del report["proposals"]
+                save(report_path, report)
+            elif problem == "missing":
+                event_path.unlink()
+            elif problem == "extra":
+                extra.write_text("{}")
+            else:
+                rows = read(event_path)
+                del rows[0]["view"]
+                rows[0]["serial"] += 1
+                save(event_path, rows)
+                if problem == "legacy":
+                    report = read(report_path)
+                    report.pop("event_schema", None)
+                    save(report_path, report)
+            rejected()
+            extra.unlink(missing_ok=True)
+            for path, blob in original.items():
+                path.write_bytes(blob)
+        for path, field in [
+            (mixed / "events.json", "serial"),
+            (mixed / "events.json", "tick"),
+            (mixed.parent / "work/inputs.json", "recordings"),
+        ]:
+            original_bytes = path.read_bytes()
+            data = read(path)
+            if field == "recordings":
+                data[field]["10"] = "d" * 64
+            else:
+                data[0][field] += 1
+            save(path, data)
+            run("verify", mixed, valid=False)
+            run("run", profile, mixed.parent, valid=False)
+            try:
+                dataset.verify(mixed)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Python accepted changed event")
+            path.write_bytes(original_bytes)
+        run("verify", mixed)
+        demo = root / "library/10/10.dem"
+        prior = demo.read_bytes()
+        demo.write_bytes(b"synthetic replacement")
+        run("verify", mixed, valid=False)
+        demo.write_bytes(prior)
+        run("verify", mixed)
+        run("run", profile, root / "orbs", valid=False)
+        print(
+            "Verified synthetic batches, exact filtering, holdouts, resume, reviews, previews and ZIP"
+        )
+
+
+if __name__ == "__main__":
+    if Path(__file__).name == "replaylab.exe":
+        renderer()
+    else:
+        check()

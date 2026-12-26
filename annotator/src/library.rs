@@ -225,7 +225,10 @@ pub fn build_dir(root: &Path, build: &str) -> Result<PathBuf> {
 }
 
 pub fn native(root: &Path, build: &str) -> Result<Command> {
-    let mut cmd = Command::new(env::current_exe()?.with_file_name("replaylab.exe"));
+    program(root, build, "replaylab.exe")
+}
+pub fn program(root: &Path, build: &str, name: &str) -> Result<Command> {
+    let mut cmd = Command::new(env::current_exe()?.with_file_name(name));
     cmd.env("REPLAYLAB_HOME", root);
     if build != "installed" {
         cmd.env("STEAM_ROOT", build_dir(root, build)?);
