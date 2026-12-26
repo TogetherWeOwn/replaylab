@@ -12,6 +12,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub fn state_dir() -> Result<PathBuf> {
+    Ok(PathBuf::from(
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .context("Missing Windows local application data")?,
+    )
+    .join("ReplayLab/Platform"))
+}
+
 fn slug(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s.bytes()

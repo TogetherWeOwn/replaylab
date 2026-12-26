@@ -351,3 +351,33 @@ Opening **Platform** in Annotate makes no network request. **Connect** checks th
 5. **Approve charges and start once** is the only billable action. It checks the export, remote dataset, model, settings and estimate again. A changed estimate requires new approval. **Check training** reads current status on demand. An uncertain start blocks subsequent starts for that model on this machine. Check the Platform dashboard before taking further action. There is no automatic retry.
 
 The [Platform REST reference](https://docs.ultralytics.com/platform/api/) describes the service contract. This integration has synthetic transport coverage only. Windows credential storage, storage provider compatibility, ingestion and billing have not been tested with a live account.
+
+### Use Platform from PowerShell
+
+Connect once in **Annotate** → **Platform**. The Rust CLI uses the same saved Windows key. Never put a key in a command, profile or screenshot. Choose a completed collection in $job and substitute your own workspace, new dataset slug, and existing detection project and model for these example names.
+
+~~~powershell
+.\replaylab.cmd cloud account
+$owner = 'my-workspace'
+$dataset = 'replays-v1'
+$project = 'replay-detection'
+$model = 'first-detector'
+.\replaylab.cmd cloud upload $job $owner $dataset
+.\replaylab.cmd cloud check $job $owner $dataset
+~~~
+
+Upload sends the verified data privately. It builds and removes a temporary archive for you. If ingestion is processing, repeat check. A changed export needs a new dataset slug. After verification, request a cost estimate.
+
+~~~powershell
+$settings = @($job, $owner, $dataset, $project, $model, '--gpu', 'rtx-4090', '--weights', 'yolo26n.pt', '--epochs', '100', '--imgsz', '640', '--batch', '16')
+.\replaylab.cmd cloud estimate @settings
+~~~
+
+The next command is for paid training. It displays the current estimate and whether prior results would be cleared. Type the exact approval phrase in the terminal only if you intend to start that run. Enter alone cancels. A changed estimate or uncertain start blocks the request. Actual costs depend on elapsed time. The status command reads the current job.
+
+~~~powershell
+.\replaylab.cmd cloud train @settings
+.\replaylab.cmd cloud status $owner $project $model
+~~~
+
+The CLI and desktop use the same local dataset bindings and training safeguards. The API tests use simulated responses. No live service or paid run is required for the tests.

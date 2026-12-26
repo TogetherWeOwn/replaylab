@@ -2,12 +2,9 @@ use crate::{
     cloud::{self, Action, Form, Outcome, Quote, Session},
     platform_http::{Http, Key, credential},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use eframe::egui;
-use std::{
-    path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
-};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 enum Reply {
     Connected(String),
@@ -31,11 +28,7 @@ fn execute(form: Form, command: Command) -> Result<Reply> {
         }
         Command::Task(action) => {
             let api = Http::new(credential(None)?)?;
-            let state = PathBuf::from(
-                std::env::var_os("LOCALAPPDATA")
-                    .context("Missing Windows local application data")?,
-            )
-            .join("ReplayLab/Platform");
+            let state = cloud::state_dir()?;
             Ok(Reply::Done(
                 Session {
                     api: &api,

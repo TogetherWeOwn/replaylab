@@ -192,6 +192,83 @@ impl Fixture {
         Ok(q)
     }
 }
+
+#[test]
+fn command_line_upload_estimate_and_approve_exactly_once() -> Result<()> {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Parsed {
+        #[command(subcommand)]
+        op: crate::cloud_cli::Command,
+    }
+    let f = Fixture::new()?;
+    let path = f.form.folder.to_str().unwrap();
+    let command = |args: &[&str]| {
+        Parsed::try_parse_from(std::iter::once("cloud").chain(args.iter().copied())).map(|v| v.op)
+    };
+    let no_prompt = |_: &str, _: &str| -> Result<String> { panic!("Unexpected billing prompt") };
+    let read = |args: &[&str]| command(args)?.execute(&f.api, &f.state, no_prompt);
+    assert_eq!(read(&["account"])?, "Connected workspace lab");
+    assert!(read(&["upload", path, "other", "demo"]).is_err());
+    assert_eq!(f.api.count("datasets"), 0);
+    read(&["upload", path, "lab", "demo"])?;
+    assert_eq!(f.api.puts.get(), 1);
+    f.api.remote.borrow_mut()["status"] = json!("ready");
+    read(&["check", path, "lab", "demo"])?;
+    let args = [
+        "estimate", path, "lab", "demo", "project", "model", "--epochs", "2",
+    ];
+    let estimate = read(&args)?;
+    assert!(
+        estimate.contains("$1.78")
+            && estimate.contains("2 epochs")
+            && estimate.contains("clears previous results")
+    );
+    assert_eq!(f.api.count("training/start"), 0);
+    let mut args = args;
+    args[0] = "train";
+    for answer in [
+        "",
+        "yes",
+        "TRAIN lab/project/other",
+        "TRAIN lab/project/model ",
+    ] {
+        let result = command(&args)?.execute(&f.api, &f.state, |_, _| Ok(answer.into()))?;
+        assert!(result.starts_with("Cancelled"));
+    }
+    assert!(
+        command(&args)?
+            .execute(&f.api, &f.state, |_, _| bail!("Input redirected"))
+            .is_err()
+    );
+    assert!(command(&["train", path, "lab", "demo", "project", "model", "--yes"]).is_err());
+    assert!(command(&["account", "--api-key", "example"]).is_err());
+    assert!(
+        command(&args)?
+            .execute(&f.api, &f.state, |_, phrase| {
+                f.api.cents.set(502);
+                Ok(phrase.to_string())
+            })
+            .is_err()
+    );
+    assert_eq!(f.api.count("training/start"), 0);
+    let starts = command(&args)?.execute(&f.api, &f.state, |message, phrase| {
+        assert!(
+            message.contains("$5.02")
+                && message.contains("lab/demo")
+                && message.contains("rtx-4090")
+        );
+        assert_eq!(phrase, "TRAIN lab/project/model");
+        Ok(format!("{phrase}\r\n"))
+    })?;
+    assert!(starts.contains("accepted"));
+    let status = read(&["status", "lab", "project", "model"])?;
+    assert!(status.contains("running") && !status.contains("hidden-sensitive"));
+    assert_eq!(f.api.count("training/start"), 1);
+    assert_eq!(f.api.count("datasets"), 1);
+    Ok(())
+}
+
 #[test]
 fn explicit_upload_processing_reuse_and_monitor() -> Result<()> {
     for multi in [false, true] {
