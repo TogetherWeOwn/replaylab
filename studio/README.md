@@ -6,7 +6,7 @@ On Zephyr the tool paths and data library are configured. On a new machine, set 
 
 ## Open Studio
 
-Put replaylab.exe and replaylab-batch.exe beside the studio and native_replay directories. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
+Keep all three executables beside the studio and native_replay directories. New batches use replaylab-studio.exe. Keep replaylab.exe and replaylab-batch.exe so existing batches can resume with their original renderer. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
 
 1. In **Replays**, select local recordings with Ctrl or Shift. **Browse public replays** lists recently completed matches. Select one or more and download them. For unavailable recordings try **collect** or import local .dem files. Check the client column and the build picker at the top.
 2. Select **Use in dataset**. The last of multiple selected matches defaults to validation. Adjust the training and holdout sets before starting. The class list controls every visible training label, including bystanders. Start with **None** to pick individual classes. Find class scrolls to the first match.
@@ -66,7 +66,9 @@ Use the plan command to see how many views the profile requests before starting 
 
 Scene sharing is on by default. Cameras can share one game load only if the recording, build, replay tick and engine tick are identical. Each angle gets a new engine image, depth measurements and checks. A camera that needs a fresh scene is retried in isolation. Set "share_scene" to false or clear **Share scenes across cameras** to force independent loads.
 
-If interrupted, rerun with the original profile and output path. Keep both executables when upgrading an existing installation. The native batch checks the executable digest before it resumes. A damaged or incompatible capture stops the job. A held camera appears in held.jsonl and the remaining cameras can continue.
+If interrupted, rerun with the original profile and output path. Keep the original executables when upgrading an existing installation. Each batch checks the executable digest before it resumes. Leave the work folder in place. Native review records include absolute paths. You can copy a completed dataset folder separately.
+
+A damaged or incompatible capture stops the job. A held camera appears in held.jsonl and the remaining cameras can continue. For example, an intact Specimen rim with too little contact, an edge shared with another verified actor or glass outside the upper body can hold the view. A completely detached sample on a measurable body, a missing actor or changed evidence still stops the batch.
 
 ## Find more recordings
 
