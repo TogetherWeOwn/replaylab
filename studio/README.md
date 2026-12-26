@@ -6,7 +6,7 @@ On Zephyr the tool paths and data library are configured. On a new machine, set 
 
 ## Open Studio
 
-Keep all three executables beside the studio and native_replay directories. New batches use replaylab-studio.exe. Keep replaylab.exe and replaylab-batch.exe so existing batches can resume with their original renderer. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
+Keep the four executables beside the studio and native_replay directories. The replaylab-previews.exe helper draws saved labels without launching the game. New batches use replaylab-studio.exe. Keep replaylab.exe and replaylab-batch.exe so existing batches can resume with their original renderer. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
 
 1. In **Replays**, select local recordings with Ctrl or Shift. **Browse public replays** lists recently completed matches. Select one or more and download them. For unavailable recordings try **collect** or import local .dem files. Check the client column and the build picker at the top.
 2. Select **Use in dataset**. The last of multiple selected matches defaults to validation. Adjust the training and holdout sets before starting. The class list controls every visible training label, including bystanders. Start with **None** to pick individual classes. Find class scrolls to the first match.
@@ -59,6 +59,18 @@ python check_export.py D:\GameStudio\Datasets\First
 The plan command prepares the camera study. The run command also prepares it if needed. Run the same command after an interruption. Completed exports are verified in place. Incomplete batches go through the native replay checks before reuse.
 
 3. Open dataset\data.yaml in your trainer. Images contain no HUD or boxes. The images and labels folders use matching filenames. The classes in classes.json follow data.yaml in order, starting at zero. Inspect audit.jsonl for original camera coordinates, ticks, pixel counts and boxes. Read held.jsonl for skipped frames. Keep the work folder to check against original engine masks.
+
+## Check the saved boxes
+
+Open **dataset\previews** after **Generate / resume** or **run**. The PNG copies show the boxes from the saved YOLO text on the exact image size used for training. Browse the whole folder with the arrow keys in Photos. Each filename starts with train-, val- or test- followed by the matching image name. **Filter export** and **filter** put previews in the filtered dataset and use its class order.
+
+To create or repair previews in an older Studio export, pass the job or the dataset folder. This verifies the pairs and draws the boxes without opening the game. The verify command alone remains read-only.
+
+~~~powershell
+.\replaylab.cmd previews D:\GameStudio\Datasets\First
+~~~
+
+The previews are separate from the images the trainer reads. For large jobs add --no-previews to run or filter to save space. Run previews later if needed. When packaging from source, build the helper with cargo build --release --locked --bin replaylab-previews and put the executable beside replaylab.exe. The display names in titles-6965.json come from roster --targets on client 6965. Other clients use the exact class keys.
 
 ## Large batches
 
