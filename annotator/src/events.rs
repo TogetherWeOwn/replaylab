@@ -215,71 +215,8 @@ fn capture(path: &Path) -> Result<Option<(Capture, Vec<u8>)>> {
     Ok(Some((c, bytes)))
 }
 
-fn shell(image: &RgbImage, center: [f64; 2]) -> Option<[u32; 4]> {
-    let (w, h) = image.dimensions();
-    let cx = (center[0] * w as f64).round() as u32;
-    let cy = (center[1] * h as f64).round() as u32;
-    const R: u32 = 100;
-    if cx < R + 6 || cy < R + 6 || cx + R + 6 >= w || cy + R + 6 >= h {
-        return None;
-    }
-    let teal = |x, y| {
-        let [r, g, b] = image.get_pixel(x, y).0;
-        g > 130 && b > 110 && g.min(b).saturating_sub(r) > 75 && g.saturating_add(30) > b
-    };
-    let mut bounds = [w, h, 0, 0];
-    let mut ink = 0;
-    for y in cy - R..cy + R {
-        for x in cx - R..cx + R {
-            let [r, g, b] = image.get_pixel(x, y).0;
-            if r < 45
-                && g < 70
-                && b < 70
-                && (teal(x - 6, y) || teal(x + 6, y) || teal(x, y - 6) || teal(x, y + 6))
-            {
-                bounds[0] = bounds[0].min(x);
-                bounds[1] = bounds[1].min(y);
-                bounds[2] = bounds[2].max(x + 1);
-                bounds[3] = bounds[3].max(y + 1);
-                ink += 1;
-            }
-        }
-    }
-    let [l, t, r, b] = bounds;
-    if ink < 40
-        || l >= cx
-        || t >= cy
-        || r <= cx
-        || b <= cy
-        || l == cx - R
-        || r == cx + R
-        || t == cy - R
-        || b == cy + R
-    {
-        return None;
-    }
-    let (dx, dy) = (r - l, b - t);
-    let area = dx * dy;
-    if dx.min(dy) < 20 || dx.max(dy) * 4 > dx.min(dy) * 5 || ink * 10 < area || ink * 2 > area {
-        return None;
-    }
-    let mut bright = 0;
-    let mut dark = 0;
-    let mut core = 0;
-    for y in t..b {
-        for x in l..r {
-            let [u, v, z] = image.get_pixel(x, y).0;
-            dark += u32::from(u < 45 && v < 70 && z < 70);
-            if teal(x, y) {
-                bright += 1;
-                if (l + dx / 4..r - dx / 4).contains(&x) && (t + dy / 4..b - dy / 4).contains(&y) {
-                    core += 1;
-                }
-            }
-        }
-    }
-    (bright * 3 > area && core * 12 > area && dark * 2 < area).then_some(bounds)
-}
+#[path = "../../src/orb_shell.rs"]
+mod orb_shell;
 
 pub fn suggest(path: &Path) -> Result<Vec<(String, [u32; 4])>> {
     let Some((c, bytes)) = capture(path)? else {
@@ -289,28 +226,13 @@ pub fn suggest(path: &Path) -> Result<Vec<(String, [u32; 4])>> {
         return Ok(vec![]);
     }
     let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.into_rgb8();
-    if c.dimensions == Some([1280, 720]) {
-        ensure!(
-            image.dimensions() == (1280, 720),
-            "Event dimensions changed"
-        );
-        let enlarged =
-            image::imageops::resize(&image, 2560, 1440, image::imageops::FilterType::Nearest);
-        return Ok(shell(&enlarged, c.requested.center)
-            .map(|[l, t, r, b]| {
-                (
-                    "soul_ready".into(),
-                    [l / 2, t / 2, r.div_ceil(2), b.div_ceil(2)],
-                )
-            })
-            .into_iter()
-            .collect());
-    }
-    ensure!(
-        image.dimensions() == (2560, 1440),
-        "Expected original 2560 by 1440 event capture"
-    );
-    Ok(shell(&image, c.requested.center)
+    let expected = if c.dimensions == Some([1280, 720]) {
+        (1280, 720)
+    } else {
+        (2560, 1440)
+    };
+    ensure!(image.dimensions() == expected, "Event dimensions changed");
+    Ok(orb_shell::bounds(&image, c.requested.center)
         .map(|b| ("soul_ready".to_owned(), b))
         .into_iter()
         .collect())
@@ -520,6 +442,26 @@ pub fn verify_job(
             && row["image"] == crate::data::hash(&fs::read(capture.join("frame.png"))?),
         "Original event capture changed"
     );
+    if let Some(version) = plan.get("orb_evidence") {
+        let bytes = fs::read(capture.join("visibility.json"))?;
+        let proof: Value = serde_json::from_slice(&bytes)?;
+        ensure!(
+            version == 1
+                && plan["options"]["kind"] == "orb"
+                && plan["render_classes"] == selection
+                && frame["visibility_sha256"] == crate::data::hash(&bytes)
+                && proof["selection"]["classes"] == selection,
+            "Original orb selection changed"
+        );
+        if let Some(reason) = orb_shell::hold_reason(
+            &proof["selection"],
+            request,
+            key,
+            &capture.join("frame.png"),
+        )? {
+            anyhow::bail!(reason);
+        }
+    }
     if receipt.get("measurement").is_some_and(|m| !m.is_null()) {
         ensure!(
             inputs.get("render_classes") == Some(&selection)
@@ -705,6 +647,16 @@ mod tests {
                 })
                 .context("Missing sample frame")?;
             let suggestions = suggest(&file)?;
+            let shot = shots
+                .iter()
+                .find(|r| r["reported_demo_tick"] == tick)
+                .unwrap();
+            let center = serde_json::from_value(shot["requested"]["center"].clone())?;
+            let frame = image::open(&file)?.into_rgb8();
+            let small =
+                image::imageops::resize(&frame, 1280, 720, image::imageops::FilterType::Nearest);
+            let scaled = orb_shell::bounds(&small, center);
+            assert_eq!(scaled.is_some(), expected.is_some(), "720p tick {tick}");
             println!("{tick} {suggestions:?}");
             if let Some(bounds) = expected {
                 assert_eq!(suggestions.len(), 1);

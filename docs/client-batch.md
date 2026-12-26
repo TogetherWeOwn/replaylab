@@ -35,7 +35,7 @@ $work = "D:\ReplayLabReview"
 * Only `--download` looks for new public recordings. Both the match count and the lookups are upper limits. A public feed may have no compatible recordings. Some downloads use HTTP. A local digest detects later edits but cannot authenticate an unsigned source.
 * By default ReplayLab takes the first three cameras in each verified plan queue, or fewer if the queue is shorter. `--limit` accepts 1 through 32 and counts attempts, including held views. `--per-zone` controls how many entries to plan per screen region for a fresh study.
 * `--no-spectator-glow` asks the client to turn off its spectator highlights for players and troopers. ReplayLab checks those settings during measurement on supported builds. Inspect other effects in the original color image.
-* `--render-classes trooper_medic_sapphire,trooper_ranged_sapphire` keeps those two teams and roles in the capture. Use it with `--no-spectator-glow`. The client hides unselected heroes, NPCs and Deadheads before each draw, including warmup and depth measurement. ReplayLab checks the selected classes, removed actor IDs and measured pixels before export. The map stays intact. Particle effects and props need separate checks. An existing batch retains its original choice on resume.
+* `--render-classes trooper_medic_sapphire,trooper_ranged_sapphire` keeps Sapphire medics and ranged troopers. Use it with `--no-spectator-glow`. The client suppresses other heroes, NPCs, Deadheads and supported drawable props before the color and depth passes. ReplayLab checks the selected classes, actor IDs and measured pixels before export. The map stays intact. Particle effects can be independent of their owner. Inspect the original frame for those effects. A resumed batch keeps its saved selection.
 
 ## Check a short-lived target
 
@@ -47,7 +47,11 @@ Use an index made with `--npcs --event-evidence --stride 8` from the same record
 
 The renderer checks the skull's lifetime, health, state and team against a gun hit. A measured example requires a single visible body with a matching identity across repeated depth passes. Open the resulting frame alongside its recorded bounds before a large run.
 
-For an orb, choose `--kind orb --render-classes soul_ready` for the open window or `--kind orb --before --render-classes soul_closed` for the earlier closed window. The launch clock selects a candidate. A camera with no visible shell cannot supply a box. Keep the two states separate.
+For an orb, choose `--kind orb --render-classes soul_ready` for the open window or `--kind orb --before --render-classes soul_closed` for the earlier closed window. Both commands can also take the same list of multiple selected classes. The target must belong to the requested phase even when the list includes both phases.
+
+A selected orb batch checks the recorded slot, serial, launch and state against the render inventory. If the image lacks a recognizable open shell, the open candidate stays in the batch as `held`. If an open shell appears during the closed interval, that candidate is held too. Studio repeats those checks when it verifies a proposal from this batch. The visual check covers the teal open shell. Other colors can go unrecognized. A closed shell still needs visual confirmation. An empty view never establishes a closed shell.
+
+On client 6965 an orb can have a valid shooting interval and no drawable mesh. The offline renderer can omit the particle that shows the orb in the game. Check the original image before accepting a box. The command keeps a held capture for inspection and omits it from the review proposals.
 
 ## Trace hero positions and aim
 
@@ -96,6 +100,7 @@ Read `summary.json` after the batch succeeds. Each row gives the match, study vi
 An unsettled actor can produce a `held` row without an image. ReplayLab can also hold a capture when a Specimen's body is hidden, too few body pixels remain to verify contact, or [separate reflections](client-dataset.md#check-transparent-specimen-glass) leave the rim uncertain. If a glass rim touches another Specimen with its own verified glass sample, the batch also holds that view. It checks every glass sample before continuing. Contact with an actor that lacks a matching glass sample stops the batch. Try another angle. A broken file, an installation mismatch or an offline check failure stops the command. See the [color review states](client-dataset.md#check-for-spectator-highlights) before making any selections.
 
 Copy the empty `review-template.json` to a new decision file. Leave the template untouched. Follow [client review and paired export](client-dataset.md) to add only confirmed frames, assign a single split per recording and export with `client-pairs`. Add `--preview` there for separate labeled copies. Keep held and uncertain frames out. No export or training runs automatically.
+
 ## Replay types and states
 
 Use a verified local match from the library. Replace 160831926 with a library ID for the installed build. The output inventory must be a new file.
