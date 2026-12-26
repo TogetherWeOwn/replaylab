@@ -1,6 +1,5 @@
-use crate::{data, preview};
+use crate::{data, events, preview};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -9,15 +8,6 @@ use std::{
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-#[derive(Deserialize)]
-struct Entry {
-    id: String,
-    split: String,
-    image: String,
-    labels: String,
-    r#match: Option<u64>,
-    group: Option<String>,
-}
 fn checked(root: &Path, rel: &str, expected: &str) -> Result<Vec<u8>> {
     let path = root.join(rel);
     ensure!(
@@ -62,15 +52,16 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut ids = BTreeSet::new();
     let mut images = BTreeSet::new();
-    let mut groups = BTreeMap::new();
+    let mut identities = Vec::new();
+    let mut frame_splits = Vec::new();
     let mut splits = BTreeSet::new();
     let mut train_labels = 0;
     for line in BufReader::new(fs::File::open(root.join("audit.jsonl"))?).lines() {
-        let row: Entry = serde_json::from_str(&line?)?;
-        let id = row.id;
-        let s = row.split;
+        let row: data::AuditRow = serde_json::from_str(&line?)?;
+        let id = row.id.as_str();
+        let s = row.split.as_str();
         ensure!(
-            data::split_ok(&s)
+            data::split_ok(s)
                 && !id.is_empty()
                 && id
                     .bytes()
@@ -78,19 +69,16 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
                 && ids.insert(id.to_ascii_lowercase()),
             "Duplicate frame or invalid split"
         );
-        let group = row
-            .r#match
-            .map(|n| n.to_string())
-            .or(row.group)
-            .context("No replay group")?;
-        ensure!(
-            !group.is_empty() && groups.insert(group, s.clone()).is_none_or(|old| old == s),
-            "One replay occurs in more than one split"
-        );
         let path = format!("images/{s}/{id}.png");
         let txt = format!("labels/{s}/{id}.txt");
         let bytes = checked(&root, &path, &row.image)?;
         let annotation = checked(&root, &txt, &row.labels)?;
+        let labels = std::str::from_utf8(&annotation)?;
+        row.check_classes(labels, &keys)?;
+        let (mut replay, group) = row.identity()?;
+        replay.merge(events::metadata(&root.join(&path), &row.image)?.0)?;
+        identities.push((replay, group));
+        frame_splits.push(s.to_owned());
         let im = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.to_rgb8();
         ensure!(
             im.width() > 9
@@ -99,7 +87,7 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
             "Duplicate or too small image {id}"
         );
         let mut boxes = BTreeSet::new();
-        for l in std::str::from_utf8(&annotation)?.lines() {
+        for l in labels.lines() {
             let b = preview::Label::parse(l, keys.len())?;
             ensure!(
                 boxes.insert((b.cls, b.box_yolo.map(f64::to_bits))),
@@ -113,7 +101,15 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
         zip.write_all(&bytes)?;
         zip.start_file(txt, options)?;
         zip.write_all(&annotation)?;
-        splits.insert(s);
+        splits.insert(s.to_owned());
+    }
+    data::resolve_replays(&mut identities)?;
+    let mut groups = BTreeMap::new();
+    for ((_, group), split) in identities.into_iter().zip(&frame_splits) {
+        ensure!(
+            groups.insert(group, split).is_none_or(|old| old == split),
+            "One replay occurs in more than one split"
+        );
     }
     let splits = splits.iter().map(String::as_str).collect::<BTreeSet<_>>();
     ensure!(
