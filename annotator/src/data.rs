@@ -387,7 +387,7 @@ impl Project {
                         .context("Missing receipt")?
                         .to_owned();
                     let kind = events::proposal(&path, &group, &proposal)?;
-                    events::verify_job(
+                    let measurement = events::verify_job(
                         p.root.parent().context("Missing event job")?,
                         &p.root,
                         &row,
@@ -415,10 +415,27 @@ impl Project {
                         hash: digest,
                         group,
                         split: split.into(),
-                        confirmed: false,
-                        boxes: vec![],
+                        confirmed: measurement.is_some(),
+                        boxes: measurement
+                            .into_iter()
+                            .map(|bbox| Label {
+                                key: kind.key().into(),
+                                bbox,
+                                source: "depth".into(),
+                                original_xywh: None,
+                            })
+                            .collect(),
                         replay: events::Replay::default(),
-                        evidence: Some(Evidence::Manual { proposal }),
+                        evidence: if measurement.is_some() {
+                            Some(Evidence::Measured {
+                                mask: capture["measurement"]["visibility_sha256"]
+                                    .as_str()
+                                    .context("Missing visibility digest")?
+                                    .into(),
+                            })
+                        } else {
+                            Some(Evidence::Manual { proposal })
+                        },
                     });
                 }
             }
@@ -492,6 +509,18 @@ impl Project {
                         "Saved event evidence or split changed"
                     );
                 }
+                if original.boxes.iter().any(|b| b.source == "depth") {
+                    ensure!(
+                        original.evidence == f.evidence
+                            && original.split == f.split
+                            && f.boxes.len() == 1
+                            && f.boxes[0].source == "depth"
+                            && f.boxes[0].key == original.boxes[0].key
+                            && f.boxes[0].bbox == original.boxes[0].bbox
+                            && f.boxes[0].original_xywh.is_none(),
+                        "Saved event mask changed"
+                    );
+                }
                 for b in f.boxes.iter().filter(|b| b.source == "imported") {
                     ensure!(
                         original.boxes.iter().any(|o| o.key == b.key
@@ -508,8 +537,10 @@ impl Project {
                 .is_some_and(|v| v["evidence"]["kind"] == "proposal")
             {
                 ensure!(
-                    matches!(f.evidence, Some(Evidence::Manual { .. }))
-                        && self.root.join("events.json").is_file(),
+                    matches!(
+                        f.evidence,
+                        Some(Evidence::Manual { .. } | Evidence::Measured { .. })
+                    ) && self.root.join("events.json").is_file(),
                     "Open Studio event proposals through the original review job"
                 );
             }
@@ -620,6 +651,9 @@ impl Project {
     }
     pub fn suggest(&mut self) -> Result<usize> {
         let f = &mut self.frames[self.current];
+        if f.boxes.iter().any(|b| b.source == "depth") {
+            return Ok(0);
+        }
         let n = f.boxes.len();
         for (key, bbox) in events::suggest(&f.path)? {
             if self.selected.contains(&key)
@@ -664,9 +698,52 @@ impl Project {
                 split_ok(s) && groups.insert(group, s).is_none_or(|old| old == s),
                 "Mixed split for a replay"
             );
+            if f.boxes.iter().any(|b| b.source == "depth") {
+                ensure!(
+                    source
+                        .as_ref()
+                        .is_some_and(|p| p.frames.iter().any(
+                            |v| v.path == f.path && v.boxes.iter().any(|b| b.source == "depth")
+                        ))
+                        && self.selected.contains(&f.boxes[0].key),
+                    "Measured events require the selected original"
+                );
+            }
             let bytes = fs::read(&f.path)?;
             ensure!(hash(&bytes) == f.hash, "Changed image {}", f.path.display());
-            let im = image::load_from_memory(&bytes)?.to_rgb8();
+            let mut im = image::load_from_memory(&bytes)?.to_rgb8();
+            let measured = f.boxes.iter().any(|b| b.source == "depth");
+            let mut origin = Value::Null;
+            let mut scaled = f.boxes.clone();
+            if measured {
+                let receipt = crate::library::read(&f.path.with_extension("json"))?;
+                origin = json!({"receipt":crate::library::sha(&f.path.with_extension("json"))?,"measurement":receipt["measurement"],"requested":receipt["requested"],"evidence":receipt["evidence"],"image":f.hash});
+                let size: u32 = serde_json::from_value(
+                    crate::library::read(&self.root.join("report.json"))?["size"].clone(),
+                )?;
+                ensure!(matches!(size, 320 | 640 | 1280), "Unsupported event width");
+                if size != 1280 {
+                    let mut padded = image::RgbImage::new(1280, 1280);
+                    image::imageops::replace(&mut padded, &im, 0, 280);
+                    im = image::imageops::resize(
+                        &padded,
+                        size,
+                        size,
+                        image::imageops::FilterType::Lanczos3,
+                    );
+                    let [l, t, r, d] = scaled[0].bbox;
+                    let raw = format!(
+                        "{:.10} {:.10} {:.10} {:.10}",
+                        (l + r) as f64 / 2560.,
+                        (t + d + 560) as f64 / 2560.,
+                        (r - l) as f64 / 1280.,
+                        (d - t) as f64 / 1280.
+                    );
+                    scaled[0].bbox =
+                        preview::Label::parse(&format!("0 {raw}"), 1)?.rect(size, size);
+                    scaled[0].original_xywh = Some(raw);
+                }
+            }
             let (w, h) = im.dimensions();
             ensure!(
                 seen.insert(hash(im.as_raw())),
@@ -688,7 +765,7 @@ impl Project {
             let mut txt = String::new();
             let mut marks = vec![];
             let mut labels = vec![];
-            for b in &f.boxes {
+            for b in &scaled {
                 if !self.selected.contains(&b.key) {
                     continue;
                 }
@@ -697,7 +774,10 @@ impl Project {
                 };
                 let [l, t, r, d] = b.bbox;
                 ensure!(l < r && r <= w && t < d && d <= h, "Box outside frame {i}");
-                if matches!(b.key.as_str(), "deadhead" | "soul_ready") && f.evidence.is_some() {
+                if matches!(b.key.as_str(), "deadhead" | "soul_ready" | "soul_closed")
+                    && f.evidence.is_some()
+                    && b.source != "depth"
+                {
                     let kind = target.context("Use an event capture for transient labels")?;
                     ensure!(b.key == kind.key(), "Different event target");
                     events::validate_box(&f.path, kind, b.bbox, &im)?;
@@ -728,7 +808,7 @@ impl Project {
                 txt.push('\n');
                 labels.push(b);
             }
-            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if (!measured || w == 1280) && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 fs::write(&png, bytes)?
             } else {
                 im.save(&png)?
@@ -739,7 +819,7 @@ impl Project {
             writeln!(
                 audit,
                 "{}",
-                json!({"id":id,"split":s,"group":group,"match":replay.match_id,"recording":replay.demo_sha256,"image":hash(&fs::read(png)?),"labels":hash(txt.as_bytes()),"boxes":labels,"reviewed":true,"evidence":f.evidence})
+                json!({"id":id,"split":s,"group":group,"match":replay.match_id,"recording":replay.demo_sha256,"image":hash(&fs::read(png)?),"labels":hash(txt.as_bytes()),"boxes":labels,"reviewed":!measured,"event_original":origin,"evidence":f.evidence})
             )?;
             splits.insert(s.as_str());
         }

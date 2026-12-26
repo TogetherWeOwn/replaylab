@@ -26,7 +26,7 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def png(path, mid, width, height):
+def png(path, mid, width, height, rgba=False):
     def chunk(tag, data):
         return (
             struct.pack(">I", len(data))
@@ -35,14 +35,102 @@ def png(path, mid, width, height):
             + struct.pack(">I", zlib.crc32(tag + data))
         )
 
-    scanline = b"\0" + bytes([mid, 50, 80]) * width
+    scanline = b"\0" + bytes([mid, 50, 80] + ([255] if rgba else [])) * width
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(
         b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(
+            b"IHDR",
+            struct.pack(">IIBBBBB", width, height, 8, 6 if rgba else 2, 0, 0, 0),
+        )
         + chunk(b"IDAT", zlib.compress(scanline * height))
         + chunk(b"IEND", b"")
     )
+
+
+def measure_event(capture, receipt, mid, identity):
+    # Real zlib D24S8 pass streams. A single actor owns a 32 x 40 region.
+    width, height = 1280, 720
+    area = width * height * 4
+    blank = bytes(area)
+    base = bytearray(blank)
+    for y in range(340, 380):
+        i = (y * width + 624) * 4
+        base[i : i + 128] = bytes([5, 0, 0, 0]) * 32
+    depth = capture / "depth"
+    depth.mkdir(exist_ok=True)
+    passes = []
+    for i, removed in enumerate([[], [1], [1], [], [1], []]):
+        raw = blank if removed else base
+        delta = base if i == 0 or removed else blank
+        path = depth / f"{i}.z"
+        path.write_bytes(zlib.compress(delta, 1))
+        passes.append(
+            dict(
+                step=72 + 8 * i,
+                removed=removed,
+                z_sha256=sha(path),
+                d24s8_sha256=hashlib.sha256(raw).hexdigest(),
+            )
+        )
+    display = {
+        "citadel_player_glow_disabled": True,
+        "citadel_trooper_glow_disabled": True,
+    }
+    save(
+        capture / "visibility.json",
+        dict(
+            schema=8,
+            display=display,
+            actors=[dict(entity=12, serial=7, drawable=True)],
+            passes=passes,
+            color_patches=[],
+        ),
+    )
+    digest = sha(capture / "visibility.json")
+    frame = read(capture / "frame.json")
+    pose = [1.0, 2.0, 3.0, 4.0, 5.0, 0.0]
+    camera = pose + [106.0]
+    subject = dict(
+        entity=12,
+        serial=7,
+        identity=identity,
+        event_class="C_Necro_HauntingSkullEntity@@"
+        if identity == "deadhead"
+        else "C_ItemXP@@",
+    )
+    frame["source"].update(
+        pose=pose,
+        unit=dict(entity=12, serial=7, identity=identity, tick=2100, engine_tick=2300),
+    )
+    frame["frame"].update(
+        subjects=[{}, subject],
+        observer_mode=4,
+        clocks=[2300] * 4,
+        camera=camera,
+        session_camera=camera,
+    )
+    pixels = bytes([mid, 50, 80, 255]) * width * height
+    frame.update(
+        width=width,
+        height=height,
+        rgba_sha256=hashlib.sha256(pixels).hexdigest(),
+        visibility_sha256=digest,
+        endpoint_checks=230,
+    )
+    save(capture / "frame.json", frame)
+    receipt["runtime"] = subject
+    receipt["evidence"]["capture"] = sha(capture / "frame.json")
+    receipt["measurement"] = dict(
+        entity=12,
+        serial=7,
+        bbox=[624, 340, 656, 380],
+        pixels=1280,
+        visibility_sha256=digest,
+        visible_actors=1,
+    )
+    if mid == 30:
+        receipt["measurement"]["serial"] = 8
 
 
 def renderer():
@@ -107,13 +195,56 @@ def renderer():
                 },
             },
         }
+        key = (
+            "deadhead"
+            if option("--kind") == "deadhead"
+            else ("soul_closed" if "--before" in args else "soul_ready")
+        )
+        measured = "measured-events" in folder.parts
+        if key == "deadhead":
+            target["identity"] = "deadhead"
+            target["event"] = {
+                "state": 2,
+                "hp": 20,
+                "lifetime": {
+                    "entity": 12,
+                    "serial": 7,
+                    "launch": None,
+                    "messages": [
+                        {
+                            "channel": "damage",
+                            "in_stream": True,
+                            "attacker_kind": "CCitadelPlayerPawn",
+                            "damage_type": 1,
+                            "team": 2,
+                            "attacker_team": 3,
+                            "skull_state": 2,
+                            "health_lost": 8,
+                            "server_net": 2300,
+                            "callback_net": 2300,
+                        }
+                    ],
+                },
+            }
+        if key == "soul_closed":
+            target["identity"] = "orb_closed"
+            target["event"]["clock_seconds"] = 32.5
+        if measured:
+            target.update(position=[1.0, 2.0, 3.0], angles=[4.0, 5.0])
         queue = folder / "event-plan.json"
-        save(queue, plan | {"options": {"kind": option("--kind")}, "rows": [target]})
+        save(
+            queue,
+            plan
+            | {
+                "options": {"kind": option("--kind"), "before": "--before" in args},
+                "rows": [target],
+            },
+        )
         if "--plan-only" in args:
             return
         view = folder / "view-000000"
         capture = view / "capture"
-        png(capture / "frame.png", mid, 1280, 720)
+        png(capture / "frame.png", mid, 1280, 720, measured)
         unit = {"entity": 12, "serial": 7}
         clocks = {"tick": 2100, "engine_tick": 2300}
         save(
@@ -148,13 +279,15 @@ def renderer():
                 "capture": sha(capture / "frame.json"),
             },
         }
+        if measured:
+            measure_event(capture, receipt, mid, target["identity"])
         row = {
             "match": mid,
             "tick": 2100,
             "view": 0,
             "status": "proposal",
             "queue": sha(queue),
-            "class": "soul_ready",
+            "class": key,
             "receipt": receipt,
         }
         if "all-held" in folder.parts or ("part-held" in folder.parts and mid == 10):
@@ -422,6 +555,65 @@ def check():
         save(profile, job | {"classes": ["soul_ready"]})
         run("plan", profile)
         run("run", profile, root / "orbs")
+        save(profile, job | {"classes": ["soul_ready", "soul_closed"]})
+        run("plan", profile)
+        run("run", profile, root / "both-shells")
+        closed = root / "both-shells/work/10-soul_closed/event-plan.json"
+        assert (
+            read(closed)["options"]["before"]
+            and not read(root / "both-shells/work/10-soul_ready/event-plan.json")[
+                "options"
+            ]["before"]
+        )
+        shutil.copyfile(root / "both-shells/work/10-soul_ready/event-plan.json", closed)
+        run("run", profile, root / "both-shells", valid=False)
+        save(profile, job | {"classes": ["deadhead"]})
+        measured = root / "measured-events"
+        run("run", profile, measured)
+        dataset.EDITOR = native
+        assert dataset.verify(measured / "for-review")["proposals"] == 2
+        assert "measurement held" in (measured / "for-review/held.jsonl").read_text()
+        run("run", profile, measured)
+        accepted = root / "accepted"
+        run("export", measured, accepted)
+        assert read(accepted / "classes.json") == ["deadhead"]
+        assert (accepted / "labels/train/review-000000.txt").read_text().split() == [
+            "0",
+            "0.5000000000",
+            "0.5000000000",
+            "0.0250000000",
+            "0.0312500000",
+        ]
+        assert json.loads(run("coverage", accepted))["classes"][0]["instances"] == 1
+        run("platform", accepted, root / "accepted.zip")
+        view = measured / "work/10-deadhead/view-000000"
+        for file in (
+            "capture/depth/4.z",
+            "capture/visibility.json",
+            "capture/frame.json",
+            "capture/frame.png",
+            "result.json",
+        ):
+            path = view / file
+            original = path.read_bytes()
+            path.unlink()
+            run("verify", measured, valid=False)
+            path.write_bytes(original)
+        for field, bad in [
+            ("serial", 99),
+            ("pixels", 1279),
+            ("visible_actors", 2),
+            ("bbox", [624, 340, 655, 380]),
+            ("visibility_sha256", "a" * 64),
+        ]:
+            path = view / "result.json"
+            original = path.read_bytes()
+            result = read(path)
+            result["receipt"]["measurement"][field] = bad
+            save(path, result)
+            run("event-proof", view, "deadhead", valid=False)
+            path.write_bytes(original)
+        save(profile, job | {"classes": ["soul_ready"]})
         blocked = root / "all-held"
         for _ in range(2):
             run("run", profile, blocked, valid=False)

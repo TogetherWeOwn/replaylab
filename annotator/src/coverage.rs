@@ -85,7 +85,13 @@ pub fn report(job: &Path, selection: Option<&[String]>, goals: &Goals) -> Result
                 && r["mask"]
                     .as_str()
                     .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()));
-            let reviewed = r["reviewed"] == true && r["boxes"].is_array();
+            let reviewed = r["boxes"].is_array()
+                && (r["reviewed"] == true
+                    || (r["evidence"]["kind"] == "measured"
+                        && r["boxes"][0]["source"] == "depth"
+                        && r["event_original"]["measurement"]["pixels"]
+                            .as_u64()
+                            .is_some_and(|p| p > 0)));
             if !(measured || reviewed) {
                 continue;
             }

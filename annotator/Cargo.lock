@@ -2753,6 +2753,7 @@ dependencies = [
  "anyhow",
  "clap",
  "eframe",
+ "flate2",
  "font8x8",
  "fs2",
  "image",

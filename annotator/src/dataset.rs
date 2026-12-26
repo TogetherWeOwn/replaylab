@@ -100,13 +100,19 @@ impl<'a> Export<'a> {
             .join(format!("{id}.png"));
         fs::create_dir_all(target.parent().unwrap())?;
         ensure!(
-            row["status"] == "proposal"
+            (row["status"] == "proposal"
+                || (row["status"] == "measured" && receipt["measurement"].is_object()))
                 && row["class"] == key
                 && receipt["requested"] == *requested
                 && receipt["evidence"]["queue"] == row["queue"]
                 && receipt["evidence"]["capture"] == sha(&dir.join("capture/frame.json"))?,
             "Changed event"
         );
+        if receipt["measurement"].is_object()
+            && let Err(e) = crate::measurement::verify(&dir, key)
+        {
+            return self.hold(row, &format!("{key} measurement held: {e:#}"));
+        }
         fs::copy(dir.join("capture/frame.png"), &target)?;
         let file = target.with_extension("json");
         save(&file, receipt)?;

@@ -12,7 +12,7 @@ pub fn preset(name: &str) -> Result<Vec<String>> {
         "shootable" => (),
         "shootable-small" => keys.retain(|key| !large(key)),
         "souls" => keys = serde_json::from_value(spec["shootable_for_souls"].clone())?,
-        "events" => keys = vec!["soul_ready".into(), "deadhead".into()],
+        "events" => keys = vec!["soul_ready".into(), "deadhead".into(), "soul_closed".into()],
         _ => anyhow::bail!("Unknown preset"),
     }
     Ok(keys)
@@ -42,10 +42,11 @@ mod tests {
     fn exact_keys_and_presets() -> Result<()> {
         let c = contract();
         let mut keys: Vec<String> = serde_json::from_value(c["measured"].clone())?;
-        keys.extend(preset("events")?);
+        keys.extend(preset("events")?.into_iter().take(2));
         keys.extend(serde_json::from_value::<Vec<String>>(
             c["manual_only"].clone(),
         )?);
+        keys.push("soul_closed".into());
         assert_eq!(
             keys,
             crate::batch::selection(&["everything".into()])?.requested

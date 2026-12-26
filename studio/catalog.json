@@ -863,5 +863,10 @@
     "key": "hero_83",
     "name": "Testhero (internal)",
     "group": "Other hero definitions"
+  },
+  {
+    "key": "soul_closed",
+    "name": "Soul orb \u00b7 closed shell",
+    "group": "Events"
   }
 ]

@@ -74,8 +74,9 @@
     "patron_sapphire"
   ],
   "events": {
-    "soul_ready": "Review only. Visible open shell inside its launch window. No bullet claim.",
-    "deadhead": "Review only. Matching live actor, serial, state, bullet health loss and visible skull."
+    "soul_ready": "Open shell within its launch window. Shootable for souls only.",
+    "deadhead": "Live actor, serial, state and same-state bullet health loss.",
+    "soul_closed": "Closed shell before opening. Never substitute for soul_ready."
   },
   "manual_only": [
     "base_sentry",
@@ -261,9 +262,10 @@
     "npc_base_defense_sentry"
   ],
   "unsupported": [
-    "Dark or closed soul orbs and other orb phases without identified visible shell evidence",
+    "Dark or other unverified orb phases",
     "Other Deadhead states without matching serial, positive health and same-state bullet loss",
-    "Automatic transient boxes from projections, glow or trails"
+    "Automatic transient boxes from projections, glow or trails",
+    "Automatic shell labels without repeated actor depth and isolated shell evidence"
   ],
   "shootable": [
     "hero_1",

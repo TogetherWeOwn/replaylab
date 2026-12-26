@@ -26,7 +26,7 @@ def previews(folder):
 
 def main():
     if len(sys.argv) > 1 and (
-        sys.argv[1] in ("expand", "coverage", "states")
+        sys.argv[1] in ("expand", "coverage", "states", "export")
         or (
             sys.argv[1] == "collect"
             and len(sys.argv) > 2

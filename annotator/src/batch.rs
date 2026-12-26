@@ -217,7 +217,11 @@ impl Match<'_> {
         let j = self.job;
         let mid = self.mid;
         let index = self.work.join(format!("index-{mid}"));
-        for (key, kind) in [("soul_ready", "orb"), ("deadhead", "deadhead")] {
+        for (key, kind) in [
+            ("soul_ready", "orb"),
+            ("deadhead", "deadhead"),
+            ("soul_closed", "orb"),
+        ] {
             if !self.keys.requested.iter().any(|k| k == key) {
                 continue;
             }
@@ -248,6 +252,9 @@ impl Match<'_> {
                 "--limit",
                 &limit.to_string(),
             ]);
+            if key == "soul_closed" {
+                cmd.arg("--before");
+            }
             if self.targeted {
                 cmd.arg("--render-classes")
                     .arg(self.keys.requested.join(","));
@@ -259,7 +266,14 @@ impl Match<'_> {
             let plan = read(&folder.join("event-plan.json"))?;
             self.check(&plan)?;
             self.check_render(&plan)?;
-            ensure!(plan["options"]["kind"] == kind, "Wrong target");
+            ensure!(
+                plan["options"]["kind"] == kind
+                    && plan["options"]
+                        .get("before")
+                        .map_or(Some(false), Value::as_bool)
+                        == Some(key == "soul_closed"),
+                "Wrong target"
+            );
             let planned = plan["rows"].as_array().context("Missing event plan")?;
             println!("Match {mid} · {} {key} candidates", planned.len());
             if let Some(export) = output.as_deref_mut() {
@@ -303,7 +317,7 @@ impl Match<'_> {
             .keys
             .requested
             .iter()
-            .all(|k| matches!(k.as_str(), "deadhead" | "soul_ready"))
+            .all(|k| matches!(k.as_str(), "deadhead" | "soul_ready" | "soul_closed"))
         {
             return Ok(());
         }

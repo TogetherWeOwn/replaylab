@@ -20,6 +20,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(hide = true)]
+    EventProof {
+        dir: PathBuf,
+        key: String,
+    },
+    Export {
+        folder: PathBuf,
+        output: PathBuf,
+    },
     Browse {
         #[arg(long, default_value_t = 30)]
         limit: usize,
@@ -255,6 +264,13 @@ pub fn run(args: &[OsString]) -> Result<()> {
     }
     let cli = Cli::parse_from(std::iter::once(OsString::from("studio")).chain(args));
     match cli.action {
+        Action::EventProof { dir, key } => {
+            println!("{}", json!(crate::measurement::verify(&dir, &key)?))
+        }
+        Action::Export { folder, output } => println!(
+            "Exported {} accepted frames",
+            data::Project::open(&folder)?.export(&output)?
+        ),
         Action::Browse { limit } => {
             for (id, duration) in crate::coverage::browse(limit)? {
                 println!("{id} {duration} seconds");

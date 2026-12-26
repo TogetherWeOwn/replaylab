@@ -88,7 +88,15 @@ def needs_review(config):
     return any(k in REVIEW for k in requested(config["classes"]))
 
 
-EVENTS = {"soul_ready": "orb", "deadhead": "deadhead"}
+EVENTS = {"soul_ready": "orb", "deadhead": "deadhead", "soul_closed": "orb"}
+
+
+def measurement(dir, key):
+    result = subprocess.run(
+        [EDITOR, "studio", "event-proof", dir, key], capture_output=True, text=True
+    )
+    require(result.returncode == 0, "Event measurement held: " + result.stderr.strip())
+    return json.loads(result.stdout)
 
 
 def resolved(config):
@@ -163,6 +171,7 @@ def event_batches(mid, c, source, digest, work, plan_only=False, *, holds=None):
                 mid,
                 "--kind",
                 EVENTS[key],
+                *(["--before"] if key == "soul_closed" else []),
                 "--start",
                 c["start"],
                 "--stop",
@@ -180,7 +189,8 @@ def event_batches(mid, c, source, digest, work, plan_only=False, *, holds=None):
             plan["source"] == source
             and plan["demo"] == digest
             and plan["match_id"] == mid
-            and plan["options"]["kind"] == EVENTS[key],
+            and plan["options"]["kind"] == EVENTS[key]
+            and plan["options"].get("before", False) is (key == "soul_closed"),
             "Event plan belongs to another replay or target",
         )
         print(f"Match {mid} · {len(plan['rows'])} {key} candidates", flush=True)
@@ -217,6 +227,21 @@ def event_batches(mid, c, source, digest, work, plan_only=False, *, holds=None):
                 and receipt["evidence"]["capture"] == sha(image.with_suffix(".json")),
                 "Event capture changed",
             )
+            if receipt.get("measurement") is not None:
+                try:
+                    measurement(root, key)
+                except ValueError as error:
+                    if holds is not None:
+                        holds.append(
+                            {
+                                "match": mid,
+                                "class": key,
+                                "tick": row["tick"],
+                                "view": i,
+                                "reason": str(error),
+                            }
+                        )
+                    continue
             yield key, i, image, receipt
         if (work.parent / "pause.request").is_file():
             raise RuntimeError("Paused at an event batch boundary")
@@ -770,6 +795,15 @@ def verify_event(job, out, row, path, recordings):
     frame = read(capture / "frame.json")
     source = frame["source"]
     tick, engine = request["tick"], request["engine"]
+    if receipt.get("measurement") is not None:
+        require(
+            inputs.get("render_classes") == selected_keys
+            and plan["options"]["kind"] == EVENTS[key]
+            and source["version"] == 6965
+            and source["build"] == 27678042,
+            "Missing measurement selection",
+        )
+        measurement(folder, key)
     require(
         selected_keys == review_keys(config) == read(work / "review-targets.json")
         and key in selected_keys
@@ -777,7 +811,12 @@ def verify_event(job, out, row, path, recordings):
         and row["split"] == split_for(config, mid)
         and config["start"] <= tick < config["stop"]
         and request["identity"]
-        == {"soul_ready": "orb_window", "deadhead": "deadhead"}[key]
+        == {
+            "soul_ready": "orb_window",
+            "deadhead": "deadhead",
+            "soul_closed": "orb_closed",
+        }[key]
+        and plan["options"].get("before", False) is (key == "soul_closed")
         and plan["source"] == inputs["source"]
         and plan["demo"] == receipt["demo_sha256"] == digest
         and plan["match_id"] == receipt["match_id"] == result["match"] == mid
@@ -785,7 +824,13 @@ def verify_event(job, out, row, path, recordings):
         and result["receipt"] == receipt
         and result["class"] == key
         and result["view"] == view
-        and result["status"] == "proposal"
+        and (
+            result["status"] == "proposal"
+            or (
+                result["status"] == "measured"
+                and receipt.get("measurement") is not None
+            )
+        )
         and receipt["evidence"]["kind"] == "proposal"
         and receipt["evidence"]["queue"]
         == result["queue"]
