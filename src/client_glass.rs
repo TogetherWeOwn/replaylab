@@ -379,6 +379,30 @@ mod tests {
             Ok(err.is::<crate::client_pairs::UnusableView>())
         };
         assert!(held(&record)?);
+        let mut adjacent = ids.clone();
+        for y in 21..30 {
+            adjacent[(20, y)] = Luma([42]);
+            adjacent[(21, y)] = Luma([42]);
+        }
+        let check = |input: &serde_json::Value, neighbour: u16| -> Result<bool> {
+            let proof: Proof = serde_json::from_value(input.clone())?;
+            let mut mask = adjacent.clone();
+            mask[(22, 20)] = Luma([neighbour]);
+            let original = mask.clone();
+            let err = restore(temp.path(), &proof, &photo, &mut mask)
+                .err()
+                .expect("shared edge rejected");
+            assert_eq!(mask, original);
+            Ok(err.is::<UnusableView>())
+        };
+        assert!(check(&record, 43)?);
+        assert!(!check(&record, 54)?);
+        let mut bad_later = record.clone();
+        bad_later["glass"][1]["sha256"] = json!("broken");
+        assert!(!check(&bad_later, 43)?);
+        bad_later = record.clone();
+        bad_later["color_patches"][1]["pixels"] = json!(3);
+        assert!(!check(&bad_later, 43)?);
         let mut mixed = record.clone();
         mixed["actors"][1]["token"] = json!(1747206880);
         assert!(held(&mixed)?);
