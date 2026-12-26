@@ -160,7 +160,7 @@ From the studio folder in PowerShell, use these commands with your own paths.
 
 For a mixed profile, use `"classes": ["walker", "soul_ready", "deadhead"]`. For the complete list use `["everything"]`. The CLI prints the command to continue in Annotate.
 
-Upload the ZIP in the Datasets section of Ultralytics Platform. Check the detection classes and image counts there before starting training. The root data.yaml references only clean images and their matching YOLO labels. The ZIP excludes previews, replay files, review notes and paths on your computer. ReplayLab itself does not upload data or start training.
+Upload the ZIP in the Datasets section of Ultralytics Platform. Check the detection classes and image counts there before starting training. The root data.yaml references only clean images and their matching YOLO labels. The ZIP excludes previews, replay files, review notes and paths on your computer. The ZIP command and **Ultralytics ZIP** button work offline. Neither starts a cloud operation.
 
 To build the Rust editor, run `cargo build --manifest-path annotator/Cargo.toml --release --locked` from the project root. Copy annotator/target/release/replaylab-annotate.exe beside replaylab.exe. The editor and ZIP writer run independently of Python.
 
@@ -187,3 +187,16 @@ Use the same JSON profile with local match IDs or files and download set to fals
 For a review job, open the job with `.\rust.cmd annotate` and export confirmed frames there. Resume by repeating the original run command. Use the original launcher for review jobs created before support for event cameras.
 
 On Linux, `python3 studio/check_batch.py annotator/target/debug/replaylab-annotate` runs the built controller against temporary fixture executables. It checks the resulting files with the original verifier.
+
+
+## Optional Platform panel on Windows
+
+Opening **Platform** in Annotate makes no network request. **Connect** checks the workspace that issued the API key. The first successful connection saves the key in Windows Credential Manager under `ReplayLab/Ultralytics/v1`. Leave the field blank on subsequent connections. **Switch account** resets the form. To remove the saved key, delete its entry in Windows Credential Manager.
+
+1. Choose a completed YOLO export folder. For reviewed jobs first use **Export YOLO** to write confirmed frames. Changes in the editor are excluded until you export again.
+2. Enter a new dataset slug. **Upload private dataset** validates the export and packages it in a temporary directory on a background thread. It creates a private detection dataset, transfers the ZIP and requests ingestion. If a transfer fails after creation, the remote dataset may remain empty. No automatic retry or deletion occurs.
+3. **Check / reuse** checks ingestion and compares the workspace, dataset ID, ordered classes, split counts, annotations, stored fingerprint and verified revision. Repeat this check if the dataset is processing. Use a fresh slug for a changed dataset. Local bindings live under `%LOCALAPPDATA%\ReplayLab\Platform`. The fingerprint tracks what ReplayLab sent. It cannot independently verify every byte stored by the service.
+4. Enter an existing detection project and model slug, GPU type, base weights, epochs, image size and batch size. **Estimate cost** shows the payer, rate, estimate and any replacement warning. Actual duration can raise the bill above the estimate.
+5. **Approve charges and start once** is the only billable action. It checks the export, remote dataset, model, settings and estimate again. A changed estimate requires new approval. **Check training** reads current status on demand. An uncertain start blocks subsequent starts for that model on this machine. Check the Platform dashboard before taking further action. There is no automatic retry.
+
+The [Platform REST reference](https://docs.ultralytics.com/platform/api/) describes the service contract. This integration has synthetic transport coverage only. Windows credential storage, storage provider compatibility, ingestion and billing have not been tested with a live account.

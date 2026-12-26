@@ -39,6 +39,7 @@ pub fn gui(start: Option<PathBuf>) -> Result<()> {
 
 #[derive(Default)]
 struct App {
+    cloud: crate::cloud_gui::Panel,
     editor: Option<Editor>,
     message: String,
 }
@@ -96,10 +97,14 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.cloud.show(ctx);
         egui::TopBottomPanel::top("tools").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("ReplayLab");
                 ui.colored_label(MINT, "ANNOTATE");
+                if ui.button("Platform…").clicked() {
+                    self.cloud.open = true;
+                }
                 ui.separator();
                 let dirty = self.editor.as_ref().is_some_and(|e| e.dirty);
                 if ui
