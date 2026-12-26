@@ -776,7 +776,15 @@ impl Project {
         let mut masks = BTreeMap::new();
         if !root.join(STATE).try_exists()? {
             if p.selected.iter().any(|k| crate::targets::manual(k)) {
-                return Ok(Decision::Pending);
+                let trap = crate::replay_types::type_key("CCitadel_Priest_SlideTrap");
+                if p.selected
+                    .iter()
+                    .any(|k| crate::targets::manual(k) && k != &trap)
+                    || report["render_classes"] != json!(selection)
+                    || !crate::mask_check::trap_absent(root, &report)?
+                {
+                    return Ok(Decision::Pending);
+                }
             }
             for line in fs::read_to_string(root.join("audit.jsonl"))?.lines() {
                 let row: Value = serde_json::from_str(line)?;

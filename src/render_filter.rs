@@ -242,58 +242,7 @@ impl<'a> Filter<'a> {
         self.keys.get(alias).copied()
     }
 }
-#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Debug)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Item {
-    pub entity: u16,
-    pub serial: u32,
-    pub kind: String,
-    pub team: u8,
-    pub drawable: bool,
-    pub excluded: bool,
-}
-
-pub(crate) fn item_kind(class: &str) -> bool {
-    use std::sync::LazyLock;
-    static TYPES: LazyLock<Set<&'static str>> = LazyLock::new(|| {
-        let types: replay_types::Types =
-            serde_json::from_str(include_str!("../studio/replay-types-6965.json"))
-                .expect("packaged scene types");
-        replay_types::catalog()
-            .iter()
-            .filter(|c| c.state.is_none())
-            .map(|c| c.class.as_str())
-            .filter(|&name| {
-                let ty = &types[name];
-                (ty.contains_key("m_bRenderToCubemaps") || ty.contains_key("m_nRenderMode"))
-                    && !name.starts_with("CNPC_")
-                    && !name.contains("Trigger")
-                    && !name.contains("Volume")
-                    && (name.starts_with("CCitadel_")
-                        || name.starts_with("CCitadelItemPickup")
-                        || name.starts_with("CCitadelDruid")
-                        || name.contains("Projectile")
-                        || matches!(
-                            name,
-                            "CItemXP"
-                                | "CItemExplosiveBarrel"
-                                | "CItemCrate"
-                                | "CPhysicsProp"
-                                | "CDynamicProp"
-                                | "CCitadelViscousBall"
-                                | "CRagdollProp"
-                                | "CRagdollPropAttached"
-                                | "CPropParadeFloat"
-                                | "CBreakable"
-                                | "CBreakableProp"
-                        ))
-                    && !name.contains("Spawner")
-                    && !name.contains("Ability")
-            })
-            .collect()
-    });
-    TYPES.contains(class)
-}
+pub(crate) use crate::replay_types::{Item, item_kind};
 
 #[cfg(test)]
 mod tests {

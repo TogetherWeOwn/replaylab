@@ -338,6 +338,8 @@ Confirm a frame only after checking every selected visible object. Use **Exclude
 
 The class map reserves IDs even while the first recording is awaiting review. When increasing the selection, pause collection, create another profile with the same capture settings and use the same job path. After the first published revision you can preview the expanded map with `.\rust.cmd expand .\Collection\more.json $job`. This appends new IDs and leaves older label files untouched. Run `collect` with that profile to gather examples for the new classes. The original selection stays attached to recordings awaiting review.
 
+The small gun preset includes Priest's slide trap. A recording can pass without human review when every retained view has a verified measurement and its original build 6965 inventory proves the trap was absent. Even a disabled trap, an unknown item, an incomplete inventory, an unmeasured event or an additional manual class keeps the recording in the review queue. An absent trap contributes zero examples. Do not mark an unclear frame empty to reach a target.
+
 ReplayLab stores a separate copy of the label files for each published revision. Unchanged PNGs in the revisions folder can share disk space through hard links. Treat those revisions as read-only. Export to a new folder for editing. Images in the source and review folders stay independent.
 
 ## Optional Platform panel on Windows
