@@ -1,0 +1,165 @@
+"""Exercise the installed app on a completed Studio job with a real Tk event loop."""
+
+import argparse
+import time
+import tkinter as tk
+from pathlib import Path
+
+import dataset
+import library as lib
+from gui import Studio
+
+
+def trial(app, root, job, native, public):
+    yield lambda: not app.running
+    lib.require(not app.last_error, app.last_error)
+    source = dataset.check(lib.read(job / "job.json"))
+    mids = source["matches"]
+    app.library.tree.selection_set([str(i) for i in mids])
+    app.library.add.invoke()
+    lib.require(
+        app.jobs.profile()["matches"] == sorted(mids, reverse=True)
+        or set(app.jobs.profile()["matches"]) == set(mids),
+        "Multi-selection failed",
+    )
+    app.jobs.group("hero_")
+    lib.require(len(app.classes()) == 44, "Unexpected hero list")
+    app.jobs.group("npc")
+    lib.require(len(app.classes()) == 19, "Unexpected NPC list")
+    app.jobs.load_profile(job / "job.json")
+    lib.require(app.jobs.profile() == source, "GUI changed the CLI profile")
+    print(
+        "PASS library, build, classes, profile",
+        len(app.records),
+        len(app.names),
+        flush=True,
+    )
+    app.jobs.run_button.invoke()
+    yield lambda: not app.running
+    lib.require(
+        not app.last_error and app.review.records, app.last_error or "No review"
+    )
+    for i, rec in enumerate(app.review.records[:6]):
+        canvas = app.review.canvas
+        lib.require(
+            len(canvas.find_withtag("rect")) == len(rec["objects"]), "Overlay count"
+        )
+        app.review.toggle.invoke()
+        lib.require(not canvas.find_withtag("rect"), "Overlay still visible")
+        app.review.toggle.invoke()
+        lib.require(canvas.find_withtag("rect"), "Overlay did not return")
+        print("PASS export", i, rec["id"], len(rec["objects"]), flush=True)
+        app.review.step(1)
+    if public:
+        app.library.browse()
+        yield lambda: not app.running
+        lib.require(
+            app.library.remote and app.library.tree.get_children(), "No public rows"
+        )
+        print("PASS API", len(app.library.tree.get_children()), flush=True)
+    for tab in [app.library, app.jobs, app.player, app.review, app.activity]:
+        app.tabs.select(tab)
+        yield lambda: True
+        print(
+            "PASS layout",
+            app.tabs.tab(tab, "text"),
+            tab.winfo_width(),
+            tab.winfo_reqwidth(),
+            tab.winfo_height(),
+            tab.winfo_reqheight(),
+            flush=True,
+        )
+    if native:
+        player = app.player
+        app.tabs.select(player)
+        player.select(160831926, 76, 37120)
+        player.resolution.set("1280")
+        player.hidden.set(True)
+        player.render.invoke()
+        yield lambda: not player.busy
+        lib.require(
+            player.packet and len(player.canvas.find_withtag("rect")) == 4,
+            player.status.get(),
+        )
+        lib.require(3296 in [o["id"] for o in player.canvas.objects], "Missing Watcher")
+        player.overlay_check.invoke()
+        lib.require(not player.canvas.find_withtag("rect"), "Boxes not hidden")
+        player.overlay_check.invoke()
+        lib.require(
+            len(player.canvas.find_withtag("rect")) == 4 and not player.busy,
+            "Cached overlay unavailable",
+        )
+        print("PASS Watcher overlay", player.status.get(), flush=True)
+        player.overlay_check.invoke()
+        player.step.set("1")
+        player.play_button.invoke()
+        yield (
+            lambda: (
+                player.shown.tick >= 37123 or (not player.playing and not player.busy)
+            )
+        )
+        player.pause()
+        yield lambda: not player.busy
+        lib.require(player.shown.tick >= 37123, player.status.get())
+        old = player.shown.tick
+        player.jump(-1)
+        yield lambda: not player.busy
+        lib.require(player.shown.tick == old - 1, "Backward step failed")
+        player.jump(1)
+        yield lambda: not player.busy
+        lib.require(player.shown.tick == old, "Forward step failed")
+        print("PASS playback and cached stepping", old, flush=True)
+        player.roam.invoke()
+        yield lambda: not player.busy
+        lib.require(player.shown.pose, player.status.get())
+        original = player.shown.pose
+        from player import move
+
+        player.move_to(move(original, "d"))
+        yield lambda: not player.busy
+        lib.require(player.shown.pose != original, player.status.get())
+        print("PASS free camera", player.packet[0]["camera"], flush=True)
+    lib.require(not app.last_error, app.last_error)
+
+
+def main(args):
+    root = tk.Tk()
+    root.attributes("-alpha", 0.0)
+    root.geometry("1220x785")
+    app = Studio(root)
+    root.geometry(args.geometry)
+    steps = trial(app, root, args.job, args.native, args.public)
+    start = time.monotonic()
+    errors = []
+
+    def run(ready):
+        try:
+            if time.monotonic() - start > 235:
+                raise TimeoutError(app.msg.get() + " / " + app.player.status.get())
+            if ready():
+                ready = next(steps)
+            root.after(40, run, ready)
+        except StopIteration:
+            print("PASS UI", flush=True)
+            app.shutdown()
+        except Exception as error:
+            errors.append(error)
+            print(
+                "FAILED", str(error), app.msg.get(), app.player.status.get(), flush=True
+            )
+            app.shutdown()
+            root.after(15000, root.destroy)
+
+    root.after(100, run, lambda: True)
+    root.mainloop()
+    if errors:
+        raise errors[0]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("job", type=Path)
+    parser.add_argument("--native", action="store_true")
+    parser.add_argument("--public", action="store_true")
+    parser.add_argument("--geometry", default="1220x785")
+    main(parser.parse_args())

@@ -18,7 +18,14 @@ BIN = HERE.parent / "replaylab.exe"
 def data_root():
     if "REPLAYLAB_HOME" in os.environ:
         return Path(os.environ["REPLAYLAB_HOME"]).resolve()
-    profile = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ReplayLab"
+    local = os.environ.get("LOCALAPPDATA")
+    if not local and os.name == "nt":
+        import ctypes
+
+        buffer = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 28, None, 0, buffer) == 0:
+            local = buffer.value
+    profile = (Path(local) if local else Path.home()) / "ReplayLab"
     settings = profile / "paths.json"
     if not settings.exists():
         return profile
