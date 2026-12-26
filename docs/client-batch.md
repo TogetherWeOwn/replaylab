@@ -25,6 +25,19 @@ $work = "D:\ReplayLabReview"
 * By default ReplayLab takes the first three cameras in each verified plan queue, or fewer if the queue is shorter. `--limit` accepts 1 through 32 and counts attempts, including held views. `--per-zone` controls how many entries to plan per screen region for a fresh study.
 * `--no-spectator-glow` asks the client to turn off its spectator highlights for players and troopers. ReplayLab checks those settings during measurement on supported builds. Inspect other effects in the original color image.
 
+## Trace hero positions and aim
+
+Run `hero-track` on a verified match in the local library. This reads replay packets without starting the game. Use a new output file. The default keeps every eligible tick. For a smaller file, use `--stride 64` to sample once per second or add `--offset 32` to shift those samples by half a second.
+
+```powershell
+$lab = ".\target\release\replaylab.exe"
+& $lab hero-track 160831735 D:\ReplayLabReview\match.jsonl
+```
+
+The first line records the match, client, recording hash, sampling grid and active play boundaries. Each following line groups living heroes by replay tick. It includes the engine tick, entity number, serial, team, hero ID, position and eye angles in degrees. The eye angles describe recorded aim. The replay spectator computes its own camera.
+
+A player must remain in the stream under the same identity for the eight ticks before capture. The trace skips pauses, gaps, dead heroes and incomplete observations. It can read verified historical recordings for analysis. Rendering still requires an installation that matches the recording.
+
 ## Start with part of a long match
 
 `--limit` controls how many views the client attempts after planning. To reduce the number of replay moments that need pose checks, use [a study part](offline-plan.md#split-a-large-study) with `--matches` or `--download`. Both `client-batch` and `engine-batch` support it. For example, take every fourth eligible moment from a local recording and attempt two views.

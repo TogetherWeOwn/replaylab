@@ -16,6 +16,15 @@ pub(crate) struct Recording {
 }
 
 impl Recording {
+    pub(super) fn for_analysis(home: &Path, mid: u32) -> Result<Self> {
+        let path = home
+            .join("library")
+            .join(mid.to_string())
+            .join("verified.json");
+        let receipt: Receipt = read(&path)?;
+        Self::open(home, mid, receipt.client)
+    }
+
     pub(crate) fn open(home: &Path, mid: u32, client: u32) -> Result<Self> {
         let dir = home.join("library").join(mid.to_string());
         let path = dir.join(format!("{mid}.dem"));
