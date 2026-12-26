@@ -1,0 +1,286 @@
+//! Dataset IDs are an ordered prefix. Publish complete revisions before switching the pointer.
+use crate::{batch, data, dataset, library::*};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+pub fn active(root: &Path) -> Option<PathBuf> {
+    let file = root.join("active.json");
+    if !file.exists() {
+        return None;
+    }
+    let id = read(&file)
+        .ok()
+        .and_then(|v| v["revision"].as_str().map(str::to_owned))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_else(|| "invalid-revision".into());
+    Some(root.join("revisions").join(id))
+}
+pub fn append(keys: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
+    for k in more {
+        if !keys.contains(&k) {
+            keys.push(k)
+        }
+    }
+}
+pub fn write(root: &Path, keys: &[String], review: bool) -> Result<()> {
+    save(
+        &root.join("id-map.json"),
+        &json!({"version":1,"keys":keys,"audit":sha(&root.join("audit.jsonl"))?,"review_required":review}),
+    )
+}
+pub fn check(root: &Path, keys: &[String]) -> Result<bool> {
+    let file = root.join("id-map.json");
+    if !file.try_exists()? {
+        ensure!(!root.join("revision.json").exists(), "Lost permanent map");
+        return Ok(false);
+    }
+    let map = read(&file)?;
+    ensure!(
+        map["version"] == 1
+            && map["keys"] == json!(keys)
+            && map["audit"] == sha(&root.join("audit.jsonl"))?,
+        "Dataset map or audit changed"
+    );
+    map["review_required"]
+        .as_bool()
+        .context("Missing review state")
+}
+pub fn replace(file: &Path, v: &Value) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(file.parent().context("Missing directory")?)?;
+    serde_json::to_writer_pretty(&mut tmp, v)?;
+    writeln!(tmp)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(file)?;
+    Ok(())
+}
+pub fn keys(root: &Path) -> Result<Vec<String>> {
+    let keys: Vec<String> = serde_json::from_value(read(&root.join("classes.json"))?)?;
+    ensure!(
+        !keys.is_empty()
+            && keys.iter().all(|k| data::valid(k))
+            && keys.iter().collect::<BTreeSet<_>>().len() == keys.len(),
+        "Invalid dataset keys"
+    );
+    check(root, &keys)?;
+    Ok(keys)
+}
+fn verify(root: &Path) -> Result<Vec<String>> {
+    ensure!(
+        !root.join("review-classes.json").exists() && !root.join("events.json").exists(),
+        "Finish event review in Annotate before extending a dataset"
+    );
+    let keys = keys(root)?;
+    // Reconcile legacy YAML, audited labels, saved imports and replay identities.
+    let project = data::Project::open(root)?;
+    let mut splits = BTreeMap::new();
+    for frame in &project.frames {
+        ensure!(
+            splits
+                .insert(frame.group_id(), &frame.split)
+                .is_none_or(|old| old == &frame.split),
+            "Conflicting saved match splits"
+        );
+    }
+    if root.join("report.json").is_file() {
+        dataset::verify(root, false)?;
+    }
+    Ok(keys)
+}
+
+fn copy(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst.parent().context("Missing destination")?)?;
+    ensure!(!dst.exists(), "Duplicate frame in wave");
+    fs::copy(src, dst)?;
+    Ok(())
+}
+
+pub fn expand(profile: &Path, job: &Path) -> Result<PathBuf> {
+    let raw = read(profile)?;
+    let names: Vec<String> = serde_json::from_value(raw["classes"].clone())?;
+    let selected = batch::selection(&names)?.requested;
+    let _lock = batch::lock(job)?;
+    let dir = data::dataset(job);
+    let current = verify(&dir)?;
+    let mut keys = current.clone();
+    append(&mut keys, selected.clone());
+    if let Some(matches) = raw["matches"].as_array() {
+        for line in fs::read_to_string(dir.join("audit.jsonl"))?.lines() {
+            let row: Value = serde_json::from_str(line)?;
+            if matches.contains(&row["match"]) {
+                let contains = |key: &str| {
+                    raw[key]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&row["match"]))
+                };
+                let split = if contains("validation") {
+                    "val"
+                } else if contains("test") {
+                    "test"
+                } else {
+                    "train"
+                };
+                ensure!(
+                    row["split"] == split,
+                    "Expansion cannot move an existing match"
+                );
+            }
+        }
+    }
+    let dest = if keys == current {
+        dir
+    } else {
+        publish(job, Some(&dir), None, &keys)?
+    };
+    replace(&job.join("active-classes.json"), &json!(selected))?;
+    Ok(dest)
+}
+
+pub fn add_wave(job: &Path, wave: &Path, selection: &[String]) -> Result<PathBuf> {
+    let _lock = batch::lock(job)?;
+    let dir = data::dataset(job);
+    let previous = dir.join("classes.json").exists().then_some(dir.as_path());
+    let mut keys = if let Some(root) = previous {
+        verify(root)?
+    } else {
+        vec![]
+    };
+    append(&mut keys, selection.to_vec());
+    append(&mut keys, verify(wave)?);
+    publish(job, previous, Some(wave), &keys)
+}
+
+fn publish(
+    job: &Path,
+    previous: Option<&Path>,
+    wave: Option<&Path>,
+    keys: &[String],
+) -> Result<PathBuf> {
+    let roots = previous.into_iter().chain(wave).collect::<Vec<_>>();
+    let first = roots[0];
+    let mut report = if first.join("report.json").is_file() {
+        Some(read(&first.join("report.json"))?)
+    } else {
+        None
+    };
+    let mut needs_review = false;
+    let mut images = BTreeMap::<String, usize>::new();
+    let mut boxes = BTreeMap::<String, usize>::new();
+    let mut seen = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    let versions = job.join("revisions");
+    fs::create_dir_all(&versions)?;
+    let tmp = tempfile::tempdir_in(&versions)?;
+    let out = tmp.path();
+    let mut audit = fs::File::create_new(out.join("audit.jsonl"))?;
+    let mut held = fs::File::create_new(out.join("held.jsonl"))?;
+    for root in roots {
+        let old = self::keys(root)?;
+        needs_review |= check(root, &old)?;
+        if let Some(r) = &report {
+            let info = read(&root.join("report.json"))?;
+            ensure!(
+                info["source"] == r["source"] && info["size"] == r["size"],
+                "Mixed game builds or sizes"
+            );
+            if old != keys && !info["render_classes"].is_array() {
+                needs_review = true;
+            }
+        } else if old != keys {
+            needs_review = true;
+        }
+        let holds = root.join("held.jsonl");
+        if holds.is_file() {
+            held.write_all(&fs::read(holds)?)?;
+        }
+        for line in fs::read_to_string(root.join("audit.jsonl"))?.lines() {
+            let mut row: Value = serde_json::from_str(line)?;
+            let id = row["id"].as_str().context("Missing frame ID")?.to_owned();
+            let split = row["split"].as_str().context("Missing split")?.to_owned();
+            let group = row
+                .get("match")
+                .filter(|v| !v.is_null())
+                .unwrap_or(&row["group"])
+                .to_string();
+            ensure!(
+                groups
+                    .insert(group, split.clone())
+                    .is_none_or(|s| s == split),
+                "A recording crossed holdouts"
+            );
+            let image = PathBuf::from(format!("images/{split}/{id}.png"));
+            let label = PathBuf::from(format!("labels/{split}/{id}.txt"));
+            let text = fs::read_to_string(root.join(&label))?;
+            let mut encoded = String::new();
+            for entry in text.split_inclusive('\n') {
+                let pos = entry.find(char::is_whitespace).context("Malformed label")?;
+                let key = old
+                    .get(entry[..pos].parse::<usize>()?)
+                    .context("Unknown class ID")?;
+                let n = keys
+                    .iter()
+                    .position(|k| k == key)
+                    .context("Would discard an existing ID")?;
+                encoded.push_str(&format!("{n}{}", &entry[pos..]));
+            }
+            row["labels"] = json!(data::hash(encoded.as_bytes()));
+            let identity = (row["image"].clone(), row["labels"].clone(), split.clone());
+            if let Some(prior) = seen.insert(id.clone(), identity.clone()) {
+                ensure!(prior == identity, "Existing frame changed");
+                continue;
+            }
+            copy(&root.join(&image), &out.join(&image))?;
+            fs::create_dir_all(out.join(&label).parent().unwrap())?;
+            fs::write(out.join(label), encoded)?;
+            let preview = PathBuf::from(format!("previews/{split}-{id}.png"));
+            if root.join(&preview).is_file() {
+                copy(&root.join(&preview), &out.join(preview))?;
+            }
+            *images.entry(split).or_default() += 1;
+            for obj in row["objects"].as_array().into_iter().flatten() {
+                *boxes
+                    .entry(obj["class"].as_str().context("Missing class")?.into())
+                    .or_default() += 1;
+            }
+            if previous == Some(root) {
+                writeln!(audit, "{line}")?
+            } else {
+                writeln!(audit, "{row}")?
+            }
+        }
+    }
+    drop(audit);
+    drop(held);
+    save(&out.join("classes.json"), &json!(keys))?;
+    let splits = images.keys().map(String::as_str).collect();
+    let yaml = if let Some(r) = &mut report {
+        r["images"] = json!(images);
+        r["boxes"] = json!(boxes);
+        r["review_required"] = json!(needs_review);
+        save(&out.join("report.json"), r)?;
+        data::source_yaml(keys, &splits)
+    } else {
+        data::yaml(keys, &splits)
+    };
+    fs::write(out.join("data.yaml"), yaml)?;
+    write(out, keys, needs_review)?;
+    let revision = sha(&out.join("id-map.json"))?;
+    save(&out.join("revision.json"), &json!(revision))?;
+    verify(out)?;
+    let dest = versions.join(&revision);
+    if dest.try_exists()? {
+        ensure!(
+            sha(&dest.join("id-map.json"))? == revision && verify(&dest)? == keys,
+            "Revision changed"
+        );
+    } else {
+        fs::rename(out, &dest)?;
+    }
+    replace(&job.join("active.json"), &json!({"revision":revision}))?;
+    Ok(dest)
+}

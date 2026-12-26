@@ -16,6 +16,7 @@ mod batch;
 mod player;
 mod desktop;
 mod dataset;
+mod ledger;
 #[path = "../../src/preview.rs"]
 mod preview;
 

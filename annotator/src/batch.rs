@@ -520,6 +520,21 @@ pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBu
         None
     };
     let out = dest.unwrap_or_else(|| temporary.as_ref().unwrap().path());
+    if dest.is_some()
+        && out.join("job.json").exists()
+        && crate::data::dataset(out).join("classes.json").exists()
+    {
+        let mut prior = read(&out.join("job.json"))?;
+        let changed = prior["classes"] != value["classes"];
+        prior["classes"] = value["classes"].clone();
+        ensure!(
+            prior == value,
+            "Only class selection can change in an existing job"
+        );
+        if changed || crate::ledger::active(out).is_some() {
+            return crate::ledger::expand(profile, out);
+        }
+    }
     let _job = lock(out)?;
     let work = out.join("work");
     let result = out.join(if keys.review { "for-review" } else { "dataset" });

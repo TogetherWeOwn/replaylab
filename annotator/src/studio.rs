@@ -51,6 +51,10 @@ enum Action {
     Previews {
         dataset: PathBuf,
     },
+    Expand {
+        profile: PathBuf,
+        job: PathBuf,
+    },
     Entities,
     Local,
     Inspect {
@@ -259,6 +263,9 @@ pub fn run(args: &[OsString]) -> Result<()> {
                     if builds.is_empty() { "none" } else { &builds }
                 );
             }
+        }
+        Action::Expand { profile, job } => {
+            println!("{}", crate::ledger::expand(&profile, &job)?.display())
         }
         Action::Entities => {
             for (key, name, auto) in entities()? {

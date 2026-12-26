@@ -83,6 +83,13 @@ fn validate(folder: &Path, mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> R
             && keys.iter().collect::<BTreeSet<_>>().len() == keys.len(),
         "Invalid class map"
     );
+    ensure!(
+        !crate::ledger::check(&root, &keys)?,
+        "Review legacy frames for expanded classes in Annotate before packaging"
+    );
+    if root.join("replaylab-review.json").is_file() {
+        data::Project::open(&root)?;
+    }
     let mut ids = BTreeSet::new();
     let mut images = BTreeSet::new();
     let mut identities = Vec::new();

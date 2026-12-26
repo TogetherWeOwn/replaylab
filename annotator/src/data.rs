@@ -149,12 +149,20 @@ pub fn split_ok(s: &str) -> bool {
     matches!(s, "train" | "val" | "test")
 }
 pub fn dataset(root: &Path) -> PathBuf {
+    if let Some(active) = crate::ledger::active(root) {
+        return active;
+    }
     if root.join("for-review/review-classes.json").is_file() {
         root.join("for-review")
     } else if root.join("dataset/classes.json").is_file() {
         root.join("dataset")
     } else {
         root.to_owned()
+    }
+}
+impl Frame {
+    pub(crate) fn group_id(&self) -> &str {
+        &self.group
     }
 }
 impl Project {
@@ -244,6 +252,7 @@ impl Project {
         if p.root.join("classes.json").exists() {
             let names: Vec<String> =
                 serde_json::from_slice(&fs::read(p.root.join("classes.json"))?)?;
+            crate::ledger::check(&p.root, &names)?;
             let audit = fs::read_to_string(p.root.join("audit.jsonl"))?;
             let rows = audit
                 .lines()
@@ -596,12 +605,19 @@ impl Project {
     }
     pub fn export(&self, out: &Path) -> Result<usize> {
         ensure!(!out.exists(), "Choose a new export folder");
-        let keys = self
-            .classes
-            .iter()
-            .filter(|c| self.selected.contains(&c.key))
-            .map(|c| c.key.clone())
-            .collect::<Vec<_>>();
+        let mut keys = if self.root.join("review-classes.json").exists() {
+            serde_json::from_slice(&fs::read(self.root.join("review-classes.json"))?)?
+        } else {
+            self.source_classes.clone().unwrap_or_default()
+        };
+        crate::ledger::append(
+            &mut keys,
+            self.classes
+                .iter()
+                .filter(|c| self.selected.contains(&c.key))
+                .map(|c| c.key.clone()),
+        );
+        ensure!(!self.selected.is_empty(), "Select at least one class");
         ensure!(
             !keys.is_empty() && keys.iter().all(|k| valid(k)),
             "Select at least one class"
@@ -706,6 +722,7 @@ impl Project {
         ensure!(!seen.is_empty(), "Confirm frames before export");
         fs::write(dest.join("classes.json"), serde_json::to_vec_pretty(&keys)?)?;
         fs::write(dest.join("data.yaml"), yaml(&keys, &splits))?;
+        crate::ledger::write(dest, &keys, false)?;
         fs::rename(dest, out)?;
         Ok(seen.len())
     }

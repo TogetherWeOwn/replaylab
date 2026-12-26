@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from collections import Counter, deque
@@ -13,6 +14,7 @@ from pathlib import Path
 from library import (
     CLASSES,
     ENTITIES,
+    EDITOR,
     EXTRA_CLASSES,
     LIB,
     REVIEW,
@@ -713,6 +715,7 @@ def export(c, source, records, streams, out):
         "reviewed_by_person": False,
     }
     save(out / "report.json", report)
+    write_map(out)
     return report
 
 
@@ -832,14 +835,59 @@ def verify_event(job, out, row, path, recordings):
     )
 
 
+def current(root):
+    pointer = root / "active.json"
+    if pointer.exists():
+        revision = read(pointer)["revision"]
+        require(
+            len(revision) == 64 and all(c in "0123456789abcdef" for c in revision),
+            "Invalid dataset pointer",
+        )
+        active = root / "revisions" / revision
+        require(sha(active / "id-map.json") == revision, "Dataset revision changed")
+        return active
+    return root / "dataset" if (root / "dataset/classes.json").exists() else root
+
+
+def write_map(out):
+    save(
+        out / "id-map.json",
+        {
+            "version": 1,
+            "keys": read(out / "classes.json"),
+            "audit": sha(out / "audit.jsonl"),
+            "review_required": False,
+        },
+    )
+
+
 def verify(out, index=None, *, job_root=None):
+    out = current(out)
     classes = read(out / "classes.json")
+    permanent = (out / "id-map.json").is_file()
+    report = read(out / "report.json")
+    if permanent:
+        binding = read(out / "id-map.json")
+        require(
+            binding
+            == {
+                "version": 1,
+                "keys": classes,
+                "audit": sha(out / "audit.jsonl"),
+                "review_required": report.get("review_required", False),
+            }
+            and len(set(classes)) == len(classes)
+            and set(classes) <= set(ENTITIES),
+            "Dataset map or audit changed",
+        )
+    else:
+        require(not (out / "revision.json").exists(), "Lost permanent map")
     require(
         (not classes and (out / "review-classes.json").exists())
+        or (classes and permanent)
         or classes == selected(classes),
         "Incorrect class order",
     )
-    report = read(out / "report.json")
     mids = {}
     ids = set()
     counts = Counter()
@@ -955,6 +1003,21 @@ def generate(config, root):
     root = Path(root).resolve()
     work = root / "work"
     dest = root / ("for-review" if review else "dataset")
+    if (root / "job.json").exists() and (root / "dataset/classes.json").exists():
+        prior = check(read(root / "job.json"))
+        if prior["classes"] != job["classes"] or (root / "active.json").exists():
+            require(
+                (prior | {"classes": job["classes"]}) == job,
+                "Only class selection can change in an existing job",
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                profile = Path(tmp) / "profile.json"
+                save(profile, job)
+                code = subprocess.run(
+                    [EDITOR, "studio", "expand", profile, root]
+                ).returncode
+                require(code == 0, "Expansion failed. Original dataset preserved.")
+            return verify(current(root))
     with lock(root):
         if (root / "job.json").exists():
             require(
@@ -1066,7 +1129,7 @@ def generate(config, root):
 
 
 def refilter(root, output, names):
-    root, output = Path(root).resolve(), Path(output).resolve()
+    root, output = current(Path(root).resolve()), Path(output).resolve()
     require(
         not output.exists() and not output.is_relative_to(root),
         "Select a new output outside the original dataset",
@@ -1085,6 +1148,7 @@ def refilter(root, output, names):
         "Unresolved event manifest. Open in Annotate.",
     )
     report = verify(root)
+    require(not report.get("review_required"), "Review legacy images before filtering")
     available = read(root / "classes.json")
     classes = selected(names)
     require(set(classes) <= set(available), "This dataset lacks the requested classes")
@@ -1132,6 +1196,7 @@ def refilter(root, output, names):
             parent=sha(root / "audit.jsonl"),
         )
         save(stage / "report.json", report)
+        write_map(stage)
         shutil.copyfile(root / "held.jsonl", stage / "held.jsonl")
         verify(stage)
         stage.rename(output)

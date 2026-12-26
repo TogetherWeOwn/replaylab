@@ -313,6 +313,8 @@ impl<'a> Export<'a> {
             report["event_schema"] = json!(2);
             report["proposals"] = json!(self.events.len());
         }
+        self.audit.sync_all()?;
+        crate::ledger::write(self.root, &self.keys, false)?;
         save(&self.root.join("report.json"), &report)?;
         drop(self);
         Ok(report)
@@ -329,8 +331,17 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
     let report = read(&root.join("report.json"))?;
     let size = serde_json::from_value(report["size"].clone())?;
     let keys: Vec<String> = serde_json::from_value(read(&root.join("classes.json"))?)?;
+    let held = crate::ledger::check(root, &keys)?;
     ensure!(
-        (keys.is_empty() && root.join("review-classes.json").is_file())
+        held == report["review_required"].as_bool().unwrap_or(false),
+        "Review hold differs from class map"
+    );
+    ensure!(
+        (root.join("id-map.json").is_file()
+            && !keys.is_empty()
+            && keys.iter().all(|k| data::valid(k))
+            && keys.iter().collect::<BTreeSet<_>>().len() == keys.len())
+            || (keys.is_empty() && root.join("review-classes.json").is_file())
             || (!keys.is_empty() && crate::batch::selection(&keys)?.measured == keys),
         "Invalid class map"
     );
@@ -458,6 +469,10 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
 
 pub fn filter(root: &Path, out: &Path, names: &[String], draw: bool) -> Result<()> {
     let report = verify(root, false)?;
+    ensure!(
+        report["review_required"] != true,
+        "Review legacy images before filtering"
+    );
     let review = root.join("review-classes.json");
     if review.try_exists()? {
         let selection: Vec<String> = serde_json::from_value(read(&review)?)?;

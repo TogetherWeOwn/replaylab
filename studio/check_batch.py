@@ -222,7 +222,15 @@ def renderer():
         png(review / "frame.640.png", mid, 640, 640)
         objects = [
             {"id": n, "class": k, "pixels": 100, "bbox": [100 + n, 80, 200 + n, 240]}
-            for n, k in enumerate(["hero_1", "hero_6", "hero_52"])
+            for n, k in enumerate(
+                [
+                    "hero_1",
+                    "hero_6",
+                    "hero_52",
+                    "trooper_medic_sapphire",
+                    "trooper_ranged_sapphire",
+                ]
+            )
             if k in render
         ]
         study = {
@@ -330,6 +338,49 @@ def check():
         run("verify", dest)
         run("filter", output, root / "subset", "hero_52")
         assert dataset.verify(root / "subset")["boxes"] == {"hero_52": 3}
+        first = root / "first-copy"
+        pair = ["trooper_medic_sapphire", "trooper_ranged_sapphire"]
+        save(profile, job | {"classes": pair})
+        run("run", profile, first)
+        seed = first / "dataset"
+        assert read(seed / "classes.json") == pair
+        original_files = {
+            p.relative_to(seed): sha(p) for p in seed.rglob("*") if p.is_file()
+        }
+        for names in [
+            pair + ["hero_6"],
+            pair,
+            ["hero_6"],
+            pair + ["hero_6"],
+            ["all"],
+            ["all"],
+        ]:
+            save(profile, job | {"classes": names})
+            run("run", profile, first)
+            current = dataset.current(first)
+            assert read(current / "classes.json")[:3] == pair + ["hero_6"]
+            assert all(sha(seed / p) == h for p, h in original_files.items())
+            for p, h in original_files.items():
+                if p.parts[0] in ("images", "labels"):
+                    assert sha(current / p) == h
+            dataset.verify(current)
+        assert len(read(current / "classes.json")) == 70
+        run("platform", first, root / "expanded.zip")
+        legacy = root / "legacy"
+        shutil.copytree(seed, legacy)
+        (legacy / "id-map.json").unlink()
+        report = read(legacy / "report.json")
+        del report["render_classes"]
+        save(legacy / "report.json", report)
+        run("expand", profile, legacy)
+        assert dataset.verify(legacy)["review_required"]
+        run("platform", legacy, root / "unreviewed.zip", valid=False)
+        pointer = (legacy / "active.json").read_bytes()
+        (legacy / "active.json").unlink()
+        for _ in range(2):
+            run("expand", profile, legacy)
+            assert (legacy / "active.json").read_bytes() == pointer
+        save(profile, job)
         output.rename(root / "first")
         run("run", profile, dest)
         assert (dest / "work/10-00000/resumed").is_file()

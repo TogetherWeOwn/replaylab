@@ -25,6 +25,9 @@ def previews(folder):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("expand", "coverage", "collect", "states"):
+        sys.exit(subprocess.run([lib.EDITOR, "studio", *sys.argv[1:]]).returncode)
+
     parser = argparse.ArgumentParser(
         description="Build YOLO datasets from offline public Deadlock replays."
     )
@@ -197,13 +200,13 @@ def main():
         else:
             job = dataset.check(lib.read(args.profile))
             report = dataset.generate(job, args.output)
-            if dataset.needs_review(job):
+            if dataset.needs_review(job) and (args.output / "for-review").exists():
                 print(
                     "Candidates only. Open Annotate to complete your selected labels."
                 )
                 print(f'replaylab.cmd annotate "{args.output.resolve()}"')
                 return
-            folder = args.output.resolve() / "dataset"
+            folder = dataset.current(args.output.resolve())
             print(folder / "data.yaml")
         if action in ("run", "filter") and not args.no_previews:
             previews(folder)
