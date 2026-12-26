@@ -291,6 +291,7 @@ impl<'a> Export<'a> {
         if let Some(keys) = review {
             save(&self.root.join("review-classes.json"), &json!(keys))?;
             save(&self.root.join("events.json"), &json!(self.events))?;
+            report["event_schema"] = json!(2);
             report["proposals"] = json!(self.events.len());
         }
         save(&self.root.join("report.json"), &report)?;
@@ -387,12 +388,9 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
         }
         ensure!(n == seen.len(), "Untracked pair")
     }
-    if let Some(n) = report.get("proposals") {
-        let events = read(&root.join("events.json"))?;
-        let entries = events.as_array().context("Missing events")?;
-        ensure!(*n == entries.len(), "Proposal count changed");
+    if let Some(entries) = crate::events::inventory(root, &report)? {
         let mut recordings = BTreeMap::new();
-        for row in entries {
+        for row in &entries {
             let split = row["split"].as_str().context("Missing split")?;
             let mid = row["match"].as_u64().context("Missing match")?;
             let id = row["id"].as_str().context("Missing ID")?;
