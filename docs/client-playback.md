@@ -2,7 +2,7 @@
 
 Use [client-batch](client-batch.md) for a set of measured views, a limited download or a restart after an interruption.
 
-Use `native_replay/play.py` to review one spectator frame from a trusted local Deadlock match. The worker loads Valve's Windows client libraries and local demo player in its own process. It leaves `deadlock.exe` closed. It does not drive the desktop, send console commands, join a match or draw replacement actors.
+Use `replaylab.exe replay-frame` to review one spectator frame from a trusted local Deadlock match. The worker loads Valve's Windows client libraries and local demo player in its own process. It leaves `deadlock.exe` closed. It does not drive the desktop, send console commands, join a match or draw replacement actors.
 
 For this path the only visual input from a study is the requested camera pose. The match, clocks and two entity identities in the study are checks. Valve supplies the scene, actual camera, animation and effects. The earlier [scene assembly experiment](native-replay.md) remains separate. It has different acceptance criteria. Its label export must never ingest these review images.
 
@@ -12,19 +12,20 @@ To create a new replay with Valve's local practice server and watch it without a
 
 ## Before running
 
-* Use 64-bit Windows, Python 3.11 or later, a D3D11 desktop and a running Steam client with access to Deadlock. Leave the game closed. Steam may show the client as active during playback.
+* Use 64-bit Windows, a D3D11 desktop and a running Steam client with access to Deadlock. Leave the game closed. Steam may show the client as active during playback.
 * Keep the original game installation, local replay, camera study and output on the same machine. Use stock content with no custom addons. The study must contain matching `motion.json` (schema 12) and `views.json` files from the native camera planner. Use the zero-based index of a candidate in `views.json`.
 * Finish any pending Steam update first. Both playback and recording check that Steam has completed the selected build. The worker samples Windows TCP and UDP tables for its own process before startup, after opening the replay, before and after each frame step, after drawing and after shutdown. If an endpoint appears, the worker leaves a stop marker in its private directory. The parent refuses to publish the frame even if process cleanup changes the exit code. These samples do not cover the separate Steam process or every instant between checks.
 * Treat game files, studies and recordings as trusted input. An isolated child limits the impact of a failed call on the supervisor. The child can access files with your account's permissions. Valve supplies the libraries. ReplayLab maintains the version-specific calls into them.
 * The example below uses an existing local camera study and an existing parent directory. Pick a fresh output name each time. Each worker copies the recording into temporary storage next to the output, then discards its temporary copy.
 
 ```powershell
+cargo build --release --locked --bin replaylab
 $game = 'C:\Program Files (x86)\Steam\steamapps\common\Deadlock\game'
 $library = 'D:\GameStudio\ReplayLabData'
 $study = Join-Path $library 'quality-v1\update-6956\plan39x497'
 $demo = Join-Path $library 'library\160128497\160128497.dem'
 $folder = Join-Path $library 'quality-v1\client-fidelity'
-python -I -B .\native_replay\play.py --game $game --plan $study --demo $demo --view 463 --width 640 --output "$folder\review-463"
+& .\target\release\replaylab.exe replay-frame --game $game --plan $study --demo $demo --view 463 --width 640 --output "$folder\review-463"
 if ($LASTEXITCODE) { throw 'Stopped before publication' }
 ```
 
@@ -74,7 +75,7 @@ if ($LASTEXITCODE) { throw 'Rewrite failed' }
 $check = cargo run --quiet --locked --example replay_roundtrip -- --source $demo --output $copy --verify-only
 if ($LASTEXITCODE -or ($check -cne $report)) { throw 'Reverification failed' }
 [IO.File]::WriteAllText($receipt, $report, [Text.UTF8Encoding]::new($false))
-python -I -B .\native_replay\play.py --game $game --plan $study --demo $copy --rewrite $receipt --view 463 --output "$folder\review-copy-463"
+& .\target\release\replaylab.exe replay-frame --game $game --plan $study --demo $copy --rewrite $receipt --view 463 --output "$folder\review-copy-463"
 if ($LASTEXITCODE) { throw 'Playback failed' }
 ```
 
@@ -84,7 +85,7 @@ The example decodes compressed sign-on and packet records and rewrites them with
 
 ```powershell
 cargo test --locked --example replay_roundtrip
-python -B -m unittest discover -s native_replay -p 'test*.py'
+cargo test --release --locked --bin replaylab
 ```
 
 The tests cover malformed commands, stale files, camera and clock mismatches, output collisions, label status and PNG row order. They do not load game libraries. Recheck a real recorded view on the supported Windows build before trusting new engine bindings. Never package game binaries, extracted assets, crash dumps, replays or review frames with the source.

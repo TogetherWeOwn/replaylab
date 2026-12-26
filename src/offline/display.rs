@@ -56,6 +56,9 @@ impl Variables {
     }
 }
 impl Setting {
+    pub fn object(&self) -> P {
+        self.reference[1]
+    }
     pub fn read(&self) -> Result<Value> {
         let obj = self.reference[1];
         let value = obj + 0x58;
