@@ -7,23 +7,23 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-const PACKAGES: [&str; 3] = [
+pub(crate) const PACKAGES: [&str; 3] = [
     "citadel/maps/dl_midtown.vpk",
     "citadel/pak01_dir.vpk",
     "core/pak01_dir.vpk",
 ];
 
 #[derive(Deserialize)]
-struct Row {
-    package: String,
+pub(crate) struct Row {
+    pub package: String,
     #[serde(flatten)]
-    entry: package::Entry,
-    resource: Option<Links>,
+    pub entry: package::Entry,
+    pub resource: Option<Links>,
 }
 
 #[derive(Deserialize)]
-struct Links {
-    references: Vec<String>,
+pub(crate) struct Links {
+    pub references: Vec<String>,
 }
 
 #[derive(Serialize)]

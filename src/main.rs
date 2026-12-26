@@ -82,6 +82,12 @@ enum Action {
     #[command(hide = true)]
     RenderFrameWorker,
     #[command(hide = true)]
+    SceneWorker {
+        folder: PathBuf,
+        begin: usize,
+        end: usize,
+    },
+    #[command(hide = true)]
     PracticeWorker,
     /// Trace active heroes and recorded aim from a verified local match.
     HeroTrack {
@@ -309,7 +315,7 @@ enum Action {
     },
     /// Display the installed game, data directory and extractor.
     Doctor {
-        /// Check installed engine and Python compatibility without loading the game.
+        /// Check installed engine components without loading the game.
         #[arg(long)]
         engine: bool,
     },
@@ -940,6 +946,7 @@ fn main() -> Result<()> {
         Action::ReplayFrame(job) => job.execute()?,
         Action::PracticeWorker => offline::worker(offline::record_worker)?,
         Action::RenderFrameWorker => offline::worker(offline::render_worker)?,
+        Action::SceneWorker { folder, begin, end } => offline::scene_worker(folder, begin, end)?,
         Action::EventBatch(batch) => batch.run(&dir)?,
         Action::ClientBatch(batch) => batch.run(&dir)?,
         Action::EngineRender(options) => options.run(&dir)?,

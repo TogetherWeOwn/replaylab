@@ -20,6 +20,8 @@ mod frames;
 mod heatmap;
 mod hero;
 mod host;
+mod scene;
+pub(crate) use scene::run as scene_worker;
 mod tracks;
 mod transfer;
 pub(crate) use follow::follow_worker;
@@ -190,6 +192,27 @@ fn with_client<T>(
     practice: bool,
     action: impl FnOnce(&start::Runtime, &mut boundary::Offline) -> Result<T>,
 ) -> Result<T> {
+    with_renderer(game, practice, |host, offline| {
+        let mut rt = start::Runtime::bind(host)?;
+        stage("starting", "playback");
+        let session = rt.start(width as usize).and_then(|_| {
+            offline.offline()?;
+            host.verify_loaded()?;
+            action(&rt, offline)
+        });
+        stage("closing", "playback");
+        let cleanup = rt.finish();
+        let value = session?;
+        cleanup?;
+        Ok(value)
+    })
+}
+
+fn with_renderer<T>(
+    game: &Path,
+    practice: bool,
+    action: impl FnOnce(&'static host::Host, &mut boundary::Offline) -> Result<T>,
+) -> Result<T> {
     use ffi::*;
     let _guard = boundary::Guard::acquire()?;
     let (active, source) = crate::install::identity()?;
@@ -217,18 +240,7 @@ fn with_client<T>(
         offline.offline()?;
         stage("checking", "loaded game files");
         host.verify_loaded()?;
-        let mut rt = start::Runtime::bind(host)?;
-        stage("starting", "playback");
-        let session = rt.start(width as usize).and_then(|_| {
-            offline.offline()?;
-            host.verify_loaded()?;
-            action(&rt, &mut offline)
-        });
-        stage("closing", "playback");
-        let cleanup = rt.finish();
-        let value = session?;
-        cleanup?;
-        Ok(value)
+        action(host, &mut offline)
     });
     stage("closing", "renderer");
     let finish = host.finish();
