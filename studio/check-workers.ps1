@@ -93,10 +93,10 @@ try {
     Test-ReplayLabCommand "client-batch batch --plan plan --views 36 $troopers" '--no-spectator-glow' 2
 
     $all = & $studio studio states --preset everything | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or $all.classes.Count -le 1 -or
+    if ($LASTEXITCODE -ne 0 -or $all.classes.Count -ne 18079 -or
         $all.classes -cnotcontains 'deadhead' -or $all.classes -cnotcontains 'soul_closed' -or
         $all.classes -cnotcontains 'soul_ready' -or $all.classes -cnotcontains 'hero_6') {
-        throw 'Cannot read the packaged catalog.'
+        throw 'Expected the complete 18079-class catalog for client 6965.'
     }
     $json = ConvertTo-Json -InputObject $all.classes -Compress
     $file = Join-Path $root 'all choices.json'
