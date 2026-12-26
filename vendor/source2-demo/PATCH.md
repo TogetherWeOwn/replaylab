@@ -23,3 +23,5 @@ The fixed-width rows in Deadlock's `genericprecache` and `ActiveModifierHotEntri
 The regression tests use two adjacent values in each format, including an update to only the first value. The reader and writer share one format in `src/string_table/mod.rs` and `src/string_table/rewrite.rs`. Both creation paths in `src/parser/demo/svc.rs` and `src/parser/demo/writer/packet_state.rs` use the same constructor. The rewrite callback in `src/parser/demo/writer/string_table.rs` propagates invalid widths.
 
     cargo test --manifest-path vendor/source2-demo/Cargo.toml --release --no-default-features --features deadlock --lib fixed_width_tests
+
+ReplayLab also exposes top-level scalar names and types through `Class::scalar_fields` in `src/entity/class.rs`. This lets the offline catalogue list boolean states for class declarations even when a particular match never created that class. The iterator borrows the decoded table and does not change the decoder.

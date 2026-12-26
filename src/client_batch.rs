@@ -19,6 +19,9 @@ pub(crate) struct ClientBatch {
     input: Inputs,
     #[command(flatten)]
     options: Options,
+    /// JSON array of selected keys. The batch saves the keys and can resume without this file.
+    #[arg(long, requires="no_spectator_glow", conflicts_with_all=["render_classes","resume"])]
+    render_class_file: Option<PathBuf>,
 }
 
 #[derive(Args, Serialize, Deserialize, Debug, Default)]
@@ -67,7 +70,10 @@ pub(super) struct Options {
 }
 
 impl ClientBatch {
-    pub(crate) fn run(self, home: &Path) -> Result<()> {
+    pub(crate) fn run(mut self, home: &Path) -> Result<()> {
+        if let Some(path) = self.render_class_file {
+            self.options.render_classes = read_render_keys(&path)?;
+        }
         self.options.validate(self.input.plan.len())?;
         self.input.run(home, Product::Client(self.options))
     }
@@ -115,11 +121,23 @@ impl CaptureMode {
     }
 }
 
+fn read_render_keys(path: &Path) -> Result<Vec<String>> {
+    let keys: Vec<String> = read(path).context("Expected a JSON array of render class keys")?;
+    ensure!(!keys.is_empty(), "Empty render selection");
+    check_render_keys(&keys)?;
+    Ok(keys)
+}
+
 fn check_render_keys(keys: &[String]) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
     let mut known: BTreeSet<String> = serde_json::from_str(include_str!("../studio/classes.json"))?;
+    known.extend(
+        crate::replay_types::catalog()
+            .iter()
+            .map(|row| row.key.clone()),
+    );
     let catalog: Vec<Value> = serde_json::from_str(include_str!("../studio/catalog.json"))?;
     for row in catalog {
         known.insert(
@@ -629,6 +647,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn render_class_files_preserve_order_and_reject_empty_or_ambiguous_requests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("my keys, all.json");
+        for invalid in [
+            json!([]),
+            json!(["hero_6", "hero_6"]),
+            json!(["absent"]),
+            json!({"hero_6":true}),
+        ] {
+            crate::write(&path, &invalid)?;
+            assert!(read_render_keys(&path).is_err());
+        }
+        crate::write(&path, &["hero_6", "deadhead"])?;
+        assert_eq!(read_render_keys(&path)?, ["hero_6", "deadhead"]);
+        Ok(())
+    }
+
+    #[test]
     fn selection_is_part_of_capture_identity() -> Result<()> {
         let keys = vec![
             "trooper_medic_sapphire".to_owned(),
@@ -862,6 +898,9 @@ pub(crate) struct EventBatch {
     /// Draw only these resolved Studio classes.
     #[arg(long, value_delimiter = ',')]
     render_classes: Vec<String>,
+    /// Read a JSON array of selected keys from a file instead of the command line.
+    #[arg(long, conflicts_with = "render_classes")]
+    render_class_file: Option<PathBuf>,
     #[arg(long)]
     plan_only: bool,
     index: PathBuf,
@@ -879,9 +918,12 @@ pub(crate) struct EventBatch {
 }
 
 impl EventBatch {
-    pub(crate) fn run(self, home: &Path) -> Result<()> {
+    pub(crate) fn run(mut self, home: &Path) -> Result<()> {
         use crate::plan::events::{self, Kind};
         use crate::transient::Target;
+        if let Some(ref path) = self.render_class_file {
+            self.render_classes = read_render_keys(path)?;
+        }
         let expected = match (self.kind, self.before, self.subclass) {
             (Kind::Orb, true, _) => Target::OrbClosed,
             (Kind::Orb, false, _) => Target::OrbWindow,

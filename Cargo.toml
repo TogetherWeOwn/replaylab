@@ -18,7 +18,7 @@ rayon="1"
 serde={version="1",features=["derive"]}
 serde_json={version="1",features=["float_roundtrip"]}
 sha2="0.10"
-source2-demo={version="=0.6.2",default-features=false,features=["deadlock"]}
+source2-demo={version="=0.6.2",default-features=false,features=["deadlock","entity-field-updates"]}
 
 winreg="0.55"
 tempfile="3"

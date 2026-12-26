@@ -1,0 +1,349 @@
+//! Build the selectable replay schema from a recording. Nothing here proves a rendered box.
+use super::{Recording, play::Rules};
+use anyhow::{Result, ensure};
+use serde::Serialize;
+use source2_demo::{
+    metadata::EntityFieldUpdate, prelude::*, proto::CCitadelUserMessageDamage as Damage,
+};
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::{
+    fs::File,
+    io::{BufReader, BufWriter, Write},
+    path::Path,
+};
+
+#[derive(Serialize, serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Group {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_tick: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bullet_tick: Option<u32>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    declared: Map<String, String>,
+    states: Map<String, Map<i32, u32>>,
+}
+#[derive(Default)]
+struct Inventory {
+    types: Map<String, Group>,
+}
+fn identifier(name: &str) -> bool {
+    name.len() <= 96
+        && name.starts_with("m_")
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+fn state_value(name: &str, value: &FieldValue) -> Option<i32> {
+    if !identifier(name) {
+        return None;
+    }
+    if let FieldValue::Boolean(v) = value {
+        return Some(i32::from(*v));
+    }
+    let tag = name.to_ascii_lowercase();
+    if !(tag.contains("state")
+        || tag.ends_with("phase")
+        || tag.ends_with("stage")
+        || tag.ends_with("mode")
+        || tag.ends_with("status"))
+    {
+        return None;
+    }
+    let v = match *value {
+        FieldValue::Signed32(v) => v,
+        FieldValue::Signed16(v) => v.into(),
+        FieldValue::Signed8(v) => v.into(),
+        FieldValue::Unsigned32(v) => i32::try_from(v).ok()?,
+        FieldValue::Unsigned16(v) => v.into(),
+        FieldValue::Unsigned8(v) => v.into(),
+        _ => return None,
+    };
+    Some(v)
+}
+impl Inventory {
+    fn observe(&mut self, ty: &str, tick: u32, name: &str, v: &FieldValue) {
+        if let Some(value) = state_value(name, v) {
+            self.types
+                .entry(ty.into())
+                .or_default()
+                .states
+                .entry(name.into())
+                .or_default()
+                .entry(value)
+                .or_insert(tick);
+        }
+    }
+}
+fn team(e: &Entity) -> Option<u8> {
+    if let Ok(FieldValue::Unsigned8(n)) = e.get_property("m_iTeamNum") {
+        Some(*n)
+    } else {
+        None
+    }
+}
+fn bullet(
+    kind: Option<i32>,
+    loss: Option<i32>,
+    from: Option<u8>,
+    to: Option<u8>,
+    sent: Option<i32>,
+    received: u32,
+) -> bool {
+    kind == Some(1)
+        && loss.is_some_and(|lost| lost > 0)
+        && matches!(from, Some(2 | 3))
+        && to.is_some_and(|t| (2..=4).contains(&t))
+        && from != to
+        && sent
+            .and_then(|v| u32::try_from(v).ok())
+            .is_some_and(|s| received.abs_diff(s) <= 1)
+}
+impl Observer for Inventory {
+    fn interests(&self) -> Interests {
+        Interests::ENTITY_STATE
+            | Interests::ENTITY_EVENTS
+            | Interests::ENTITY_FIELD_UPDATES
+            | Interests::CITADEL_USER_MESSAGE
+    }
+    fn on_entity(&mut self, c: &Context, event: EntityEvents, x: &Entity) -> ObserverResult {
+        if !matches!(event, EntityEvents::Created) || c.tick() == u32::MAX {
+            return Ok(());
+        }
+        let class = x.class().name();
+        self.types
+            .entry(class.into())
+            .or_default()
+            .first_tick
+            .get_or_insert(c.tick());
+        for f in x.fields() {
+            if let Some(v) = f.value {
+                self.observe(class, c.tick(), &f.name, v)
+            }
+        }
+        Ok(())
+    }
+    fn on_entity_field_updates(
+        &mut self,
+        c: &Context,
+        x: &Entity,
+        updates: &[EntityFieldUpdate],
+    ) -> ObserverResult {
+        if c.tick() != u32::MAX {
+            for u in updates {
+                self.observe(x.class().name(), c.tick(), &u.name, &u.after)
+            }
+        }
+        Ok(())
+    }
+    fn on_citadel_user_message(
+        &mut self,
+        c: &Context,
+        kind: CitadelUserMessageIds,
+        bytes: &[u8],
+    ) -> ObserverResult {
+        if !matches!(kind, CitadelUserMessageIds::KEUserMsgDamage) || c.tick() == u32::MAX {
+            return Ok(());
+        }
+        let msg = Damage::decode(bytes)?;
+        let find = |id: Option<i32>| c.entities().get_by_index(usize::try_from(id?).ok()?).ok();
+        if let (Some(a), Some(b)) = (find(msg.entindex_attacker), find(msg.entindex_victim))
+            && !a.left_stream()
+            && !b.left_stream()
+            && a.class().name() == "CCitadelPlayerPawn"
+            && bullet(
+                msg.citadel_type,
+                msg.health_lost,
+                team(a),
+                team(b),
+                msg.server_tick,
+                c.net_tick(),
+            )
+        {
+            self.types
+                .entry(b.class().name().into())
+                .or_default()
+                .bullet_tick
+                .get_or_insert(c.tick());
+        }
+        Ok(())
+    }
+}
+pub(crate) fn scan(home: &Path, mid: u32, path: &Path) -> Result<()> {
+    ensure!(
+        !path.try_exists()? && !path.is_symlink(),
+        "Choose a new inventory filename"
+    );
+    let recording = Recording::for_analysis(home, mid)?;
+    let mut parser = Parser::from_reader(BufReader::new(File::open(&recording.path)?))?;
+    let rules = parser.register_observer::<Rules>();
+    let inventory = parser.register_observer::<Inventory>();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.run_to_end()))
+        .map_err(|_| anyhow::anyhow!("Unrecognized replay encoding"))??;
+    let client = recording.client();
+    ensure!(
+        parser.context().game_build() == client,
+        "Unexpected recording client"
+    );
+    let play = rules.borrow().finish(mid)?;
+    let mut data = inventory.borrow_mut();
+    let mut classes = Set::new();
+    for class in parser.context().classes().iter() {
+        let name = class.name();
+        if name.is_empty() {
+            continue;
+        }
+        ensure!(
+            name.len() <= 256 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+            "Unrecognized replay class name"
+        );
+        classes.insert(name.to_owned());
+        let group = data.types.entry(name.into()).or_default();
+        for (field, ty) in class.scalar_fields() {
+            if identifier(field)
+                && (ty == "bool" || state_value(field, &FieldValue::Signed32(0)).is_some())
+            {
+                group.declared.insert(field.to_owned(), ty.to_owned());
+            }
+        }
+    }
+    ensure!(
+        !classes.is_empty() && data.types.keys().all(|k| classes.contains(k)),
+        "Class table changed"
+    );
+    let mut states = 0usize;
+    let mut bullets = 0usize;
+    for group in data.types.values() {
+        states += group.states.values().map(Map::len).sum::<usize>();
+        bullets += usize::from(group.bullet_tick.is_some())
+    }
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    let mut writer = BufWriter::new(&mut file);
+    let doc = serde_json::json!({"schema":1,"match":mid,"client":client,"recording":recording.digest(),"play":play,"types":data.types});
+    serde_json::to_writer(&mut writer, &doc)?;
+    writer.flush()?;
+    drop(writer);
+    recording.check()?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)?;
+    println!(
+        "{}",
+        serde_json::json!({"catalog":path,"classes":classes.len(),"states":states,"types_with_bullet_loss":bullets})
+    );
+    Ok(())
+}
+pub(crate) fn compile(paths: &[std::path::PathBuf], out: &Path) -> Result<()> {
+    use crate::replay_types::Types;
+    let mut expected = Set::<String>::new();
+    let mut all = Types::new();
+    let mut declared = false;
+    for path in paths {
+        let file: serde_json::Value = crate::read(path)?;
+        ensure!(
+            file["schema"] == 1 && file["client"] == 6965,
+            "Use a client 6965 inventory"
+        );
+        let classes: Map<String, Group> = serde_json::from_value(file["types"].clone())?;
+        let names = classes.keys().cloned().collect::<Set<_>>();
+        ensure!(
+            !names.is_empty() && (expected.is_empty() || expected == names),
+            "Class tables differ"
+        );
+        expected = names;
+        for (class, group) in classes {
+            ensure!(
+                class.len() <= 256
+                    && !class.is_empty()
+                    && class
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "Invalid class name"
+            );
+            let states = all.entry(class).or_default();
+            for (field, ty) in group.declared {
+                ensure!(identifier(&field), "Unrecognized declared state");
+                if ty == "bool" {
+                    states.entry(field).or_default().extend([0, 1]);
+                    declared = true;
+                }
+            }
+            for (field, values) in group.states {
+                ensure!(identifier(&field), "Unrecognized state");
+                states.entry(field).or_default().extend(values.into_keys());
+            }
+        }
+    }
+    ensure!(declared, "The type declaration table is missing");
+    let mut keys = Set::new();
+    let mut buf = Vec::new();
+    writeln!(buf, "{{")?;
+    for (i, (class, states)) in all.iter().enumerate() {
+        use crate::replay_types::{state_key, type_key};
+        ensure!(keys.insert(type_key(class)), "Repeated type key");
+        for (field, values) in states {
+            for value in values {
+                ensure!(
+                    keys.insert(state_key(class, field, *value)),
+                    "Repeated state key"
+                );
+            }
+        }
+        let comma = if i + 1 == all.len() { "" } else { "," };
+        writeln!(
+            buf,
+            "  \"{}\":{}{}",
+            class,
+            serde_json::to_string(states)?,
+            comma
+        )?;
+    }
+    ensure!(keys.iter().all(|k| k.len() <= 96), "Type keys are too long");
+    writeln!(buf, "}}")?;
+    let dir = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut f = tempfile::NamedTempFile::new_in(dir)?;
+    f.write_all(&buf)?;
+    f.as_file().sync_all()?;
+    f.persist_noclobber(out)?;
+    println!(
+        "{}",
+        serde_json::json!({"catalog":out,"types":all.len(),"states":keys.len()-all.len()})
+    );
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_positions_names_or_health_values_become_classes() {
+        assert_eq!(
+            state_value("m_eSkullState", &FieldValue::Signed32(2)),
+            Some(2)
+        );
+        assert_eq!(
+            state_value("m_lifeState", &FieldValue::Unsigned8(0)),
+            Some(0)
+        );
+        assert_eq!(
+            state_value("m_bActive", &FieldValue::Boolean(false)),
+            Some(0)
+        );
+        assert!(state_value("m_iHealth", &FieldValue::Signed32(52)).is_none());
+        assert!(state_value("m_flAttackableTime", &FieldValue::Float(12.)).is_none());
+        assert!(state_value("m_sName", &FieldValue::String("test".into())).is_none());
+    }
+    #[test]
+    fn evidence_is_one_actual_loss_with_player_team_and_matching_clock() {
+        assert!(bullet(Some(1), Some(8), Some(3), Some(2), Some(100), 101));
+        assert!(bullet(Some(1), Some(8), Some(2), Some(4), Some(100), 100));
+        assert!(!bullet(Some(1), Some(0), Some(3), Some(2), Some(100), 100));
+        assert!(!bullet(Some(1), Some(8), Some(3), Some(3), Some(100), 100));
+        assert!(!bullet(Some(2), Some(8), Some(3), Some(2), Some(100), 100));
+        assert!(!bullet(Some(1), Some(8), Some(3), Some(2), Some(100), 102));
+        assert!(!bullet(Some(1), Some(8), Some(3), None, Some(100), 100));
+    }
+}
