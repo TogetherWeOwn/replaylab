@@ -66,7 +66,7 @@ The worker checks both client switches before and after each measurement and res
 
 ## Check transparent Specimen glass
 
-On clients 6961 (Steam 27669078) and 6962 (Steam 27671643), a Neutral Specimen can have a bright glass rim above the body that writes depth. A capture with a qualifying patch on that exact model uses version 6 or the extended public schedule in versions 7 and 8. Keep each `glass-<entity>.rgba` beside `visibility.json`. It contains the original color rectangle in draw order, padded on all sides by one pixel at training size 320 and clipped to the native frame. The first rectangle comes from the unmarked image.
+On clients 6961, 6962, and 6965, a Neutral Specimen can have a bright glass rim above the body that writes depth. A capture with a qualifying patch on that exact model uses version 6 or the extended public schedule in versions 7 and 8. Keep each `glass-<entity>.rgba` beside `visibility.json`. It contains the original color rectangle in draw order, padded on all sides by one pixel at training size 320 and clipped to the native frame. The first rectangle comes from the unmarked image.
 
 ReplayLab records this extra evidence for the weak and normal Specimens. Earlier captures can contain only the weak variant's samples. If a normal sample appears, the review requires samples for every qualifying weak and normal Specimen in the original order.
 
