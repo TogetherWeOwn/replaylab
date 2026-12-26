@@ -184,6 +184,10 @@ On Linux, `python3 studio/check_batch.py annotator/target/debug/replaylab-annota
 
 Run from the Studio directory with the matching replaylab.exe and replaylab-annotate.exe beside it. Use a fresh folder for each new case. The native GUI launcher is `.\rust-studio.cmd`. These commands use existing local matches only. The Linux synthetic tests exercise the same CLI arguments. Windows rendering remains a separate check.
 
+Run `.\check-workers.ps1` before opening a replay. It sends the inline selections and the complete catalog to both Windows commands in an empty Steam folder. The check expects valid options to reach the missing game message and invalid options to fail earlier. It never starts a capture.
+
+For a retained Deadhead view, run `.\check-workers.ps1 -DeadheadView 'D:\path\to\batch\view-000000'`. Studio reconstructs the rectangle from the depth files. The check also matches the result to the batch summary. The right and bottom edges are exclusive.
+
 ~~~powershell
 $work = 'D:\GameStudio\Datasets\EvidenceChecks'
 New-Item -ItemType Directory -Force $work | Out-Null
