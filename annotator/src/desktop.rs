@@ -1,0 +1,579 @@
+use crate::{batch, library::*, player::Player, studio};
+use anyhow::{Context as _, Result, ensure};
+use eframe::egui::{self, Color32, Context, RichText, Ui, vec2};
+use rfd::FileDialog;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+const MINT: Color32 = Color32::from_rgb(89, 225, 182);
+
+pub fn open(profile: Option<PathBuf>, dataset: Option<PathBuf>) -> Result<()> {
+    let mut app = Desktop::load(profile.as_deref())?;
+    if let Some(path) = dataset {
+        app.job = path;
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1220., 790.])
+            .with_min_inner_size([940., 620.]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "ReplayLab · Studio",
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            cc.egui_ctx.style_mut(|s| {
+                s.spacing.item_spacing = vec2(10., 8.);
+                s.spacing.button_padding = vec2(12., 7.);
+                s.visuals.selection.bg_fill = Color32::from_rgb(18, 96, 79);
+            });
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+enum Finished {
+    Plan,
+    Job(PathBuf),
+    Playback(Clip),
+    Status(String),
+}
+struct Desktop {
+    job: PathBuf,
+    profile: Value,
+    library: Vec<Recording>,
+    catalog: Vec<(String, String, bool)>,
+    selected: Vec<String>,
+    search: String,
+    message: String,
+    running: Option<JoinHandle<Result<Finished>>>,
+    generating: bool,
+    player: Player,
+    clip: Option<Clip>,
+}
+struct Clip {
+    _temp: tempfile::TempDir,
+    request: Player,
+    index: u32,
+    texture: Option<egui::TextureHandle>,
+    next: Instant,
+}
+
+impl Clip {
+    fn tick(&self) -> u32 {
+        self.request.tick + self.index * self.request.step
+    }
+    fn show(&mut self, ui: &mut Ui) -> Result<()> {
+        if self.play_due(ui.ctx()) {
+            self.advance();
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .button(if self.is_playing() { "Pause" } else { "Play" })
+                .clicked()
+            {
+                if self.is_playing() {
+                    self.stop()
+                } else {
+                    if self.index + 1 == self.request.frames {
+                        self.index = 0;
+                        self.texture = None
+                    }
+                    self.next = Instant::now();
+                }
+            }
+            if ui
+                .add(egui::Slider::new(&mut self.index, 0..=self.request.frames - 1).text("Frame"))
+                .changed()
+            {
+                self.texture = None;
+                self.stop();
+            }
+            ui.label(format!(
+                "Match {}   ·   Hero {}   ·   Tick {}",
+                self.request.mid,
+                self.request.hero,
+                self.tick()
+            ));
+        });
+        if self.texture.is_none() {
+            let image = self.request.output.join(format!("{}.png", self.tick()));
+            let receipt = read(&image.with_extension("json"))?;
+            ensure!(receipt["png"] == sha(&image)?, "Changed preview");
+            let rgba = image::open(image)?.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            self.texture = Some(ui.ctx().load_texture(
+                "playback",
+                egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        let tex = self.texture.as_ref().unwrap();
+        ui.add(
+            egui::Image::from_texture(tex)
+                .fit_to_exact_size(vec2(ui.available_width(), ui.available_width() * 9. / 16.)),
+        );
+        Ok(())
+    }
+    fn is_playing(&self) -> bool {
+        self.next.saturating_duration_since(Instant::now()) < Duration::from_secs(3600)
+    }
+    fn stop(&mut self) {
+        self.next = Instant::now() + Duration::from_secs(86400)
+    }
+    fn play_due(&self, ctx: &Context) -> bool {
+        if !self.is_playing() {
+            return false;
+        }
+        let remaining = self.next.saturating_duration_since(Instant::now());
+        ctx.request_repaint_after(remaining);
+        remaining.is_zero()
+    }
+    fn advance(&mut self) {
+        if self.index + 1 >= self.request.frames {
+            self.stop();
+            return;
+        }
+        self.index += 1;
+        self.texture = None;
+        self.next = Instant::now() + Duration::from_secs_f64(self.request.step as f64 / 64.);
+    }
+}
+
+impl Desktop {
+    fn load(profile: Option<&Path>) -> Result<Self> {
+        let mut p = studio::defaults(&[]);
+        if let Some(path) = profile {
+            p.as_object_mut()
+                .unwrap()
+                .extend(read(path)?.as_object().context("Expected profile")?.clone())
+        }
+        let names: Vec<String> = serde_json::from_value(p["classes"].clone())?;
+        let keys = batch::selection(&names)?;
+        let root = home()?;
+        let (library, message) = match local(&root) {
+            Ok(items) => (
+                items,
+                "Select local recordings or open an existing job.".into(),
+            ),
+            Err(e) => (vec![], format!("{e:#}")),
+        };
+        let mid = p["matches"][0].as_u64().unwrap_or_default() as u32;
+        let hero = library
+            .iter()
+            .find(|r| r.match_id == mid)
+            .and_then(|r| r.hero_ids.first())
+            .copied()
+            .unwrap_or(1);
+        Ok(Self {
+            job: PathBuf::new(),
+            profile: p,
+            library,
+            catalog: studio::entities()?,
+            selected: keys.requested,
+            search: String::new(),
+            message,
+            running: None,
+            generating: false,
+            clip: None,
+            player: Player {
+                mid,
+                tick: 1920,
+                hero,
+                output: PathBuf::new(),
+                build: "installed".into(),
+                frames: 8,
+                step: 16,
+                hidden: false,
+                width: 640,
+            },
+        })
+    }
+    fn config(&self) -> Result<Value> {
+        let mut p = self.profile.clone();
+        let original: Vec<String> = serde_json::from_value(p["classes"].clone())?;
+        if batch::selection(&original)?.requested != self.selected {
+            p["classes"] = json!(self.selected);
+        }
+        ensure!(!self.selected.is_empty(), "Choose at least one class");
+        Ok(p)
+    }
+    fn launch(&mut self, ctx: &Context, task: impl FnOnce() -> Result<Finished> + Send + 'static) {
+        let ctx = ctx.clone();
+        self.message = "Working…".into();
+        self.running = Some(std::thread::spawn(move || {
+            let result = task();
+            ctx.request_repaint();
+            result
+        }));
+    }
+    fn poll(&mut self, ctx: &Context) {
+        let Some(task) = &self.running else { return };
+        if !task.is_finished() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+            return;
+        }
+        self.generating = false;
+        self.message = match self.running.take().unwrap().join() {
+            Ok(Ok(Finished::Job(path))) => format!("Ready to review  ·  {}", path.display()),
+            Ok(Ok(Finished::Plan)) => {
+                "Camera planning complete. See the command output for counts.".into()
+            }
+            Ok(Ok(Finished::Playback(mut clip))) => {
+                clip.stop();
+                self.clip = Some(clip);
+                "Playback ready".into()
+            }
+            Ok(Ok(Finished::Status(message))) => message,
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(_) => "Worker stopped unexpectedly".into(),
+        };
+    }
+    fn start(&mut self, ctx: &Context, generate: bool) -> Result<()> {
+        let job = generate.then(|| self.job.clone());
+        ensure!(
+            !generate || !self.job.as_os_str().is_empty(),
+            "Choose a job folder"
+        );
+        let p = self.config()?;
+        self.generating = generate;
+        self.launch(ctx, move || {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("profile.json");
+            save(&path, &p)?;
+            let result = batch::execute(&path, job.as_deref(), true)?;
+            Ok(if generate {
+                Finished::Job(result)
+            } else {
+                Finished::Plan
+            })
+        });
+        Ok(())
+    }
+    fn sources(&mut self, ui: &mut Ui) -> Result<()> {
+        ui.heading("Recordings");
+        if ui.button("Refresh library").clicked() {
+            self.library = local(&home()?)?;
+        }
+        if self.library.is_empty() {
+            ui.label("No local recordings. Import a verified .dem file with the Rust CLI.");
+        }
+        let mut matches: Vec<u32> = serde_json::from_value(self.profile["matches"].clone())?;
+        let mut val: Vec<u32> = serde_json::from_value(self.profile["validation"].clone())?;
+        let mut test: Vec<u32> = serde_json::from_value(self.profile["test"].clone())?;
+        egui::ScrollArea::vertical()
+            .id_salt("records")
+            .max_height(ui.available_height() * 0.55)
+            .show(ui, |ui| {
+                for r in &self.library {
+                    let id = r.match_id;
+                    let mut active = matches.contains(&id);
+                    if ui
+                        .checkbox(&mut active, format!("{id}  ·  client {}", r.client))
+                        .changed()
+                    {
+                        if active {
+                            matches.push(id);
+                            self.player.mid = id;
+                            self.player.hero = r.hero_ids.first().copied().unwrap_or(1);
+                        } else {
+                            matches.retain(|v| *v != id);
+                            val.retain(|v| *v != id);
+                            test.retain(|v| *v != id);
+                        }
+                    }
+                    if active {
+                        ui.horizontal(|ui| {
+                            let mut split = if val.contains(&id) {
+                                1
+                            } else if test.contains(&id) {
+                                2
+                            } else {
+                                0
+                            };
+                            for (i, key) in ["Train", "Val", "Test"].iter().enumerate() {
+                                if ui.selectable_value(&mut split, i, *key).changed() {
+                                    val.retain(|v| *v != id);
+                                    test.retain(|v| *v != id);
+                                    if i == 1 {
+                                        val.push(id)
+                                    } else if i == 2 {
+                                        test.push(id)
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        self.profile["matches"] = json!(matches);
+        self.profile["validation"] = json!(val);
+        self.profile["test"] = json!(test);
+        ui.separator();
+        ui.heading("Capture");
+        let mut build = self.profile["build"]
+            .as_str()
+            .context("Missing build")?
+            .to_owned();
+        ui.label("Installed or saved build ID");
+        ui.text_edit_singleline(&mut build);
+        self.profile["build"] = json!(build);
+        for (field, title) in [
+            ("start", "First tick"),
+            ("stop", "Stop before"),
+            ("max_views", "Views per match"),
+            ("min_gap", "Min gap"),
+        ] {
+            let mut n = self.profile[field]
+                .as_u64()
+                .context("Invalid tick or limit")?;
+            ui.horizontal(|ui| {
+                ui.label(title);
+                ui.add(egui::DragValue::new(&mut n).range(0..=u32::MAX as u64));
+            });
+            self.profile[field] = json!(n);
+        }
+        ui.horizontal(|ui| {
+            for n in [320, 640, 1280] {
+                ui.selectable_value(&mut self.profile["size"], json!(n), n.to_string());
+            }
+        });
+        Ok(())
+    }
+    fn classes(&mut self, ui: &mut Ui) {
+        ui.heading(format!("Entities  ·  {}", self.selected.len()));
+        ui.horizontal(|ui| {
+            if ui.button("All").clicked() {
+                self.selected = self.catalog.iter().map(|r| r.0.clone()).collect();
+            }
+            if ui.button("Auto").clicked() {
+                self.selected = self
+                    .catalog
+                    .iter()
+                    .filter(|r| r.2)
+                    .map(|r| r.0.clone())
+                    .collect();
+            }
+            if ui.button("None").clicked() {
+                self.selected.clear();
+            }
+        });
+        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Find entity"));
+        let query = self.search.to_lowercase();
+        egui::ScrollArea::vertical()
+            .id_salt("catalog")
+            .show(ui, |ui| {
+                for (key, name, auto) in &self.catalog {
+                    if !key.contains(&query) && !name.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    let mut selected = self.selected.contains(key);
+                    let label = if *auto {
+                        name.clone()
+                    } else {
+                        format!("{name}  ·  review")
+                    };
+                    if ui
+                        .checkbox(&mut selected, label)
+                        .on_hover_text(key)
+                        .changed()
+                    {
+                        if selected {
+                            self.selected.push(key.clone())
+                        } else {
+                            self.selected.retain(|s| s != key)
+                        }
+                    }
+                }
+            });
+    }
+    fn playback(&mut self, ui: &mut Ui) -> Result<()> {
+        let ctx = ui.ctx().clone();
+        ui.heading("Hero playback");
+        let player = &mut self.player;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Match");
+            ui.add(egui::DragValue::new(&mut player.mid));
+            ui.label("Hero");
+            ui.add(egui::DragValue::new(&mut player.hero));
+            ui.label("Tick");
+            ui.add(egui::DragValue::new(&mut player.tick).range(9..=u32::MAX));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Frames");
+            ui.add(egui::DragValue::new(&mut player.frames).range(1..=150));
+            ui.label("Step");
+            ui.add(egui::DragValue::new(&mut player.step).range(1..=128));
+            ui.checkbox(&mut player.hidden, "Hide hero");
+            ui.selectable_value(&mut player.width, 640, "640");
+            ui.selectable_value(&mut player.width, 1280, "1280");
+        });
+        if ui.button("Render clip").clicked() {
+            let mut request = self.player.clone();
+            request.build = self.profile["build"]
+                .as_str()
+                .context("Invalid build")?
+                .into();
+            self.launch(&ctx, move || {
+                let tmp = tempfile::tempdir()?;
+                request.output = tmp.path().join("frames");
+                request.render()?;
+                Ok(Finished::Playback(Clip {
+                    _temp: tmp,
+                    request,
+                    index: 0,
+                    texture: None,
+                    next: Instant::now(),
+                }))
+            });
+        }
+        if let Some(clip) = &mut self.clip {
+            clip.show(ui)?;
+            if ui.button("Save clean frame and receipt").clicked()
+                && let Some(path) = FileDialog::new().pick_folder()
+            {
+                let t = clip.tick();
+                for ext in ["png", "json"] {
+                    ensure!(
+                        !path.join(format!("{t}.{ext}")).exists(),
+                        "Choose an unused frame name"
+                    )
+                }
+                for ext in ["png", "json"] {
+                    let name = format!("{t}.{ext}");
+                    fs::copy(clip.request.output.join(&name), path.join(&name))?;
+                }
+                self.message = format!("Saved tick {t}");
+            }
+        }
+        Ok(())
+    }
+    fn workspace(&mut self, ui: &mut Ui) -> Result<()> {
+        let ctx = ui.ctx().clone();
+        ui.horizontal_wrapped(|ui| -> Result<()> {
+            if ui.button("Open profile").clicked()
+                && let Some(path) = FileDialog::new()
+                    .add_filter("Profile", &["json"])
+                    .pick_file()
+            {
+                *self = Self::load(Some(&path))?;
+            }
+            if ui.button("Save profile").clicked()
+                && let Some(path) = FileDialog::new().set_file_name("profile.json").save_file()
+            {
+                save(&path, &self.config()?)?;
+            }
+            if ui.button("Job folder").clicked()
+                && let Some(path) = FileDialog::new().pick_folder()
+            {
+                let file = path.join("job.json");
+                if file.exists() {
+                    *self = Self::load(Some(&file))?;
+                }
+                self.job = path;
+            }
+            Ok(())
+        })
+        .inner?;
+        ui.label(if self.job.as_os_str().is_empty() {
+            "Choose an empty job folder or reopen an existing job.".into()
+        } else {
+            self.job.display().to_string()
+        });
+        ui.horizontal_wrapped(|ui| -> Result<()> {
+            if ui.button("Plan").clicked() {
+                self.start(&ctx, false)?;
+            }
+            if ui
+                .button(RichText::new("Generate / resume").color(MINT))
+                .clicked()
+            {
+                self.start(&ctx, true)?;
+            }
+            if ui.button("Annotate").clicked() {
+                let mut cmd = Command::new(std::env::current_exe()?);
+                if !self.job.as_os_str().is_empty() {
+                    cmd.arg(&self.job);
+                }
+                cmd.spawn()?;
+            }
+            if ui.button("Verify").clicked() {
+                ensure!(!self.job.as_os_str().is_empty(), "Choose a job");
+                let dir = crate::data::dataset(&self.job);
+                self.launch(&ctx, move || {
+                    let report = crate::dataset::verify(&dir, false)?;
+                    Ok(Finished::Status(format!(
+                        "Verified images {}  ·  boxes {}",
+                        report["images"], report["boxes"]
+                    )))
+                });
+            }
+            Ok(())
+        })
+        .inner?;
+        ui.separator();
+        self.playback(ui)
+    }
+    fn draw(&mut self, ctx: &Context) {
+        self.poll(ctx);
+        egui::TopBottomPanel::top("brand").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("ReplayLab");
+                ui.colored_label(MINT, "STUDIO");
+                ui.separator();
+                ui.label("Offline replay library");
+            });
+        });
+        egui::TopBottomPanel::bottom("activity").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if self.running.is_some() {
+                    ui.spinner();
+                }
+                if self.generating && ui.button("Pause after batch").clicked() {
+                    self.message = match fs::write(self.job.join("pause.request"), b"pause") {
+                        Ok(()) => "Pause requested".into(),
+                        Err(e) => e.to_string(),
+                    };
+                }
+                ui.label(&self.message);
+            });
+        });
+        let enabled = self.running.is_none();
+        egui::SidePanel::left("library")
+            .default_width(243.)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    if let Err(e) = self.sources(ui) {
+                        self.message = e.to_string()
+                    }
+                });
+            });
+        egui::SidePanel::right("entities")
+            .default_width(290.)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(enabled, |ui| self.classes(ui));
+            });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if let Err(e) = self.workspace(ui) {
+                        self.message = format!("{e:#}")
+                    }
+                });
+            });
+        });
+    }
+}
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.draw(ctx)
+    }
+}
