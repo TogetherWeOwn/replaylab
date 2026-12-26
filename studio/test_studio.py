@@ -426,6 +426,12 @@ class TestStudio(unittest.TestCase):
                     )
                     review = dest / "for-review"
                     self.assertEqual(lib.read(review / "review-classes.json"), [key])
+                    with patch.object(ds, "LIB", root / "library"):
+                        replay = ds.LIB / "17" / "17.dem"
+                        replay.parent.mkdir(parents=True)
+                        replay.write_bytes(b"wrong replay")
+                        with self.assertRaisesRegex(ValueError, "Local replay changed"):
+                            ds.generate(job, dest)
                     manifest = review / "events.json"
                     rows = lib.read(manifest)
                     for field, value in [

@@ -704,12 +704,16 @@ class ReviewIndex:
         return json.loads(raw)
 
 
-def verify_event(job, out, row, path):
+def verify_event(job, out, row, path, recordings):
     config = check(read(job / "job.json"))
     work = job / "work"
     inputs = read(work / "inputs.json")
     mid, key = row["match"], row["class"]
     digest = inputs["recordings"][str(mid)]
+    demo = LIB / str(mid) / f"{mid}.dem"
+    if mid not in recordings and demo.is_file():
+        recordings[mid] = sha(demo)
+    require(recordings.get(mid, digest) == digest, "Local replay changed")
     selected_keys = read(out / "review-classes.json")
     receipt = read(path.with_suffix(".json"))
     request = receipt["requested"]
@@ -831,6 +835,7 @@ def verify(out, index=None, *, job_root=None):
                 index.add(r, offset, line)
             offset += len(line)
     if "proposals" in report:
+        recordings = {}
         rows = read(out / "events.json")
         require(len(rows) == report["proposals"], "Missing proposals")
         for row in rows:
@@ -850,7 +855,7 @@ def verify(out, index=None, *, job_root=None):
                 and sha(path.with_suffix(".json")) == row["receipt"],
                 "Changed event pair",
             )
-            verify_event(job_root or out.parent, out, row, path)
+            verify_event(job_root or out.parent, out, row, path, recordings)
             ids.add(row["id"])
     for kind in ("labels", "images"):
         require(
