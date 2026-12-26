@@ -2,11 +2,26 @@
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 import dataset
 import library as lib
+
+
+def previews(folder):
+    helper = lib.HERE.parent / "replaylab-previews.exe"
+    lib.require(
+        helper.is_file(),
+        f"Missing {helper}. Install the preview helper or use --no-previews.",
+    )
+    result = subprocess.run([helper, folder])
+    lib.require(
+        result.returncode == 0,
+        f'Preview export failed. Retry with previews "{folder}".',
+    )
+    print("Previews", folder / "previews")
 
 
 def main():
@@ -34,6 +49,9 @@ def main():
         p.add_argument("profile", type=Path)
         if action == "run":
             p.add_argument("output", type=Path)
+            p.add_argument(
+                "--no-previews", action="store_true", help="Skip marked PNG copies"
+            )
     p = sub.add_parser("collect", help="Fetch the next compatible public matches")
     p.add_argument("count", type=int)
     p.add_argument("--budget-gib", type=int, default=48)
@@ -42,6 +60,11 @@ def main():
     p.add_argument("source", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("names", nargs="+")
+    p.add_argument("--no-previews", action="store_true", help="Skip marked PNG copies")
+    p = sub.add_parser(
+        "previews", aliases=["preview"], help="Draw saved YOLO boxes on separate PNGs"
+    )
+    p.add_argument("dataset", type=Path, help="Job folder or dataset folder")
     p = sub.add_parser("verify")
     p.add_argument("dataset", type=Path)
     args = parser.parse_args()
@@ -125,11 +148,22 @@ def main():
     else:
         if action == "filter":
             report = dataset.refilter(args.source, args.output, args.names)
+            folder = args.output.resolve()
         elif action == "verify":
             report = dataset.verify(args.dataset)
+        elif action in ("previews", "preview"):
+            folder = args.dataset.resolve()
+            if not (folder / "data.yaml").exists() and (folder / "dataset").is_dir():
+                folder = folder / "dataset"
+            dataset.verify(folder)
+            previews(folder)
+            return
         else:
             report = dataset.generate(lib.read(args.profile), args.output)
-            print(args.output.resolve() / "dataset/data.yaml")
+            folder = args.output.resolve() / "dataset"
+            print(folder / "data.yaml")
+        if action in ("run", "filter") and not args.no_previews:
+            previews(folder)
         print(
             json.dumps({k: report[k] for k in ("images", "boxes", "skipped")}, indent=2)
         )
