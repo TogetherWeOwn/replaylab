@@ -44,7 +44,7 @@ SUMMONS = {
 }
 
 
-def actor_kind(name, label):
+def actor_kind(name, label, slot=None, serial=None):
     player = name == "C_CitadelPlayerPawn@@"
     require(player == (label == b"player"), "Changed player class")
     if player:
@@ -57,10 +57,13 @@ def actor_kind(name, label):
         canonical = name[0] + name[2:]
         require(canonical not in SUMMONS, "Changed summon class")
         return canonical[:-2]
-    require(
-        not name.startswith("CNPC_") and not label.startswith(b"npc_"),
-        "Unrecognized NPC class",
-    )
+    if name.startswith("CNPC_") or label.startswith(b"npc_"):
+        if " 0x" in name:
+            name = "unresolved"
+        require_view(
+            False,
+            f"Unrecognized NPC class #{slot} serial {serial} class={ascii(name)[:72]} label={ascii(label)[:84]}",
+        )
     return None
 
 
@@ -90,7 +93,7 @@ def cast(p, public_camera=None):
         if not (members >> i) & 1:
             continue
         obj, serial, label = entity(p, i)
-        kind = actor_kind(class_id(p.runtime.modules, obj), label)
+        kind = actor_kind(class_id(p.runtime.modules, obj), label, i, serial)
         if kind is None:
             continue
         player = kind == "CCitadelPlayerPawn"

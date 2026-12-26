@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from engine_host import F, I, P, S, require, rs
 
 from client_demo import WARMUP, World
-from client_plan import FollowShot, Shot
+from client_plan import EventSubject, FollowShot, Shot
 from client_start import B, integer, invoke, ptr, shown
 from client_view import (
     D,
@@ -288,6 +288,22 @@ class HeldView:
     identity: str
 
 
+def subjects_at(p, subjects, hidden=(), *, final=False):
+    records = []
+    # In a free event view the hero initializes the spectator, not the measurement.
+    event_view = any(isinstance(s, EventSubject) for s in subjects)
+    for subject in subjects:
+        if (
+            isinstance(subject, EventSubject)
+            and not final
+            and p.relative < subject.tick
+        ):
+            continue
+        measuring = any(a.entity == subject.entity for a in hidden)
+        records.append(actor(p, subject, ready=not (event_view or measuring))[1])
+    return records
+
+
 def capture(
     world: World,
     shot: Shot | FollowShot,
@@ -385,11 +401,7 @@ def capture(
 
     def require_view():
         view = camera_at(world, observer, shot if follow else shot.pose)
-        for subject in subjects:
-            measuring = probes and any(
-                a.entity == subject.entity for a in probes.hidden
-            )
-            actor(p, subject, ready=not measuring)
+        subjects_at(p, subjects, probes.hidden if probes else ())
         return view
 
     def pre_output(step):
@@ -521,7 +533,7 @@ def capture(
                     data = read_buffer(rt)
                 if (not probes and step == WARMUP) or (probes and probes.sampled(step)):
                     state.update(frame_identities(p))
-                    state["subjects"] = [actor(p, sub)[1] for sub in subjects]
+                    state["subjects"] = subjects_at(p, subjects, final=True)
                     if probes:
                         rgba = read_buffer(rt) if probes.primary else data
                         probes.measure(p, step, state, rgba)

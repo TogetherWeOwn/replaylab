@@ -1,4 +1,4 @@
-use crate::{data, library::*, platform, preview};
+use crate::{data, library::*, preview};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -268,7 +268,7 @@ impl<'a> Export<'a> {
         let splits = self.images.keys().map(String::as_str).collect();
         fs::write(
             self.root.join("data.yaml"),
-            platform::source_yaml(&self.keys, &splits),
+            data::source_yaml(&self.keys, &splits),
         )?;
         let mut report = json!({"source":source,"mode":"automatic_free_camera","size":self.size,"images":self.images,"boxes":self.boxes,"skipped":self.skipped,"reviewed_by_person":false});
         if let Some(keys) = review {
@@ -355,7 +355,7 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
         report["images"] == json!(counts)
             && report["boxes"] == json!(totals)
             && fs::read_to_string(root.join("data.yaml"))?.replace("\r\n", "\n")
-                == platform::source_yaml(&keys, &splits),
+                == data::source_yaml(&keys, &splits),
         "Inconsistent dataset report"
     );
     for name in ["images", "labels"] {

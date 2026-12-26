@@ -39,6 +39,13 @@ class Subject:
 
 
 @dataclass(frozen=True)
+class EventSubject(Subject):
+    identity: str
+    tick: int
+    engine_tick: int
+
+
+@dataclass(frozen=True)
 class Shot:
     match: int | None
     view: int | None
@@ -133,7 +140,8 @@ def shot_for(
     plan: Path, index: int, game: Path, demo: Path, rewrite: Path | None = None
 ):
     events = plan / "event-plan.json"
-    if events.is_file():
+    is_event = events.is_file()
+    if is_event:
         source = read_document(events)
         require(
             source["status"] == "studio_event_review"
@@ -216,6 +224,10 @@ def shot_for(
 
     hero = subject(row["hero"])
     unit = subject(row["unit"])
+    if is_event:
+        unit = EventSubject(
+            unit.entity, unit.serial, unit.origin, row["identity"], tick, net
+        )
     require(hero.entity != unit.entity, "Hero and unit share an identity")
     version = source["source"]
     require(
