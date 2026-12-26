@@ -165,6 +165,14 @@ impl CaptureJob {
         }
         Ok(())
     }
+    fn output_parent<'a>(&self, out: &'a Path) -> Result<&'a Path> {
+        let req = &self.request;
+        if self.local.is_some() {
+            super::practice::destination(out, &[&req.game, &req.plan])
+        } else {
+            super::practice::destination(out, &[&req.game])
+        }
+    }
     pub fn run(&self) -> Result<()> {
         self.validate()?;
         super::boundary::closed()?;
@@ -182,11 +190,7 @@ impl CaptureJob {
             )?,
         };
         let out = std::path::absolute(&self.output)?;
-        let parent = if local.is_some() {
-            super::practice::destination(&out, &[&req.game, &req.plan])?
-        } else {
-            super::practice::destination(&out, &[&req.game])?
-        };
+        let parent = self.output_parent(&out)?;
         fs::create_dir_all(parent)?;
         let scratch = tempfile::Builder::new()
             .prefix("replay-")
@@ -283,10 +287,7 @@ impl CaptureJob {
                 }
             }
         }
-        ensure!(
-            !out.try_exists()? && !out.is_symlink(),
-            "Output already exists"
-        );
+        job.output_parent(&out)?;
         fs::rename(root, out)?;
         Ok(())
     }
@@ -325,6 +326,19 @@ impl CaptureJob {
         ensure!(
             png.dimensions() == (width, height) && row["rgba_sha256"] == digest(&png),
             "Image does not match the recorded pixels"
+        );
+        let entities = frame["entities"].as_u64().context("Missing entity count")?;
+        ensure!(
+            (2..=16384).contains(&entities)
+                && frame["identity_sha256"]
+                    .as_str()
+                    .is_some_and(crate::client_receipt::valid_hash)
+                && crate::client_receipt::recorded_world(
+                    &row["index"]["groups"],
+                    shot.match_id,
+                    shot.build
+                ),
+            "Invalid recorded entities or world groups"
         );
         confirm_pose(&vector(&frame["camera"])?, &shot.pose)?;
         ensure!(
@@ -380,12 +394,54 @@ impl CaptureJob {
                 );
             }
             ensure!(
-                proof.actors.iter().filter(|a| a.hero.is_some()).count() == 12
+                (12..=1024).contains(&proof.actors.len())
+                    && proof.actors.len() as u64 <= entities
+                    && proof
+                        .actors
+                        .windows(2)
+                        .all(|pair| pair[0].entity < pair[1].entity)
+                    && proof
+                        .actors
+                        .iter()
+                        .all(|actor| (1..16384).contains(&actor.entity) && actor.serial < 131072)
+                    && proof.actors.iter().filter(|a| a.hero.is_some()).count() == 12
                     && proof.actors.iter().all(|a| a.drawable
                         || a.model.is_none()
                         || (public && rear(a, &shot.pose))),
                 "Invalid actor inventory"
             );
+            for (shown, requested) in subjects.iter().zip([&shot.hero, &shot.unit]) {
+                let orb = requested.event.as_ref().is_some_and(|event| {
+                    matches!(event.identity.as_str(), "orb_window" | "orb_closed")
+                });
+                if orb {
+                    ensure!(
+                        !proof.actors.iter().any(|a| a.entity == requested.entity)
+                            && matches!(
+                                shown["event_class"].as_str(),
+                                Some("CItemXP@@" | "C_ItemXP@@")
+                            ),
+                        "Orb identity overlaps a measured actor"
+                    );
+                    continue;
+                }
+                let actor = proof
+                    .actors
+                    .iter()
+                    .find(|a| a.entity == requested.entity)
+                    .context("Missing measured subject")?;
+                ensure!(
+                    actor.serial == requested.serial
+                        && actor.origin.map(f64::from) == vector::<3>(&shown["scene_origin"])?
+                        && actor.hero.is_some() == (shown["type"] == "player")
+                        && if requested.event.is_some() {
+                            actor.kind == "CNecro_HauntingSkullEntity"
+                        } else {
+                            actor.drawable
+                        },
+                    "Measured subject identity or position changed"
+                );
+            }
             let actors: Vec<_> = proof.actors.iter().filter(|a| a.drawable).collect();
             let ids: Vec<_> = actors.iter().map(|a| a.entity).collect();
             let expected = selection.map(|s| {
@@ -606,6 +662,23 @@ mod tests {
             local: None,
         }
     }
+
+    #[test]
+    fn refuse_game_output_before_creating_a_parent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut job = request();
+        job.request.game = dir.path().join("game");
+        fs::create_dir(&job.request.game)?;
+        assert!(job.output_parent(&dir.path().join("safe/result")).is_ok());
+        assert!(
+            job.output_parent(&job.request.game.join("nested/result"))
+                .is_err()
+        );
+        assert!(!job.request.game.join("nested").exists());
+        Ok(())
+    }
+
+    include!("capture_checks.rs");
 
     #[test]
     fn selected_actors_require_measured_captures() -> Result<()> {
