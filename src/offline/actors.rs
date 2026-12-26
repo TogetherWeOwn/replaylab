@@ -5,27 +5,26 @@ use super::{
     player::Player,
     view::{Entity, Held, require_view},
 };
-use crate::client_receipt::Actor;
+use crate::{
+    client_receipt::Actor,
+    render_filter::{self, Filter, Hits, Item},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Debug)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
     pub classes: Vec<String>,
     pub units: BTreeMap<u32, Vec<u8>>,
+    #[serde(skip)]
+    pub states: BTreeMap<u32, Hits>,
 }
 impl Selection {
     pub fn check(&self) -> Result<()> {
-        ensure!(
-            !self.classes.is_empty()
-                && self.classes.iter().all(|n| !n.is_empty()
-                    && n.len() <= 96
-                    && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-                && self.classes.iter().collect::<BTreeSet<_>>().len() == self.classes.len(),
-            "Invalid render keys"
-        );
+        ensure!(!self.classes.is_empty(), "Choose classes to render");
+        render_filter::check_render_keys(&self.classes)?;
         ensure!(
             self.units
                 .values()
@@ -34,19 +33,75 @@ impl Selection {
         );
         Ok(())
     }
-    pub fn includes(&self, actor: &Actor) -> bool {
-        if let Some(hero) = actor.hero {
-            return self.classes.contains(&format!("hero_{hero}"));
-        }
-        if actor.kind == "CNecro_HauntingSkullEntity" {
-            return self.classes.iter().any(|k| k == "deadhead");
-        }
-        actor
-            .token
-            .and_then(|k| self.units.get(&k))
-            .is_some_and(|teams| teams.contains(&actor.team))
+    pub fn resolve(&mut self, path: &std::path::Path, shots: &[super::Shot]) -> Result<()> {
+        self.states = render_filter::snapshots(
+            path,
+            &self.classes,
+            shots.iter().flat_map(|s| s.tick.saturating_sub(2)..=s.tick),
+        )?;
+        Ok(())
+    }
+    pub fn hits(&self, tick: u32) -> &Hits {
+        static EMPTY: Hits = Hits::new();
+        self.states.get(&tick).unwrap_or(&EMPTY)
+    }
+    pub fn filter(&self) -> Filter<'_> {
+        Filter::new(&self.classes, &self.units)
     }
 }
+pub(super) fn observe_items(
+    p: &Player,
+    filter: &Filter<'_>,
+    hits: &Hits,
+    binding: &Component,
+) -> Result<Vec<Item>> {
+    let mut list = Vec::new();
+    for entity in p.members()?.indices() {
+        let x = p.entity(entity)?;
+        let name = p.rt.class_id(x.obj)?;
+        let code = name.trim_end_matches("@@");
+        let kind = if let Some(rest) = code.strip_prefix("C_") {
+            format!("C{rest}")
+        } else {
+            code.to_owned()
+        };
+        if !crate::render_filter::item_kind(&kind) {
+            continue;
+        }
+        let rc = ptr(x.obj + 0x338);
+        require_view(
+            rc != 0 && ptr(rc) == binding.render_type && ptr(rc + 8) == x.obj,
+            format!("Unverified {kind} render component #{entity}"),
+        )?;
+        let mut item = Item {
+            entity,
+            serial: x.serial,
+            kind,
+            team: byte(x.obj + 0x3ef),
+            drawable: flag(rc + 0x58),
+            excluded: false,
+        };
+        item.excluded = item.drawable && !filter.item(&item, hits);
+        require_view(
+            !item.excluded || flag(rc + 0xa8),
+            format!("Unsettled item #{entity}"),
+        )?;
+        list.push(item);
+    }
+    Ok(list)
+}
+pub(super) fn show_items(
+    p: &Player,
+    items: &[Item],
+    binding: &Component,
+    visible: bool,
+) -> Result<()> {
+    for item in items.iter().filter(|x| x.excluded) {
+        show_member(p, item.entity, item.serial, binding, visible)?;
+    }
+    Ok(())
+}
+
 const SUMMONS: [(&str, &[u8]); 2] = [
     ("CNPC_FamiliarHelper@@", b"npc_familiar_helper"),
     ("CNPC_NurseLeech@@", b"npc_nurse_leech"),

@@ -203,7 +203,10 @@ impl CaptureJob {
             output: out.clone(),
             ..self.clone()
         };
-        let selection = job.selection()?;
+        let mut selection = job.selection()?;
+        if let Some(selected) = &mut selection {
+            selected.resolve(&job.request.demo, &shots)?;
+        }
         run_isolated(
             scratch.path(),
             "render-frame-worker",
@@ -386,9 +389,10 @@ impl CaptureJob {
             let actors: Vec<_> = proof.actors.iter().filter(|a| a.drawable).collect();
             let ids: Vec<_> = actors.iter().map(|a| a.entity).collect();
             let expected = selection.map(|s| {
+                let filter = s.filter();
                 actors
                     .iter()
-                    .filter(|a| !s.includes(a))
+                    .filter(|a| !filter.actor(a, s.hits(shot.tick)))
                     .map(|a| a.entity)
                     .collect::<Vec<_>>()
             });
@@ -397,6 +401,13 @@ impl CaptureJob {
                     && proof.selection.as_ref().map(|r| &r.excluded) == expected.as_ref(),
                 "Changed actor selection"
             );
+            if let (Some(proof), Some(selected)) = (&proof.selection, selection) {
+                ensure!(
+                    &proof.states == selected.hits(shot.tick),
+                    "Recorded state selection changed"
+                );
+                proof.check_items(&selected.filter(), &ids)?;
+            }
             let mut owners =
                 client_depth::restore(&folder.join("depth"), &proof.passes, &ids, width, height)?;
             crate::client_glass::restore(folder, &proof, &png, &mut owners)?;
@@ -450,7 +461,10 @@ impl CaptureJob {
         let first = &shots[0];
         let width = self.width;
         let height = width * 9 / 16;
-        let selection = self.selection()?;
+        let mut selection = self.selection()?;
+        if let Some(selected) = &mut selection {
+            selected.resolve(&path, &shots)?;
+        }
         let pending = with_client(&req.game, width, false, |rt, endpoints| {
             ensure!(
                 first.build == rt.host.files.build && first.version == rt.host.files.version,
@@ -651,7 +665,11 @@ mod tests {
         save(&key, &json!({"classes": classes, "units":{}}))?;
         assert!(job.selection().is_err());
         let units = crate::npc::Catalog::current(&home)?.render_units(&classes);
-        let mut selection = Selection { classes, units };
+        let mut selection = Selection {
+            classes,
+            units,
+            states: Default::default(),
+        };
         job.verify(&folder, &shot, &installed, Some(&selection))?;
         selection.classes.push("hero_6".into());
         assert!(

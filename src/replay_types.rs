@@ -124,6 +124,13 @@ fn choices(types: &Types) -> Vec<Choice> {
             }
         }
     }
+    list.push(Choice {
+        key: "soul_expired".into(),
+        name: "Soul orb · after the shooting window".into(),
+        group: "Events".into(),
+        class: "CItemXP".into(),
+        state: Some(("launch_window".into(), 2)),
+    });
     list
 }
 pub fn catalog() -> &'static [Choice] {
