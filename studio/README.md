@@ -163,3 +163,11 @@ For a mixed profile, use `"classes": ["walker", "soul_ready", "deadhead"]`. For 
 Upload the ZIP in the Datasets section of Ultralytics Platform. Check the detection classes and image counts there before starting training. The root data.yaml references only clean images and their matching YOLO labels. The ZIP excludes previews, replay files, review notes and paths on your computer. ReplayLab itself does not upload data or start training.
 
 To build the Rust editor, run `cargo build --manifest-path annotator/Cargo.toml --release --locked` from the project root. Copy annotator/target/release/replaylab-annotate.exe beside replaylab.exe. The editor and ZIP writer run independently of Python.
+
+## Run the Rust library commands
+
+Build the editor with `cargo build --manifest-path annotator/Cargo.toml --release --locked` from the checkout root. Put the resulting replaylab-annotate.exe beside the studio directory in a separate test installation. Keep your previous executables with their jobs.
+
+From the studio directory, `.\rust.cmd` accepts `entities`, `local`, `init`, `inspect`, `builds`, `classes`, `save-build`, `import`, `annotate` and `platform` with the original arguments. The commands run inside the Rust editor. Build identification and import use replaylab.exe beside the editor. The original launchers remain available.
+
+Run `python studio/check_native.py annotator/target/release/replaylab-annotate.exe` from the checkout root for a synthetic comparison against the original CLI. The comparison uses Python only as a test driver.

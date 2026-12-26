@@ -6,12 +6,16 @@ mod events;
 mod transient;
 mod gui;
 mod platform;
+mod studio;
+mod library;
+mod archive;
 #[path = "../../src/preview.rs"]
 mod preview;
 
 fn main() -> Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "studio" => studio::run(rest),
         [] => gui::gui(None),
         [cmd] if cmd == "classes" => {
             for c in data::catalogue()? {
