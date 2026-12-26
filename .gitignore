@@ -55,6 +55,7 @@
 
 !/studio/
 !/studio/*.py
+!/studio/*.pyw
 !/studio/*.cmd
 !/studio/*.md
 !/studio/*.json

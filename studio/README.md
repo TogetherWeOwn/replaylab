@@ -2,6 +2,37 @@
 
 Use Windows, the matching ReplayLab build, Python 3.11 or later with Tk, Steam, and the stock game. Close Deadlock. Keep Steam available for the offline renderer. Run these commands in PowerShell from the studio folder beside replaylab.exe.
 
+## Open Studio
+
+Put replaylab.exe beside the studio and native_replay directories. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
+
+1. In **Replays**, select local recordings with Ctrl or Shift. **Browse public replays** lists recently completed matches. Select one or more and download them. For unavailable recordings try **collect** or import local .dem files. Check the client column and the build picker at the top.
+2. Select **Use in dataset**. The last of multiple selected matches defaults to validation. Adjust the training and holdout sets before starting. The class list controls every visible training label, including bystanders. Start with **None** to pick individual classes. Find class scrolls to the first match.
+3. **Plan cameras** reports attempts in Activity. **Generate / resume** captures, filters and verifies the dataset. A job folder belongs to a single profile. Choose a new folder for different options. **Pause after batch** finishes the current group of up to 32 cameras. Browse to that job to reload job.json and resume.
+4. **Review** shows exported images without the padding, the label rectangles and the entity IDs. **Check masks** compares each box with the renderer's saved visible pixels. The PNG files used for training remain clean.
+5. For a smaller class list in an existing dataset, select the classes and use **Filter export** with a new folder. The subset has its own class numbering. Keep the matching data.yaml with every dataset.
+
+When using one recording, leave both holdout fields empty. A training run that requires independent validation needs another match. When the game updates, use **Save build** before the old files are replaced if you still need them. Pick the saved build by number in the top bar.
+
+### Inspect a recorded scene
+
+Choose one downloaded match and **Open in player**. Select a hero, a tick and **Show frame**. Tick 9 is the earliest possible view. The camera needs the hero to be present. **Next active** finds a later eligible tick. The match timeline runs at 64 ticks per second. It can contain gaps.
+
+- Use **Play**, **Pause**, the timeline and the one-tick buttons. Step is the number of replay ticks per displayed frame. Playback waits for each uncached draw. It can run slower than real time. At 640 pixels, turn off **Boxes** for quicker navigation.
+- With the picture focused, Space controls playback and B toggles boxes. The client measures boxes by repeating the same frozen scene. The player remembers up to 150 recent views in memory. Turning boxes back on for an unmeasured frame requests a new draw with its own image and camera.
+- Use **Hide hero** to omit the followed character. The engine remeasures the remaining actors. Preview rectangles use visible depth and the selected classes. They do not certify every effect, alternate form or transparent object. Preview images never enter the training split.
+- Switch to **Free camera** after displaying a frame, or enter X, Y, Z, pitch and yaw. Click the scene, then drag or use the arrow keys to turn, WASD to move, E to rise and Q to descend. The wheel moves forward or backward. Eight ticks is a good starting interval. A short move can require a fresh seek when the engine returns the previous position.
+- **Save frame** saves the clean PNG and a JSON receipt. **Release player** frees the renderer. It also releases automatically on idle and before a dataset task. Keep the game closed.
+
+~~~powershell
+.\studio.cmd --view 160831926 76 37120 --hidden --width 1280
+.\studio.cmd --profile example.json
+.\studio.cmd --dataset D:\GameStudio\Datasets\First
+python player.py 160831735 23680 15 D:\GameStudio\Preview --frames 3 --boxes
+~~~
+
+The example view follows Graves. It needs that match in the local library. The center target is a Library Watcher. The three visible Bookmoths have separate boxes.
+
 ## Start with two recordings
 
 1. Check the game and library.

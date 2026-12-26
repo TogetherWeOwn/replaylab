@@ -295,6 +295,8 @@ def capture(
     endpoints,
     probes=None,
     held: HeldView | None = None,
+    *,
+    advance_free=False,
 ):
     p = world.player
     rt = p.runtime
@@ -308,12 +310,16 @@ def capture(
     local, session = p.local, world.session
     follow = isinstance(shot, FollowShot)
     subjects = (shot.hero,) if follow else (shot.hero, shot.unit)
-    continuing = follow and held is not None
+    require(
+        not advance_free or (held and probes and not follow),
+        "Invalid free camera continuation",
+    )
+    continuing = (follow or advance_free) and held is not None
     lead = shot.tick - p.relative if continuing else WARMUP
-    if follow:
+    if follow or advance_free:
         require(
             probes and 1 <= lead <= 128 and probes.lead == lead,
-            "Invalid follow interval",
+            "Invalid replay interval",
         )
     observer = held.observer if held else spectator(p, shot)
     offset = held.last_step if held else 0
@@ -410,6 +416,8 @@ def capture(
         "Unexpected render device",
     )
     first_draw = max(1, lead - 2) if follow else (WARMUP + 1 if held else WARMUP - 2)
+    pose_start = lead if advance_free else 0
+    first_draw += pose_start
     steps = probes.steps() if probes else range(WARMUP + 1)
     for step in steps:
         endpoints.check()
@@ -438,7 +446,7 @@ def capture(
             )
             if (not held or continuing) and step <= lead:
                 simulate(world, interval, dispatch, event_data)
-            elif held and not continuing and step in (4, 5):
+            elif held and not follow and step - pose_start in (4, 5):
                 simulate_frame(interval, dispatch, event_data)
             draw = step >= first_draw
             if draw:
@@ -458,7 +466,7 @@ def capture(
                 probes.begin(p, step)
             if step >= 3 or continuing:
                 pre_output(offset + step)
-            if step == 3 and not follow:
+            if step - pose_start == 3 and not follow:
                 free_camera(client_api, *observer, shot.pose)
             if draw:
                 require_view()
