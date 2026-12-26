@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -41,6 +42,14 @@ LIB = HOME / "library"
 STORE = HOME / "Studio"
 BUILDS = STORE / "builds"
 CLASSES = json.loads((HERE / "classes.json").read_bytes())
+REGIONAL_PACKAGES = tuple(
+    Path(f"citadel_{language}", filename)
+    for language in (
+        "brazilian czech french german indonesian italian koreana latam "
+        "polish russian schinese spanish thai turkish ukrainian"
+    ).split()
+    for filename in ("pak01_dir.vpk", "pak01_000.vpk")
+) + (Path("citadel_lv/maps/ui/hero_prefabs/drifter.vpk"),)
 
 
 def require(ok, message):
@@ -200,7 +209,26 @@ def builds():
     return versions, errors
 
 
+def regional_packages(game):
+    for rel in REGIONAL_PACKAGES:
+        path = game
+        for part in rel.parts:
+            path = path / part
+            try:
+                info = path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                break
+            if stat.S_ISLNK(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                break
+        else:
+            if stat.S_ISREG(info.st_mode):
+                yield rel
+
+
 def stock_files(game):
+    yield from regional_packages(game)
     for name in ("bin", "core", "citadel"):
         for f in sorted((game / name).rglob("*")):
             rel = f.relative_to(game)
