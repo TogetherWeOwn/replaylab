@@ -15,8 +15,17 @@ if ($PSBoundParameters.ContainsKey('DeadheadView')) {
     $row = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $view.FullName 'result.json') | ConvertFrom-Json
     $batch = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $view.Parent.FullName 'summary.json') | ConvertFrom-Json
     $summary = @($batch.views | Where-Object { $_.view -eq $row.view })
+    $planFile = Join-Path $view.Parent.FullName 'event-plan.json'
+    $plan = Get-Content -Raw -Encoding UTF8 -LiteralPath $planFile | ConvertFrom-Json
+    $queue = (Get-FileHash -LiteralPath $planFile -Algorithm SHA256).Hash
     if ($row.status -cne 'proposal' -or $row.class -cne 'deadhead' -or
         $view.Name -cne ('view-{0:D6}' -f $row.view) -or $summary.Count -ne 1 -or
+        $plan.options.kind -cne 'deadhead' -or $row.view -ge $plan.rows.Count -or
+        $row.queue -ne $queue -or $row.receipt.evidence.queue -ne $queue -or
+        $row.match -ne $plan.match_id -or $row.receipt.match_id -ne $plan.match_id -or
+        $row.tick -ne $row.receipt.requested.tick -or $plan.demo -ne $row.receipt.demo_sha256 -or
+        $batch.demo -ne $plan.demo -or $batch.matches.Count -ne 1 -or $batch.matches[0] -ne $plan.match_id -or
+        ($plan.rows[$row.view] | ConvertTo-Json -Compress -Depth 64) -cne ($row.receipt.requested | ConvertTo-Json -Compress -Depth 64) -or
         ($summary[0] | ConvertTo-Json -Compress -Depth 64) -cne ($row | ConvertTo-Json -Compress -Depth 64) -or
         $box.Count -ne 4 -or ($box -join ',') -cne ($row.receipt.measurement.bbox -join ',')) {
         throw 'Deadhead results disagree with the batch or restored rectangle.'
