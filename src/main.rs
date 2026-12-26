@@ -40,6 +40,7 @@ mod propose;
 mod quality;
 mod readout;
 mod recipe;
+mod render_filter;
 mod replay;
 mod replay_types;
 mod resource;

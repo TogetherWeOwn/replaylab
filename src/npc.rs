@@ -200,6 +200,15 @@ fn prepared_units_must_match_the_map_source_digest_and_damage_policy() -> Result
     let digest = seal(&raw)?;
     let load = |hash: &str| Catalog::prepared(home, &source, hash);
     assert_eq!(load(&digest)?.source, source);
+    {
+        let _reader = content::CacheLock::read(&root.join("catalog.lock"))?;
+        assert_eq!(Catalog::prepare(home, home, &source)?.digest, digest);
+        fs::write(&definitions, "incomplete")?;
+        let blocked = Catalog::prepare(home, home, &source).err().unwrap();
+        assert!(blocked.to_string().contains("NPC cache is in use"));
+        assert_eq!(fs::read_to_string(&definitions)?, "incomplete");
+        seal(&raw)?;
+    }
     assert!(load(&"0".repeat(64)).is_err());
     let mut other = source.clone();
     other.revision += 1;
@@ -354,13 +363,19 @@ impl Catalog {
     pub(crate) fn prepare(home: &Path, game: &Path, source: &install::Source) -> Result<Self> {
         let root = home.join("units");
         fs::create_dir_all(&root)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(root.join("catalog.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock).context("NPC cache is in use")?;
+        let path = root.join("catalog.lock");
         let cached = Self::cached(&root, source)?;
+        if cached.exists() {
+            let _reader = content::CacheLock::Shared
+                .open(&path)
+                .context("NPC cache is in use")?;
+            if let Ok(catalog) = Self::load(&cached, source) {
+                return Ok(catalog);
+            }
+        }
+        let _writer = content::CacheLock::Exclusive
+            .open(&path)
+            .context("NPC cache is in use")?;
         let file = Path::new("scripts/npc_units.vdata");
         if let Ok(catalog) = Self::load(&cached, source) {
             return Ok(catalog);

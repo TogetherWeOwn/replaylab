@@ -32,7 +32,7 @@ fn identifier(name: &str) -> bool {
         && name.starts_with("m_")
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
-fn state_value(name: &str, value: &FieldValue) -> Option<i32> {
+pub(crate) fn state_value(name: &str, value: &FieldValue) -> Option<i32> {
     if !identifier(name) {
         return None;
     }

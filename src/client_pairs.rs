@@ -337,6 +337,7 @@ fn reconstruct(
         &units.source,
         practice.as_deref(),
         &proof.actors,
+        proof.selection.as_ref(),
     )?;
     let source = dir.join("frame.png");
     ensure!(

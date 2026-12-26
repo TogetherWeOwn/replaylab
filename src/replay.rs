@@ -449,6 +449,46 @@ impl Observer for Study {
         Ok(())
     }
 }
+pub(crate) fn game_seconds(c: &Context) -> Option<f64> {
+    let x = c
+        .entities()
+        .get_by_class_name("CCitadelGameRulesProxy")
+        .ok()?;
+    if x.left_stream() || flag(x, "m_pGameRules.m_bGamePaused")? {
+        return None;
+    }
+    let paused = u32::try_from(integer(x, "m_pGameRules.m_nTotalPausedTicks")?).ok()?;
+    Some(f64::from(c.net_tick().checked_sub(paused)?) / 64.)
+}
+pub(crate) fn orb_phase(e: &Entity, now: f64) -> Option<&'static str> {
+    let (launch, start, open, close, _) = window(e)?;
+    orb_key(launch, start.into(), open.into(), close.into(), now)
+}
+fn orb_key(launch: i32, start: f64, open: f64, close: f64, now: f64) -> Option<&'static str> {
+    if launch < 0 || !(start > 0. && start < open && open < close && start <= now) {
+        return None;
+    }
+    Some(if now < open {
+        "soul_closed"
+    } else if now < close {
+        "soul_ready"
+    } else {
+        "soul_expired"
+    })
+}
+
+#[test]
+fn orb_expiry_and_arming_are_half_open() {
+    let key = |time| orb_key(1, 8., 9., 10., time);
+    assert_eq!(key(7.99), None);
+    assert_eq!(key(8.), Some("soul_closed"));
+    assert_eq!(key(8.99), Some("soul_closed"));
+    assert_eq!(key(9.), Some("soul_ready"));
+    assert_eq!(key(10.), Some("soul_expired"));
+    assert_eq!(orb_key(1, 9., 8., 10., 9.1), None);
+    assert_eq!(orb_key(-1, 8., 9., 10., 9.1), None);
+}
+
 fn clock(t: u32, pauses: &Map<u32, (i32, bool)>) -> Option<i64> {
     let (_, &(p, b)) = pauses.range(..=t).next_back()?;
     if b || p < 0 || p as u32 > t {

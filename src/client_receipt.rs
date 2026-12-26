@@ -1,3 +1,4 @@
+use crate::render_filter::{self, Filter, Hits, Item};
 use crate::{
     client_depth::{Pass, check_timeline},
     install::{self, sha},
@@ -30,31 +31,59 @@ pub(crate) struct Actor {
 pub(crate) struct Rendered {
     pub classes: Vec<String>,
     pub excluded: Vec<u16>,
+    #[serde(default)]
+    pub states: Hits,
+    #[serde(default)]
+    pub items: Vec<Item>,
 }
 
 impl Rendered {
+    pub fn check_items(&self, filter: &Filter<'_>, actors: &[u16]) -> Result<()> {
+        ensure!(
+            self.items.windows(2).all(|p| p[0].entity < p[1].entity)
+                && self.items.iter().all(|m| m.entity < 16384
+                    && m.serial < 131072
+                    && !actors.contains(&m.entity)
+                    && render_filter::item_kind(&m.kind)
+                    && m.excluded == (m.drawable && !filter.item(m, &self.states))),
+            "Changed item selection"
+        );
+        ensure!(
+            self.states.iter().all(|(&id, hit)| id < 16384
+                && hit.serial < 131072
+                && self.classes.contains(&hit.key)
+                && (hit
+                    .key
+                    .starts_with(&format!("{}__", crate::replay_types::type_key(&hit.class)))
+                    || hit.class == "CItemXP"
+                        && matches!(
+                            hit.key.as_str(),
+                            "soul_ready" | "soul_closed" | "soul_expired"
+                        ))),
+            "Unknown selected state"
+        );
+        Ok(())
+    }
+    pub fn check_states(&self, path: &Path, tick: u32) -> Result<()> {
+        let expected = render_filter::snapshots(path, &self.classes, [tick])?
+            .remove(&tick)
+            .unwrap_or_default();
+        ensure!(self.states == expected, "Recorded class states changed");
+        Ok(())
+    }
     pub fn check(&self, actors: &[Actor], units: &crate::npc::Catalog) -> Result<()> {
         let allowed = units.render_units(&self.classes);
-        let classes: BTreeSet<_> = self.classes.iter().map(String::as_str).collect();
-        ensure!(
-            !classes.is_empty() && classes.len() == self.classes.len(),
-            "Invalid render selection"
-        );
+        ensure!(!self.classes.is_empty(), "Empty render selection");
+        render_filter::check_render_keys(&self.classes)?;
+        let filter = Filter::new(&self.classes, &allowed);
+        self.check_items(
+            &filter,
+            &actors.iter().map(|a| a.entity).collect::<Vec<_>>(),
+        )?;
         let omitted = actors
             .iter()
             .filter(|a| a.drawable)
-            .filter(|a| {
-                let included = if let Some(hero) = a.hero {
-                    classes.contains(format!("hero_{hero}").as_str())
-                } else if a.kind == "CNecro_HauntingSkullEntity" {
-                    classes.contains("deadhead")
-                } else {
-                    a.token
-                        .and_then(|k| allowed.get(&k))
-                        .is_some_and(|teams| teams.contains(&a.team))
-                };
-                !included
-            })
+            .filter(|a| !filter.actor(a, &self.states))
             .map(|a| a.entity);
         ensure!(
             omitted.eq(self.excluded.iter().copied()),
@@ -520,6 +549,7 @@ impl Receipt {
         current: &install::Source,
         practice: Option<&Path>,
         actors: &[Actor],
+        selected: Option<&Rendered>,
     ) -> Result<BTreeSet<u16>> {
         let demo = if let Some(id) = self.source.match_id {
             ensure!(
@@ -542,6 +572,13 @@ impl Receipt {
                 actors,
             )?
         };
+        if let Some(set) = selected {
+            let path = match &demo {
+                Demo::Public(rec) => &rec.path,
+                Demo::Practice { path, .. } => path,
+            };
+            set.check_states(path, self.tick())?;
+        }
         replay::rear_camps::verify(
             demo,
             actors,

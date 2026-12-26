@@ -9,7 +9,11 @@ use super::{
     player::Player,
     view::require_view,
 };
-use crate::{client_receipt::Actor, install::sha};
+use crate::{
+    client_receipt::Actor,
+    install::sha,
+    render_filter::{Filter, Hits, Item},
+};
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::ZlibEncoder};
 use serde_json::{Value, json};
@@ -36,6 +40,9 @@ pub(super) struct Probes<'a> {
     component: Component,
     display: Option<&'a Display>,
     selection: Option<&'a Selection>,
+    filter: Option<Filter<'a>>,
+    items: Vec<Item>,
+    states: Hits,
     camera: Option<&'a [f64; 6]>,
     first: u32,
     extended: bool,
@@ -72,6 +79,9 @@ impl<'a> Probes<'a> {
             component,
             display,
             selection,
+            filter: selection.map(Selection::filter),
+            items: vec![],
+            states: Hits::new(),
             camera,
             first,
             extended: p.rt.host.files.extended,
@@ -109,7 +119,7 @@ impl<'a> Probes<'a> {
             record["display"] = json!({(GLOW[0]):true,(GLOW[1]):true});
         }
         if let Some(selected) = self.selection {
-            record["selection"] = json!({"classes":selected.classes,"excluded":self.excluded});
+            record["selection"] = json!({"classes":selected.classes,"excluded":self.excluded,"items":self.items,"states":self.states});
         }
         if self.extended {
             let glass = color::glass(&self.root, width, &self.colors, &self.enabled, &patches)?;
@@ -137,14 +147,30 @@ impl Samples for Probes<'_> {
     }
     fn is_hidden(&self, id: u16) -> bool {
         self.hidden.iter().any(|a| a.entity == id)
+            || self.items.iter().any(|m| m.entity == id && m.excluded)
     }
     fn begin(&mut self, p: &Player, step: u32) -> Result<()> {
         ensure!(self.hidden.is_empty(), "Unrestored render components");
+        let hits = self.selection.map(|s| s.hits(p.relative()));
+        if let (Some(filter), Some(hits)) = (&self.filter, hits) {
+            let items = actors::observe_items(p, filter, hits, &self.component)?;
+            if step <= self.first {
+                self.items = items;
+                if step == self.first {
+                    self.states = hits.clone();
+                }
+            } else {
+                require_view(
+                    items == self.items && *hits == self.states,
+                    "Props changed during measurement",
+                )?;
+            }
+        }
         if !self.sampled(step) {
-            if let Some(selection) = self.selection {
+            if let (Some(filter), Some(hits)) = (&self.filter, hits) {
                 self.hidden = actors::cast(p, self.camera, false)?
                     .into_iter()
-                    .filter(|a| a.drawable && !selection.includes(a))
+                    .filter(|a| a.drawable && !filter.actor(a, hits))
                     .collect();
             }
         } else {
@@ -159,11 +185,11 @@ impl Samples for Probes<'_> {
                     .cloned()
                     .collect();
                 self.plan = omissions(self.enabled.len())?;
-                if let Some(selection) = self.selection {
+                if let (Some(filter), Some(hits)) = (&self.filter, hits) {
                     self.excluded = self
                         .enabled
                         .iter()
-                        .filter(|a| !selection.includes(a))
+                        .filter(|a| !filter.actor(a, hits))
                         .map(|a| a.entity)
                         .collect();
                 }
@@ -185,10 +211,12 @@ impl Samples for Probes<'_> {
                 .map(|(_, a)| a.clone())
                 .collect();
         }
+        actors::show_items(p, &self.items, &self.component, false)?;
         actors::show(p, &self.hidden, &self.component, false)
     }
     fn restore(&mut self, p: &Player) -> Result<()> {
         actors::show(p, &self.hidden, &self.component, true)?;
+        actors::show_items(p, &self.items, &self.component, true)?;
         self.hidden.clear();
         Ok(())
     }

@@ -128,31 +128,7 @@ fn read_render_keys(path: &Path) -> Result<Vec<String>> {
     Ok(keys)
 }
 
-fn check_render_keys(keys: &[String]) -> Result<()> {
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let mut known: BTreeSet<String> = serde_json::from_str(include_str!("../studio/classes.json"))?;
-    known.extend(
-        crate::replay_types::catalog()
-            .iter()
-            .map(|row| row.key.clone()),
-    );
-    let catalog: Vec<Value> = serde_json::from_str(include_str!("../studio/catalog.json"))?;
-    for row in catalog {
-        known.insert(
-            row["key"]
-                .as_str()
-                .context("Missing entity key")?
-                .to_owned(),
-        );
-    }
-    ensure!(
-        keys.iter().all(|k| known.remove(k)),
-        "Unknown or repeated render class"
-    );
-    Ok(())
-}
+use crate::render_filter::check_render_keys;
 
 fn check_render_selection(proof: &Value, keys: &[String]) -> Result<()> {
     ensure!(
