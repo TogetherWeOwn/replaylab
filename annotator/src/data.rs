@@ -523,6 +523,136 @@ mod tests {
         assert!(q.export(&root.join("inconsistent")).is_err());
         Ok(())
     }
+    fn capture_pair(root: &Path, files: [&str; 2], matches: [u64; 2]) -> Result<()> {
+        for (i, split) in ["train", "val"].iter().enumerate() {
+            let dir = root.join(split);
+            fs::create_dir(&dir)?;
+            let path = dir.join("frame.png");
+            image::RgbImage::new(32 + i as u32, 32).save(&path)?;
+            let row = json!({"png_hash":hash(&fs::read(path)?), "match_id":matches[i],
+                "demo_sha256":format!("demo-{}", matches[i]), "reported_demo_tick":100+i});
+            let data = if files[i] == "orb-shots.json" {
+                json!([{"png_hash":"other", "match_id":99}, row])
+            } else {
+                row
+            };
+            fs::write(dir.join(files[i]), data.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_replay_across_capture_formats_and_old_state() -> Result<()> {
+        for files in [
+            ["frame.json"; 2],
+            ["orb-shots.json"; 2],
+            ["pending.json", "orb-shots.json"],
+            ["frame.json", "pending.json"],
+        ] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            capture_pair(root, files, [54321; 2])?;
+            let mut p = Project::open(root)?;
+            for f in &mut p.frames {
+                f.confirmed = true;
+            }
+            let out = root.join("mixed");
+            assert!(p.export(&out).is_err());
+            assert!(!out.exists());
+            let mut saved = serde_json::to_value(&p)?;
+            for f in saved["frames"].as_array_mut().unwrap() {
+                f["group"] = f["hash"].clone();
+                f.as_object_mut().unwrap().remove("replay");
+            }
+            fs::write(root.join(STATE), saved.to_string())?;
+            let mut reopened = Project::open(root)?;
+            assert!(reopened.export(&out).is_err());
+            reopened.set_split("train");
+            assert_eq!(reopened.export(&out)?, 2);
+            assert!(!out.join("images/val").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_replays_package_but_conflicting_claims_fail() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        capture_pair(root, ["pending.json", "orb-shots.json"], [1, 2])?;
+        let mut p = Project::open(root)?;
+        for f in &mut p.frames {
+            f.confirmed = true;
+        }
+        p.frames[0].boxes.push(Label {
+            key: "deadhead".into(),
+            bbox: [4, 4, 12, 12],
+            source: "manual".into(),
+            original_xywh: None,
+        });
+        p.save()?;
+        let out = dir.path().join("pair");
+        Project::open(root)?.export(&out)?;
+        let zip = root.join("pair.zip");
+        crate::platform::package(&out, &zip)?;
+        let mut archive = zip::ZipArchive::new(fs::File::open(zip)?)?;
+        assert!(archive.by_name("images/val/review-000001.png").is_ok());
+        let mut row = read_json(&root.join("train/pending.json"))?;
+        row["match_id"] = json!(2);
+        fs::write(root.join("train/frame.json"), row.to_string())?;
+        assert!(Project::open(root).is_err());
+        assert!(p.export(&root.join("conflict")).is_err());
+        fs::remove_file(root.join("train/frame.json"))?;
+        fs::write(root.join("train/pending.json"), row.to_string())?;
+        assert!(Project::open(root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn source_order_must_agree_with_yaml_audit_and_saved_imports() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir_all(root.join("images/train"))?;
+        fs::create_dir_all(root.join("labels/train"))?;
+        let path = root.join("images/train/a.png");
+        image::RgbImage::new(80, 80).save(&path)?;
+        let line = "0 0.5 0.5 0.25 0.25\n";
+        fs::write(root.join("labels/train/a.txt"), line)?;
+        let mut row = json!({"id":"a","match":1,"split":"train","objects":[{"class":"walker"}],
+            "image":hash(&fs::read(path)?),"labels":hash(line.as_bytes())});
+        let audit = root.join("audit.jsonl");
+        fs::write(&audit, row.to_string())?;
+        let classes = root.join("classes.json");
+        let yaml = root.join("data.yaml");
+        fs::write(&yaml, "train: images/train\nval: null\ntest: null\nnames:\n  0: walker\n  1: patron_amber\n")?;
+        let swapped = r#"["patron_amber","walker"]"#;
+        fs::write(&classes, swapped)?;
+        assert!(Project::open(root).is_err());
+        fs::write(&classes, r#"["walker","patron_amber"]"#)?;
+        fs::write(root.join("review-classes.json"), r#"["walker","deadhead"]"#)?;
+        let mut p = Project::open(root)?;
+        assert_eq!(p.frames[0].boxes[0].key, "walker");
+        assert!(p.selected.contains("deadhead"));
+        p.frames[0].confirmed = true;
+        p.save()?;
+        fs::write(&classes, swapped)?;
+        assert!(Project::open(root).is_err());
+        assert!(p.export(&root.join("bad")).is_err());
+        fs::write(&yaml, "train: images/train\nval: null\ntest: null\nnames:\n  0: patron_amber\n  1: walker\n")?;
+        assert!(Project::open(root).is_err());
+        row["objects"][0]["class"] = json!("patron_amber");
+        fs::write(&audit, row.to_string())?;
+        assert!(Project::open(root).is_err());
+        fs::remove_file(root.join(STATE))?;
+        let mut q = Project::open(root)?;
+        q.frames[0].boxes.clear();
+        q.frames[0].confirmed = true;
+        q.save()?;
+        let corrected = root.join("corrected");
+        Project::open(root)?.export(&corrected)?;
+        assert!(fs::read(corrected.join("labels/train/review-000000.txt"))?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn no_unknown_keys() -> Result<()> {
         let keys = catalogue()?;
