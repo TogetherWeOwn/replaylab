@@ -179,8 +179,18 @@ def renderer():
     digest = sha(root / f"library/{mid}/{mid}.dem")
     plan = {"source": source, "match_id": mid, "demo": digest}
     if op in ("event-batch", "client-batch") and "--resume" not in args:
-        render = option("--render-classes").split(",")
-        assert render and not set(render) & {"*", "all", "everything"}
+        if "--render-class-file" in args:
+            assert "--render-classes" not in args
+            render = read(Path(option("--render-class-file")))
+        else:
+            render = option("--render-classes").split(",")
+        assert isinstance(render, list) and render
+        assert all(isinstance(key, str) and key for key in render)
+        assert len(set(render)) == len(render) and not set(render) & {
+            "*",
+            "all",
+            "everything",
+        }
         with (root / "argv.jsonl").open("a") as log:
             print(json.dumps([op, render, "--plan-only" in args]), file=log)
     if op == "event-batch":
@@ -334,11 +344,17 @@ def renderer():
         (batch / "resumed").touch()
         return
     assert option("--views") == "1,0"
+    extra = option("--extra-targets").split(",") if "--extra-targets" in args else []
+    assert set(extra).issubset(render)
     save(
         batch / "batch.json",
         {
             "producer_sha256": sha(Path(__file__)),
-            "client": {"views": [1, 0], "render_classes": render},
+            "client": {
+                "views": [1, 0],
+                "render_classes": render,
+                "extra_targets": extra,
+            },
         },
     )
     rows = []
@@ -551,6 +567,33 @@ def check():
             dataset.verify(current)
         assert len(read(current / "classes.json")) == 70
         run("platform", first, root / "expanded.zip")
+        all_keys = json.loads(run("states", "--preset", "everything"))["classes"]
+        assert len(all_keys) == len(set(all_keys)) and "soul_expired" in all_keys
+        assert "net_cnecro_hauntingskullentity__m_eskullstate_2" in all_keys
+        manual = root / "every state"
+        save(profile, {"classes": ["everything"], "matches": [10], "reserve_gib": 1})
+        run("run", profile, manual)
+        assert read(manual / "work/render-classes.json") == all_keys
+        assert read(manual / "for-review/review-classes.json") == all_keys
+        for op in ("client-batch", "event-batch"):
+            assert any(
+                json.loads(line) == [op, all_keys, False]
+                for line in (root / "argv.jsonl").read_text().splitlines()
+            )
+        original_keys = read(current / "classes.json")
+        save(profile, job | {"classes": ["everything"]})
+        run("expand", profile, first)
+        revision = dataset.current(first)
+        expanded = read(revision / "classes.json")
+        assert expanded[: len(original_keys)] == original_keys
+        assert set(expanded) == set(all_keys)
+        for path, digest in original_files.items():
+            if path.parts[0] in ("images", "labels"):
+                assert sha(revision / path) == digest
+        run("expand", profile, first)
+        assert dataset.current(first) == revision
+        run("verify", first)
+        save(profile, job | {"classes": ["all"]})
         legacy = root / "legacy"
         shutil.copytree(seed, legacy)
         (legacy / "id-map.json").unlink()

@@ -24,6 +24,8 @@ mod platform_http;
 mod player;
 #[path = "../../src/preview.rs"]
 mod preview;
+#[path = "../../src/replay_types.rs"]
+mod replay_types;
 mod studio;
 mod targets;
 #[path = "../../src/transient.rs"]

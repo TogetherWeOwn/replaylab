@@ -76,8 +76,10 @@ fn probe(first: &[u8], removed: &[u8]) -> Result<Vec<bool>> {
         "Wrong depth size"
     );
     first
-        .chunks_exact(4)
-        .zip(removed.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(removed.as_chunks::<4>().0.iter())
         .map(|(a, b)| {
             let (a, b) = (d24(a), d24(b));
             ensure!(a >= b, "Closer geometry appeared during an omission");
@@ -162,8 +164,10 @@ pub(super) fn restore(
     ] {
         ensure!(
             original
-                .chunks_exact(4)
-                .zip(actual.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(actual.as_chunks::<4>().0.iter())
                 .all(|(a, b)| d24(a) == d24(b)),
             "Scene depth did not repeat"
         );

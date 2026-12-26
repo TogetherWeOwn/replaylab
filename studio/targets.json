@@ -259,7 +259,9 @@
     "base_sentry_sapphire",
     "walker_amber",
     "walker_sapphire",
-    "npc_base_defense_sentry"
+    "npc_base_defense_sentry",
+    "shrine_amber",
+    "shrine_sapphire"
   ],
   "unsupported": [
     "Dark or other unverified orb phases",
@@ -338,7 +340,10 @@
     "walker",
     "patron_amber",
     "patron_sapphire",
-    "deadhead"
+    "deadhead",
+    "shrine_amber",
+    "shrine_sapphire",
+    "net_ccitadel_priest_slidetrap"
   ],
   "shootable_for_souls": [
     "soul_ready"

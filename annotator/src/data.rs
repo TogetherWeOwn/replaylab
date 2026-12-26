@@ -87,6 +87,11 @@ pub fn catalogue() -> Result<Vec<Class>> {
     list.extend(serde_json::from_str::<Vec<Class>>(include_str!(
         "../../studio/catalog.json"
     ))?);
+    list.extend(crate::replay_types::catalog().iter().map(|row| Class {
+        key: row.key.clone(),
+        name: row.name.clone(),
+        group: row.group.clone(),
+    }));
     Ok(list)
 }
 fn scan(root: &Path, frames: &mut Vec<Frame>, depth: usize) -> Result<()> {
@@ -230,6 +235,8 @@ impl Project {
                 p.review_manifest = source.review_manifest;
             }
             p.export_ids()?;
+            p.classes
+                .extend(catalogue()?.into_iter().filter(|c| !keys.contains(&c.key)));
             return Ok(p);
         }
         let mut p = Self::import(root)?;
@@ -269,8 +276,9 @@ impl Project {
                 .collect::<serde_json::Result<Vec<AuditRow>>>()?;
             let splits = rows.iter().map(|row| row.split.as_str()).collect();
             check_yaml(&p.root, &names, &splits)?;
+            let mut known: BTreeSet<_> = p.classes.iter().map(|c| c.key.clone()).collect();
             for key in &names {
-                if !p.classes.iter().any(|c| c.key == *key) {
+                if known.insert(key.clone()) {
                     p.add_class(key)?;
                 }
                 ensure!(p.selected.insert(key.clone()), "Duplicate class")
@@ -279,18 +287,13 @@ impl Project {
             if choice.is_file() {
                 let requested: Vec<String> = serde_json::from_slice(&fs::read(&choice)?)?;
                 ensure!(
-                    !requested.is_empty()
-                        && requested
-                            .iter()
-                            .all(|key| p.classes.iter().any(|c| c.key == *key)),
+                    !requested.is_empty() && requested.iter().all(|key| known.contains(key)),
                     "Unknown review class"
                 );
-                p.classes.sort_by_key(|c| {
-                    requested
-                        .iter()
-                        .position(|k| k == &c.key)
-                        .unwrap_or(usize::MAX)
-                });
+                let order: BTreeMap<_, _> =
+                    requested.iter().enumerate().map(|(i, k)| (k, i)).collect();
+                p.classes
+                    .sort_by_cached_key(|c| order.get(&c.key).copied().unwrap_or(usize::MAX));
                 let count = requested.len();
                 p.selected = requested.into_iter().collect();
                 ensure!(count == p.selected.len(), "Duplicate selection");
@@ -682,6 +685,9 @@ impl Project {
         let mut p = Self::open(root)?;
         let mut masks = BTreeMap::new();
         if !root.join(STATE).try_exists()? {
+            if p.selected.iter().any(|k| crate::targets::manual(k)) {
+                return Ok(false);
+            }
             for line in fs::read_to_string(root.join("audit.jsonl"))?.lines() {
                 let row: Value = serde_json::from_str(line)?;
                 let id = row["id"].as_str().context("Missing ID")?;

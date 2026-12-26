@@ -269,6 +269,37 @@ The active revision is named in active.json. Expansion adds permanent IDs withou
 
 Collection checkpoints one match at a time in collection.json. Run the same command to continue. The default goals require both 1,500 training positives and 10,000 instances for every selected class. A zero count is still a deficit. Use `--positives` and `--instances` to change the goals. An unresolved review or disk limit stops the wave. Discovery is off by default. It requires download enabled in the input profile and an explicit discovery limit. A download attempt consumes its allowance before the request.
 
+### Select recorded states
+
+The Rust editor and Studio use the same build 6965 catalogue as the renderer.
+**Toggle shootable** adds gun targets. Press it again to remove those targets
+and keep other choices. **Small only** replaces the selection with gun targets
+except the large objectives, including shrines. **Small + souls** also selects
+the open-shell reward. A shot at an orb claims a reward. The gun damage marker
+requires evidence of damage.
+
+~~~powershell
+.\rust.cmd states --search "Soul orb"
+.\rust.cmd states --search "Skull state"
+.\rust.cmd states --search "Slide trap"
+.\rust.cmd states --preset shootable-small-with-souls
+~~~
+
+Search returns stable keys and display names. Use the keys in the profile.
+The catalogue includes named roles, replay types, declared booleans and numeric
+states observed in five recordings. Some are invisible game logic. A replay
+field alone does not establish a visible object. Check a review frame before
+including it in a dataset. Selecting a whole type includes all of its states.
+To isolate a single state, select just that state. Specific hero selections
+take precedence over the generic player type.
+
+`["all"]` keeps the measured selection. `["everything"]` includes the full
+replay catalogue. The latter is useful for inventory and editing. Many choices
+cannot produce positive training images. For a large selection the engine reads
+the ordered keys directly from the pinned `work/render-classes.json` in the
+job folder. Use `expand` to append classes to the ID map of a verified dataset.
+It preserves previous ID assignments and existing image and label files.
+
 ### Continuous collection
 
 Without `--continuous`, the match limit applies to one invocation and defaults to one. In continuous mode, `--max-matches` caps the whole collection. If omitted, the collector can process the available queue within the other budgets. A rate hold preserves the queue for the next invocation. Continuous mode waits through the interval and service retry deadlines. It checks for a pause every second during a delay. A pause during capture takes effect between matches. Use the same profile and output to resume. These examples only use the local matches in the preceding profile.

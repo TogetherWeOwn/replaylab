@@ -195,7 +195,7 @@ impl<'a> Export<'a> {
             "Frame or mask changed"
         );
         let objects = study["objects"].as_array().context("Missing objects")?;
-        let catalog = crate::studio::entities()?;
+        let catalog = crate::studio::entities();
         if let Some(keys) = read(&batch.join("batch.json"))?["client"].get("render_classes") {
             ensure!(
                 proof["selection"]["classes"] == *keys && proof["selection"]["excluded"].is_array(),

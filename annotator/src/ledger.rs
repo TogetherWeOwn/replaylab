@@ -22,11 +22,8 @@ pub fn active(root: &Path) -> Option<PathBuf> {
     Some(root.join("revisions").join(id))
 }
 pub fn append(keys: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
-    for k in more {
-        if !keys.contains(&k) {
-            keys.push(k)
-        }
-    }
+    let mut seen: BTreeSet<_> = keys.iter().cloned().collect();
+    keys.extend(more.into_iter().filter(|k| seen.insert(k.clone())));
 }
 pub fn write(root: &Path, keys: &[String], review: bool) -> Result<()> {
     save(
