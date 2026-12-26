@@ -323,6 +323,8 @@ $collect = @('collect', '.\Collection\small.json', $job, '--continuous', '--disc
 .\rust.cmd @collect
 ~~~
 
+On a continuous run the collector uses the remaining image and object counts to target underrepresented classes in the training split. With a camera limit it picks different classes before a second view of a common class. The same saved camera list is reused after interruption. Explicit views and validation and test recordings retain their existing selection rules. Planned appearances only guide camera choice. They never increase the accepted counts.
+
 With no explicit match list, local runs and `--until-covered` use compatible recordings already in the library first. `collection.json` lists local recordings from other client versions under `incompatible_local`. Pick the original build to finish an interrupted capture. An explicit match ID still needs to match the selected client.
 
 `--until-covered` removes the page and download caps. After two empty refreshes the collector waits five minutes before checking again. Replay storage, disk reserve and an optional `--max-matches` still apply. The library needs 2.25 GiB of staging room within its budget. Output frames take additional space. Increase the storage budget in the profile to continue after reaching it. Keep the same job path. A class that never appears or needs a human decision can keep this running indefinitely. Use `pause.request` to stop between matches.
