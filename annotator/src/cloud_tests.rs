@@ -6,6 +6,9 @@ use tempfile::TempDir;
 #[derive(Default)]
 struct Fake {
     calls: RefCell<Vec<(String, Option<Value>)>>,
+    project: RefCell<Option<Value>>,
+    model: RefCell<Option<Value>>,
+    rename: Cell<bool>,
     remote: RefCell<Value>,
     multipart: Cell<bool>,
     compact: Cell<bool>,
@@ -34,6 +37,34 @@ impl Transport for Fake {
         let b = body.unwrap_or_default();
         Ok(match path {
             "account/summary" => json!({"username":"lab"}),
+            "projects/lab/private" => {
+                let p = self.project.borrow();
+                json!({"project":p.as_ref().ok_or(NotFound)?})
+            }
+            "projects" => {
+                assert_eq!(
+                    b,
+                    json!({"owner":"lab","project":"private","name":"private","visibility":"private"})
+                );
+                let record =
+                    json!({"owner":"lab","project":"private","visibility":"private","id":"p1"});
+                assert!(self.project.replace(Some(record)).is_none());
+                json!({"owner":"lab","project":"private","id":"p1"})
+            }
+            "models/lab/private/new" => {
+                let m = self.model.borrow();
+                json!({"model":m.as_ref().ok_or(NotFound)?})
+            }
+            "models" => {
+                assert_eq!(
+                    b,
+                    json!({"owner":"lab","project":"private","model":"new","name":"new","task":"detect"})
+                );
+                let slug = if self.rename.get() { "new-2" } else { "new" };
+                let record = json!({"id":"m1","task":"detect","owner":"lab","project":"private","model":slug});
+                assert!(self.model.replace(Some(record.clone())).is_none());
+                json!({"id":"m1","owner":"lab","project":"private","model":slug})
+            }
             "datasets" => {
                 assert_eq!(b["visibility"], "private");
                 assert_eq!(b["task"], "detect");
@@ -209,6 +240,18 @@ fn command_line_upload_estimate_and_approve_exactly_once() -> Result<()> {
     let no_prompt = |_: &str, _: &str| -> Result<String> { panic!("Unexpected billing prompt") };
     let read = |args: &[&str]| command(args)?.execute(&f.api, &f.state, no_prompt);
     assert_eq!(read(&["account"])?, "Connected workspace lab");
+    let dest = ["prepare", "lab", "private", "new"];
+    assert!(read(&["prepare", "other", "private", "new"]).is_err());
+    assert!(read(&["prepare", "lab", "private", "bad/name"]).is_err());
+    assert_eq!(f.api.count("projects"), 0);
+    for _ in 0..2 {
+        assert!(read(&dest)?.contains("lab/private/new"));
+    }
+    assert_eq!(f.api.count("projects"), 1);
+    assert_eq!(f.api.count("models"), 1);
+    assert_eq!(f.api.count("projects/lab/private"), 3);
+    assert_eq!(f.api.count("models/lab/private/new"), 3);
+    assert_eq!(f.api.count("training/start/estimate"), 0);
     assert!(read(&["upload", path, "other", "demo"]).is_err());
     assert_eq!(f.api.count("datasets"), 0);
     read(&["upload", path, "lab", "demo"])?;
@@ -269,6 +312,54 @@ fn command_line_upload_estimate_and_approve_exactly_once() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn prepare_checks_private_project_and_never_uses_an_unexpected_model() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.form.project = "private".into();
+    f.form.model = "new".into();
+    f.api.fail.set("projects/lab/private");
+    assert!(f.run(Action::Prepare).is_err());
+    assert_eq!(f.api.count("projects"), 0);
+    f.api.fail.set("");
+    let project = json!({"id":"p1","owner":"lab","project":"private","visibility":"private"});
+    for (field, invalid) in [
+        ("owner", json!("other")),
+        ("project", json!("other")),
+        ("visibility", json!("public")),
+        ("archived", json!(true)),
+        ("visibility", Value::Null),
+    ] {
+        let mut p = project.clone();
+        p[field] = invalid;
+        f.api.project.replace(Some(p));
+        assert!(f.run(Action::Prepare).is_err());
+    }
+    assert_eq!(f.api.count("models/lab/private/new"), 0);
+    f.api.project.replace(Some(project));
+    f.api.fail.set("models/lab/private/new");
+    assert!(f.run(Action::Prepare).is_err());
+    f.api.fail.set("");
+    let model = json!({"id":"m1","task":"detect","owner":"lab","project":"private","model":"new"});
+    for (field, invalid) in [
+        ("model", "different"),
+        ("task", "segment"),
+        ("owner", "other"),
+        ("project", "other"),
+    ] {
+        let mut m = model.clone();
+        m[field] = json!(invalid);
+        f.api.model.replace(Some(m));
+        assert!(f.run(Action::Prepare).is_err());
+    }
+    assert_eq!(f.api.count("models"), 0);
+    f.api.model.replace(None);
+    f.api.rename.set(true);
+    assert!(f.run(Action::Prepare).is_err());
+    assert_eq!(f.api.count("models"), 1);
+    assert_eq!(f.api.count("training/start"), 0);
+    assert_eq!(f.api.count("datasets"), 0);
+    Ok(())
+}
 #[test]
 fn explicit_upload_processing_reuse_and_monitor() -> Result<()> {
     for multi in [false, true] {

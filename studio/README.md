@@ -349,14 +349,14 @@ Opening **Platform** in Annotate makes no network request. **Connect** checks th
 1. Choose a completed YOLO export folder. For reviewed jobs first use **Export YOLO** to write confirmed frames. Changes in the editor are excluded until you export again.
 2. Enter a new dataset slug. **Upload private dataset** validates the export and packages it in a temporary directory on a background thread. It creates a private detection dataset and reads it back before requesting a signed URL. The workspace, ID, slug, privacy, task, class order and local fingerprint must match before the transfer and ingestion. If a transfer fails after creation, the remote dataset may remain empty. No automatic retry or deletion occurs.
 3. **Check / reuse** checks ingestion and compares the workspace, dataset ID, ordered classes, split counts, annotations, stored fingerprint and verified revision. Repeat this check if the dataset is processing. Use a fresh slug for a changed dataset. Local bindings live under `%LOCALAPPDATA%\ReplayLab\Platform`. The fingerprint tracks what ReplayLab sent. It cannot independently verify every byte stored by the service.
-4. Enter an existing detection project and model slug, GPU type, base weights, epochs, image size and batch size. **Estimate cost** shows the payer, rate, estimate and any replacement warning. Actual duration can raise the bill above the estimate.
+4. Enter the project and model slugs. **Create or reuse private project and model** verifies the chosen names and creates missing entries only when the service reports them absent. It leaves existing projects and models unchanged. Enter GPU type, base weights, epochs, image size and batch size. **Estimate cost** shows the payer, rate, estimate and any replacement warning. Actual duration can raise the bill above the estimate.
 5. **Approve charges and start once** is the only billable action. It checks the export, remote dataset, model, settings and estimate again. A changed estimate requires new approval. **Check training** reads current status on demand. An uncertain start blocks subsequent starts for that model on this machine. Check the Platform dashboard before taking further action. There is no automatic retry.
 
 The [Platform REST reference](https://docs.ultralytics.com/platform/api/) describes the service contract. This integration has synthetic transport coverage only. Windows credential storage, storage provider compatibility, ingestion and billing have not been tested with a live account.
 
 ### Use Platform from PowerShell
 
-Connect once in **Annotate** → **Platform**. The Rust CLI uses the same saved Windows key. Never put a key in a command, profile or screenshot. Choose a completed collection in $job and substitute your own workspace, new dataset slug, and existing detection project and model for these example names.
+Connect once in **Annotate** → **Platform**. The Rust CLI uses the same saved Windows key. Never put a key in a command, profile or screenshot. Choose a completed collection in $job and substitute your own workspace, new dataset slug, and private detection project and model for these example names.
 
 ~~~powershell
 .\replaylab.cmd cloud account
@@ -364,11 +364,13 @@ $owner = 'my-workspace'
 $dataset = 'replays-v1'
 $project = 'replay-detection'
 $model = 'first-detector'
+.\replaylab.cmd cloud prepare $owner $project $model
+if ($LASTEXITCODE -ne 0) { throw 'Check the Platform project and model' }
 .\replaylab.cmd cloud upload $job $owner $dataset
 .\replaylab.cmd cloud check $job $owner $dataset
 ~~~
 
-Upload sends the verified data privately. It builds and removes a temporary archive for you. If ingestion is processing, repeat check. A changed export needs a new dataset slug. After verification, request a cost estimate.
+Prepare creates a missing private project or detection model. It reads both back, rejects a different workspace or a renamed model, and does not start training. Upload sends the verified data privately. It builds and removes a temporary archive for you. If ingestion is processing, repeat check. A changed export needs a new dataset slug. After verification, request a cost estimate.
 
 ~~~powershell
 $settings = @($job, $owner, $dataset, $project, $model, '--gpu', 'rtx-4090', '--weights', 'yolo26n.pt', '--epochs', '100', '--imgsz', '640', '--batch', '16')

@@ -59,6 +59,7 @@ impl Panel {
         self.quote = None;
         self.message = match &cmd {
             Command::Connect(_) => "Checking account…",
+            Command::Task(Action::Prepare) => "Preparing a private project and detection model…",
             Command::Task(Action::Upload) => {
                 "Validating and uploading a private detection archive…"
             }
@@ -172,7 +173,7 @@ impl Panel {
             }
         });
         ui.separator();
-        ui.strong("Train an existing detection model");
+        ui.strong("Detection model");
         egui::Grid::new("training-parameters").show(ui, |ui| {
             let f = &mut self.form;
             for (title, v) in [
@@ -199,6 +200,14 @@ impl Panel {
             self.quote = None;
             self.message.clear();
         }
+        ui.horizontal(|ui| {
+            if ui
+                .button("Create or reuse private project and model")
+                .clicked()
+            {
+                action = Some(Action::Prepare)
+            }
+        });
         ui.horizontal(|ui| {
             if ui.button("Estimate cost").clicked() {
                 action = Some(Action::Estimate)
