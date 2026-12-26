@@ -32,6 +32,8 @@ Keep the three files together. The loader checks the game build, the map and pac
 
 ## Render
 
+On Steam build 27678042, the local client loads `dl_midtown` followed by six `maps/dl_midtown` groups. Earlier supported practice builds load only `dl_midtown`. Capture and export check this order. Public recordings still require `start` first.
+
 ```powershell
 $view = Join-Path $env:LOCALAPPDATA 'replaylab-practice-view'
 python -I -B .\native_replay\practice.py render --game $game --match $match --tick 1472 --output $view
@@ -47,7 +49,7 @@ The suggested example tick falls a quarter second past the last whole second bef
 
 ## Turn off spectator glow for a measured practice view
 
-The replay viewer can show a player through a solid wall. On practice build 6961 (Steam 27669078) or 6962 (Steam 27671643), add `--no-spectator-glow` to a measured render to turn off player and trooper glow in the replay client. The default keeps the viewer's settings. The switch also works with `--tick` and `--also-view`.
+The replay viewer can show a player through a solid wall. On practice build 6961 (Steam 27669078), 6962 (Steam 27671643), or 6965 (Steam 27678042), add `--no-spectator-glow` to a measured render to turn off player and trooper glow in the replay client. The default keeps the viewer's settings. The switch also works with `--tick` and `--also-view`.
 
 ```powershell
 $out = Join-Path $env:LOCALAPPDATA 'practice-without-glow'

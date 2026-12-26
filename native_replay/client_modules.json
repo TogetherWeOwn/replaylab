@@ -141,7 +141,8 @@
       },
       "archived_profiles": [
         "af137ff90a566ec6b374ffc0458df634a413f8807b9cbdc14fb0a1c81eede15c",
-        "819321a65f38708e94b86267dbc77a59823da940d44a14ad61f047a35f7b1dc6"
+        "819321a65f38708e94b86267dbc77a59823da940d44a14ad61f047a35f7b1dc6",
+        "8169c0310d9c739c35155188e32bb5045f69fb014a248299fa887396442babf1"
       ]
     },
     {
@@ -256,7 +257,8 @@
       "archived_profiles": [
         "6c1deb0c991ae70df91677723cd558ce88b720d010d55cf85c7949aa6c6ef6ec",
         "af137ff90a566ec6b374ffc0458df634a413f8807b9cbdc14fb0a1c81eede15c",
-        "819321a65f38708e94b86267dbc77a59823da940d44a14ad61f047a35f7b1dc6"
+        "819321a65f38708e94b86267dbc77a59823da940d44a14ad61f047a35f7b1dc6",
+        "8169c0310d9c739c35155188e32bb5045f69fb014a248299fa887396442babf1"
       ]
     },
     {
@@ -370,7 +372,8 @@
       },
       "archived_profiles": [
         "af137ff90a566ec6b374ffc0458df634a413f8807b9cbdc14fb0a1c81eede15c",
-        "819321a65f38708e94b86267dbc77a59823da940d44a14ad61f047a35f7b1dc6"
+        "819321a65f38708e94b86267dbc77a59823da940d44a14ad61f047a35f7b1dc6",
+        "8169c0310d9c739c35155188e32bb5045f69fb014a248299fa887396442babf1"
       ]
     },
     {
@@ -483,7 +486,8 @@
         "enable_rendering": "0xaf24c0"
       },
       "archived_profiles": [
-        "819321a65f38708e94b86267dbc77a59823da940d44a14ad61f047a35f7b1dc6"
+        "819321a65f38708e94b86267dbc77a59823da940d44a14ad61f047a35f7b1dc6",
+        "8169c0310d9c739c35155188e32bb5045f69fb014a248299fa887396442babf1"
       ],
       "extended_build": {
         "version": 6961,
@@ -602,6 +606,123 @@
       "extended_build": {
         "version": 6962,
         "build": 27671643
+      },
+      "archived_profiles": [
+        "8169c0310d9c739c35155188e32bb5045f69fb014a248299fa887396442babf1"
+      ]
+    },
+    {
+      "hashes": {
+        "client": "e1afea21fd2ad66380e0eef49b1e83e2539b3f2c4776e8f39e11f5b2db089f14",
+        "server": "ca17da04420939b6a752098b6c7ec4cffda152d620c510a1ba6cc426d82b6bbd",
+        "panorama": "50283fba567de5032719c4138cbff27d77dbe98298651c9c29392ad42da73383",
+        "panoramauiclient": "9c20c15371fc4efb7f91c2981ca4b0d9cb71c5a3cdc3b8455c0aee8d0b185e3f"
+      },
+      "symbols": {
+        "client": {
+          "bind_panorama": "0x23dee30",
+          "boundary_index": "0x3539330",
+          "camera_tracker": "0x66e810",
+          "client_type": "0x2d966a0",
+          "client_ui_type": "0x2dd5708",
+          "config_type": "0x292d0e8",
+          "controller_pawn": "0x1806cc0",
+          "current_camera": "0x671bb0",
+          "director": "0x40d79c8",
+          "director_state": "0x40d79d0",
+          "entity_factory": "0x40a9898",
+          "entity_factory_type": "0x2d581d8",
+          "entity_system": "0x40aafa0",
+          "entity_system_type": "0x2d5b920",
+          "game_resources": "0x421a388",
+          "input_service": "0x34f7388",
+          "local_pawn": "0x183bb10",
+          "loop_delegate": "0x40b0aa8",
+          "loop_delegate_type": "0x2d687e0",
+          "loop_dependency": "0x429a768",
+          "loop_factory": "0x35f78d0",
+          "loop_factory_type": "0x2d67028",
+          "loop_service": "0x429a600",
+          "loop_state": "0x35fef10",
+          "loop_type": "0x2d68790",
+          "manifest_task_type": "0x29ea898",
+          "observer_controller": "0x1944c10",
+          "observer_pawn_type": "0x28d7b18",
+          "observer_services_type": "0x295daa0",
+          "observer_slot": "0x18086e0",
+          "panels": "0x40f6908",
+          "panorama_client": "0x429a540",
+          "panorama_engine": "0x4230340",
+          "physics": "0x429a660",
+          "render_device": "0x429a570",
+          "scene_system": "0x429a5c0",
+          "scene_utils": "0x429a5d0",
+          "select_director": "0x64a6a0",
+          "server_engine": "0x429a6d0",
+          "set_abs_angles": "0xb659f0",
+          "set_abs_origin": "0xb65ab0",
+          "set_camera_angles": "0x6a8490",
+          "set_view_angles": "0x1a50480",
+          "startup": "0x3b01488",
+          "subclass_system": "0x3539130",
+          "subclass_system_type": "0x29eaf28",
+          "system_event_count": "0x3bc53c8",
+          "system_event_table": "0x3bc53d0",
+          "ui_layout": "0x299a8d0",
+          "ui_root": "0x2dd5e88",
+          "view_owner": "0x40e06d0"
+        },
+        "server": {
+          "base_options_type": "0x317ff60",
+          "boundary_event": "0x39deb80",
+          "config_owner": "0x4562fd8",
+          "config_owner_type": "0x2d1fba0",
+          "config_type": "0x2d1fcb8",
+          "configure_local": "0x1da2f70",
+          "convars": "0x4820cc8",
+          "decals": "0x39e4b30",
+          "decals_type": "0x3167ae8",
+          "entities": "0x4564608",
+          "init_payload": "0x23738d0",
+          "init_session": "0x1becff0",
+          "jobs": "0x39e6780",
+          "jobs_type": "0x316f2e8",
+          "level_data": "0x4820da0",
+          "level_service": "0x45635e0",
+          "local_ready": "0x38d18e0",
+          "local_registry": "0x38d18b0",
+          "lookup_local": "0x821cc0",
+          "loop_delegate": "0x456b198",
+          "loop_factory": "0x39e86e0",
+          "loop_factory_type": "0x317d530",
+          "loop_type": "0x31800b0",
+          "manifest_task_type": "0x2e023d0",
+          "pending_jobs": "0x4821a20",
+          "session_message_type": "0x31248c0",
+          "session_options_type": "0x317fff0",
+          "startup_count": "0x472eb18",
+          "startup_objects": "0x472eb10",
+          "subclass_factory": "0x3923d18",
+          "subclass_registry": "0x3923c00",
+          "subclass_system": "0x3923be0",
+          "subclass_system_type": "0x2e03008",
+          "update_jobs": "0x1d47390"
+        },
+        "panorama": {
+          "engine_type": "0x4c1a30",
+          "window_type": "0x4c2568"
+        },
+        "panoramauiclient": {
+          "ui_engine": "0x27c200"
+        }
+      },
+      "measurement": {
+        "render_type": "0x29a3e18",
+        "enable_rendering": "0xaf2640"
+      },
+      "extended_build": {
+        "build": 27678042,
+        "version": 6965
       }
     }
   ]

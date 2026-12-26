@@ -280,7 +280,9 @@ def verify_result(output, options, practice=None, requested=None):
         and receipt["labels_produced"] is False,
         "Unrecognized capture type",
     )
-    confirm_world(receipt["index"]["groups"], practice=practice is not None)
+    confirm_world(
+        receipt["index"]["groups"], practice=practice is not None, build=shot["build"]
+    )
     if practice is None:
         requested = shot_for(
             options.plan, options.view, options.game, options.demo, options.rewrite

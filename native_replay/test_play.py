@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from client_plan import (
+    confirm_world,
     header,
     inspect_recording,
     module_catalog,
@@ -31,6 +32,28 @@ SETUP = b"\xff\xff\xff\xff\x0f"
 
 def save(path, payload):
     path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+class PracticeWorld(unittest.TestCase):
+    def test_require_the_installed_midtown_groups_in_order(self):
+        root = ["dl_midtown"]
+        current = root + ["maps/dl_midtown"] * 6
+        confirm_world(current, practice=True, build=27678042)
+        confirm_world(root, practice=True, build=27671643)
+        with self.assertRaises(ValueError):
+            confirm_world(current, practice=True, build=27671643)
+        with self.assertRaises(ValueError):
+            confirm_world(current, practice=False, build=27678042)
+        for groups in (
+            root,
+            current[:-1],
+            current + ["maps/dl_midtown"],
+            current[:-1] + ["maps/other"],
+            ["start", *current],
+            current[::-1],
+        ):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                confirm_world(groups, practice=True, build=27678042)
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows worker")

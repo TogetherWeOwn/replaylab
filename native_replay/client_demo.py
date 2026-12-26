@@ -220,7 +220,7 @@ def start_player(rt: Runtime, path: Path, recording: Recording):
     return p
 
 
-def load_world(p: Player, level):
+def load_world(p: Player, level, build):
     rt = p.runtime
     host, jobs, local, client_api = rt.host, p.jobs, p.local, rt.client
     resource = host.interfaces["GameResourceServiceClientV001"]
@@ -274,7 +274,7 @@ def load_world(p: Player, level):
                 invoke(ref, 1, None)
         group_names.append(name.decode("ascii"))
     require(level in ("dl_midtown", "start"), "Unexpected replay level")
-    confirm_world(group_names, practice=level == "dl_midtown")
+    confirm_world(group_names, practice=level == "dl_midtown", build=build)
     require(
         invoke(groups, 3, I, (I, 0)) == 1 and invoke(jobs[4], 3, I, (I, 0)) == 1,
         "World or shaders are not ready",
@@ -407,7 +407,7 @@ def playback(rt: Runtime, path: Path, recording: Recording, shot: Shot):
             not pkt and B.from_address(p.jobs[2] + 0x68).value,
             "Missing startup resources",
         )
-        groups = load_world(p, recording.level)
+        groups = load_world(p, recording.level, shot.build)
         with activate(p, groups) as world:
             for j in range(i, recording.signon + 1):
                 pkt = p.read()

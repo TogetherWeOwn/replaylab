@@ -289,12 +289,17 @@ fn bindings(files: &BTreeMap<String, String>, profile: &str) -> Result<Option<Ex
     Ok(variant.extended_build)
 }
 
-fn recorded_world(groups: &Value, match_id: Option<u32>) -> bool {
+fn recorded_world(groups: &Value, match_id: Option<u32>, build: u64) -> bool {
     let Some(groups) = groups.as_array() else {
         return false;
     };
     match match_id {
-        None => groups.len() == 1 && groups[0] == "dl_midtown",
+        None => {
+            let expected = if build == 27678042 { 7 } else { 1 };
+            groups.len() == expected
+                && groups[0] == "dl_midtown"
+                && groups[1..].iter().all(|name| name == "maps/dl_midtown")
+        }
         Some(_) => {
             (2..=4096).contains(&groups.len())
                 && groups[0] == "start"
@@ -402,7 +407,7 @@ impl Receipt {
                 && (3..6).all(
                     |i| ((f.camera[i] - s.pose[i] + 180.).rem_euclid(360.) - 180.).abs() < 0.05
                 )
-                && recorded_world(&self.index["groups"], s.match_id)
+                && recorded_world(&self.index["groups"], s.match_id, s.build)
                 && self.index["last_tick"]
                     .as_u64()
                     .is_some_and(|t| t >= u64::from(s.tick)),
@@ -708,13 +713,13 @@ mod tests {
     #[test]
     fn public_and_practice_worlds_cannot_substitute_for_each_other() {
         let local = json!(["dl_midtown"]);
-        assert!(recorded_world(&local, None));
-        assert!(!recorded_world(&local, Some(1)));
+        assert!(recorded_world(&local, None, 27671643));
+        assert!(!recorded_world(&local, Some(1), 27671643));
         for extra in [0, 6, 12] {
             let mut groups = vec!["start", "dl_midtown"];
             groups.resize(2 + extra, "maps/dl_midtown");
-            assert!(recorded_world(&json!(groups), Some(1)));
-            assert!(!recorded_world(&json!(groups), None));
+            assert!(recorded_world(&json!(groups), Some(1), 27671643));
+            assert!(!recorded_world(&json!(groups), None, 27671643));
         }
         for groups in [
             json!(null),
@@ -724,8 +729,27 @@ mod tests {
             json!(["start", "dl_midtown", "start"]),
             json!(["start", "dl_midtown", "maps/other"]),
         ] {
-            assert!(!recorded_world(&groups, Some(1)));
-            assert!(!recorded_world(&groups, None));
+            assert!(!recorded_world(&groups, Some(1), 27671643));
+            assert!(!recorded_world(&groups, None, 27671643));
+        }
+    }
+
+    #[test]
+    fn practice_world_matches_the_installed_midtown_build() {
+        let mut groups = vec!["dl_midtown"];
+        groups.resize(7, "maps/dl_midtown");
+        assert!(recorded_world(&json!(groups), None, 27678042));
+        assert!(!recorded_world(&json!(groups), Some(1), 27678042));
+        assert!(!recorded_world(&json!(groups), None, 27671643));
+        for count in [1, 6, 8] {
+            let mut changed = groups.clone();
+            changed.resize(count, "maps/dl_midtown");
+            assert!(!recorded_world(&json!(changed), None, 27678042));
+        }
+        for i in 0..groups.len() {
+            let mut changed = groups.clone();
+            changed[i] = "maps/other";
+            assert!(!recorded_world(&json!(changed), None, 27678042));
         }
     }
 

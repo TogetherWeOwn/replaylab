@@ -94,9 +94,13 @@ def confirm_pose(view, requested):
     )
 
 
-def confirm_world(groups, *, practice):
+def confirm_world(groups, *, practice, build):
     if practice:
-        require(groups == ["dl_midtown"], "Unexpected practice world")
+        subgroups = 6 if build == 27678042 else 0
+        require(
+            groups == ["dl_midtown"] + ["maps/dl_midtown"] * subgroups,
+            "Unexpected practice world",
+        )
     else:
         require(
             isinstance(groups, list)

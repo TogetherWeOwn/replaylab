@@ -32,7 +32,7 @@ Widths of 640 and 1280 produce 16:9 images. These are native render sizes, separ
 
 ### Turn off spectator highlights
 
-For an original public match on client 6961 (Steam 27669078) or 6962 (Steam 27671643), add `--measure --no-spectator-glow` to the capture command. Omit `--rewrite`. The client turns off the player and trooper outlines for this worker only. Review any remaining color changes under [client dataset checks](client-dataset.md#check-for-spectator-highlights). The option leaves the installation and camera plan unchanged.
+For an original public match on client 6961 (Steam 27669078), 6962 (Steam 27671643), or 6965 (Steam 27678042), add `--measure --no-spectator-glow` to the capture command. Omit `--rewrite`. The client turns off the player and trooper outlines for this worker only. Review any remaining color changes under [client dataset checks](client-dataset.md#check-for-spectator-highlights). The option leaves the installation and camera plan unchanged.
 
 ## Frame processing
 

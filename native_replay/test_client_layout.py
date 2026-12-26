@@ -121,6 +121,27 @@ class ClientLayouts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Steam build"):
             select_layout(self.variants, before, steam_build=27671643)
 
+    def test_6965_requires_the_complete_pair_and_matching_steam_build(self):
+        before = next(
+            v["hashes"]
+            for v in self.variants
+            if v.get("extended_build", {}).get("build") == 27671643
+        )
+        after = before | {
+            "client": "e1afea21fd2ad66380e0eef49b1e83e2539b3f2c4776e8f39e11f5b2db089f14",
+            "server": "ca17da04420939b6a752098b6c7ec4cffda152d620c510a1ba6cc426d82b6bbd",
+        }
+        for module in ("client", "server"):
+            with self.subTest(module=module), self.assertRaises(ValueError):
+                select_layout(self.variants, before | {module: after[module]})
+        layout = select_layout(self.variants, after, steam_build=27678042)
+        self.assertEqual(layout["client"].observer_pawn_type, 0x28D7B18)
+        self.assertEqual(layout["server"].pending_jobs, 0x4821A20)
+        with self.assertRaisesRegex(ValueError, "Steam build"):
+            select_layout(self.variants, after, steam_build=27671643)
+        with self.assertRaisesRegex(ValueError, "Steam build"):
+            select_layout(self.variants, before, steam_build=27678042)
+
     def test_incomplete_or_unknown_build_never_selects_the_closest_layout(self):
         variants = self.variants
         for version in variants:
