@@ -342,6 +342,12 @@ pub fn verify_job(job: &Path, root: &Path, row: &Value, path: &Path, key: &str) 
     let inputs = document(&work.join("inputs.json"))?;
     let config = document(&job.join("job.json"))?;
     let selection = document(&root.join("review-classes.json"))?;
+    if let Some(keys) = inputs.get("render_classes") {
+        ensure!(
+            *keys == selection && *keys == document(&work.join("render-classes.json"))?,
+            "Renderer inputs changed"
+        );
+    }
     let split = if config["test"]
         .as_array()
         .is_some_and(|v| v.contains(&row["match"]))
@@ -364,6 +370,12 @@ pub fn verify_job(job: &Path, root: &Path, row: &Value, path: &Path, key: &str) 
     let batch = work.join(format!("{mid}-{key}"));
     let plan_bytes = fs::read(batch.join("event-plan.json"))?;
     let plan: Value = serde_json::from_slice(&plan_bytes)?;
+    ensure!(
+        plan.get("render_classes")
+            .or_else(|| plan["options"].get("render_classes"))
+            == inputs.get("render_classes"),
+        "Renderer selection differs from event plan"
+    );
     let dir = batch.join(format!("view-{index:06}"));
     let result = document(&dir.join("result.json"))?;
     let capture = dir.join("capture");

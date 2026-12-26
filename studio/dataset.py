@@ -89,13 +89,37 @@ def needs_review(config):
 EVENTS = {"soul_ready": "orb", "deadhead": "deadhead"}
 
 
+def resolved(config):
+    keys = config["classes"]
+    return requested(keys) if keys in (["*"], ["all"], ["everything"]) else list(keys)
+
+
+def render_args(c):
+    return (
+        ["--render-classes", ",".join(c["render_classes"])]
+        if c.get("render_classes")
+        else []
+    )
+
+
+def check_render(doc, c):
+    want = c.get("render_classes")
+    actual = doc.get("render_classes", doc.get("options", {}).get("render_classes"))
+    require(actual == want, "Renderer selection changed or not acknowledged")
+
+
+def measured(c):
+    return [] if c["classes"] == [] else selected(c["classes"])
+
+
 def capture_config(config):
+    config = config | {"render_classes": resolved(config)}
     if not needs_review(config):
         return config
     keys = requested(config["classes"])
     measured = [k for k in keys if k in SELECTABLE]
     return config | {
-        "classes": measured or ["*"],
+        "classes": measured,
         "events": [k for k in keys if k in EVENTS],
         "fight_views": any(k not in EVENTS for k in keys),
     }
@@ -143,11 +167,13 @@ def event_batches(mid, c, source, digest, work, plan_only=False, *, holds=None):
                 c["stop"],
                 "--limit",
                 min(c["max_views"] or 128, 128),
+                *render_args(c),
                 *(["--plan-only"] if plan_only else []),
                 build=c["build"],
                 quiet=True,
             )
         plan = read(folder / "event-plan.json")
+        check_render(plan, c)
         require(
             plan["source"] == source
             and plan["demo"] == digest
@@ -361,7 +387,7 @@ def choose(views, cfg, mid, queue=()):
         for i, v in enumerate(views)
         if cfg["start"] <= v["tick"] < cfg["stop"] and 0 not in v.get("rays", [])
     ]
-    preferred = selected(cfg["classes"])
+    preferred = measured(cfg)
     candidates.sort(
         key=lambda i: (views[i]["class"] not in preferred, views[i]["tick"])
     )
@@ -420,7 +446,7 @@ def resolve(c):
         f"No renderer profile for Steam build {source['build']} and client {source['client']}. "
         "Use builds to find a supported game copy.",
     )
-    if any(key in EXTRA_CLASSES for key in selected(c["classes"])):
+    if any(key in EXTRA_CLASSES for key in measured(c)):
         require(
             (source["build"], source["client"]) == (27678042, 6965),
             "Additional objectives need the verified 6965 build",
@@ -499,7 +525,7 @@ def plan_for(mid, c, source, digest):
 def batches(c, source, records, work):
     if not c.get("fight_views", True):
         return
-    extras = [k for k in selected(c["classes"]) if k in EXTRA_CLASSES]
+    extras = [k for k in measured(c) if k in EXTRA_CLASSES]
     for mid, digest in records.items():
         plan, ids = plan_for(mid, c, source, digest)
         planned = read(plan / "views.json")
@@ -508,7 +534,8 @@ def batches(c, source, records, work):
             prior = read(camera_file)
             require(
                 prior["plan"] == sha(plan / "views.json")
-                and prior["queue"] == sha(plan / "queue.json"),
+                and prior["queue"] == sha(plan / "queue.json")
+                and prior.get("render_classes") == c.get("render_classes"),
                 "Camera plan changed",
             )
             ids = prior["ids"]
@@ -521,6 +548,11 @@ def batches(c, source, records, work):
                     "ids": ids,
                     "plan": sha(plan / "views.json"),
                     "queue": sha(plan / "queue.json"),
+                    **(
+                        {"render_classes": c["render_classes"]}
+                        if c.get("render_classes")
+                        else {}
+                    ),
                 },
             )
         print(f"Match {mid} · {len(ids)} cameras", flush=True)
@@ -537,6 +569,7 @@ def batches(c, source, records, work):
                 "--views",
                 ",".join(map(str, views)),
                 "--no-spectator-glow",
+                *render_args(c),
             ]
             if extras:
                 args.extend(["--extra-targets", ",".join(extras)])
@@ -546,6 +579,7 @@ def batches(c, source, records, work):
                 args.append("--share-scene")
             if (folder / "batch.json").exists():
                 client = read(folder / "batch.json")["client"]
+                check_render(client, c)
                 require(
                     client["views"] == views
                     and client.get("extra_targets", []) == extras,
@@ -558,6 +592,7 @@ def batches(c, source, records, work):
             with lock(STORE / "render"):
                 native("client-batch", folder, *args, build=c["build"], quiet=True)
             doc = read(folder / "summary.json")
+            check_render(read(folder / "batch.json")["client"], c)
             require(
                 read(folder / "batch.json")["client"].get("extra_targets", []) == extras
                 and doc["matches"] == [mid]
@@ -586,7 +621,7 @@ def write_yaml(out, counts, names):
 
 
 def export(c, source, records, streams, out):
-    classes = selected(c["classes"])
+    classes = measured(c)
     names = {k: i for i, k in enumerate(classes)}
     size = c["size"]
     seen = set()
@@ -605,6 +640,11 @@ def export(c, source, records, streams, out):
                 item, why = sample(folder, row, source, records[mid], size)
                 if item:
                     s, image, digest, mask = item
+                    if c.get("render_classes"):
+                        require(
+                            all(o["class"] in names for o in s["objects"]),
+                            "Renderer returned a deselected measured actor",
+                        )
                     objects = [o for o in s["objects"] if o["class"] in names]
                     key = (tuple(s["camera"]), mask)
                     if not objects:
@@ -720,6 +760,7 @@ def verify_event(job, out, row, path, recordings):
     view = int(row["id"].rsplit("-", 1)[-1])
     batch = work / f"{mid}-{key}"
     plan = read(batch / "event-plan.json")
+    check_render(plan, inputs)
     folder = batch / f"view-{view:06}"
     result = read(folder / "result.json")
     capture = folder / "capture"
@@ -786,7 +827,11 @@ def verify_event(job, out, row, path, recordings):
 
 def verify(out, index=None, *, job_root=None):
     classes = read(out / "classes.json")
-    require(classes == selected(classes), "Incorrect class order")
+    require(
+        (not classes and (out / "review-classes.json").exists())
+        or classes == selected(classes),
+        "Incorrect class order",
+    )
     report = read(out / "report.json")
     mids = {}
     ids = set()
@@ -891,6 +936,21 @@ def generate(config, root):
             and (work / "inputs.json").exists()
             and not (work / "review-targets.json").exists()
         )
+        selection = work / "render-classes.json"
+        stamp = work / "inputs.json"
+        old = stamp.exists() and "render_classes" not in read(stamp)
+        if old:
+            require(not selection.exists(), "Legacy renderer selection changed")
+            c.pop("render_classes", None)
+            if not c["classes"]:
+                c["classes"] = ["*"]
+        elif selection.exists() or stamp.exists():
+            require(
+                selection.is_file() and read(selection) == resolved(job),
+                "Changed renderer selection",
+            )
+        else:
+            save(selection, resolved(job))
         if legacy:
             c = job | {"classes": ["all"]}
         if dest.exists():
@@ -901,9 +961,10 @@ def generate(config, root):
                     "Review selection changed",
                 )
             report = verify(dest)
+            check_render(report, c)
             require(
                 report["size"] == c["size"]
-                and read(dest / "classes.json") == selected(c["classes"]),
+                and read(dest / "classes.json") == measured(c),
                 "This export belongs to a different profile",
             )
             return report
@@ -919,6 +980,7 @@ def generate(config, root):
         identity = {
             "source": source,
             "recordings": {str(k): v for k, v in records.items()},
+            **({"render_classes": resolved(job)} if not old else {}),
         }
         stamp = work / "inputs.json"
         if stamp.exists():
@@ -937,6 +999,9 @@ def generate(config, root):
             report = export(
                 c, source, records, batches(c, source, records, work), stage
             )
+            if not old:
+                report["render_classes"] = resolved(job)
+                save(stage / "report.json", report)
             if c.get("events"):
                 with (stage / "held.jsonl").open("a", encoding="utf-8") as log:
                     for hold in event_holds:

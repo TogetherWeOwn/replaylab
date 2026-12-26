@@ -73,7 +73,13 @@ def renderer():
     )
     digest = sha(root / f"library/{mid}/{mid}.dem")
     plan = {"source": source, "match_id": mid, "demo": digest}
+    if op in ("event-batch", "client-batch") and "--resume" not in args:
+        render = option("--render-classes").split(",")
+        assert render and not set(render) & {"*", "all", "everything"}
+        with (root / "argv.jsonl").open("a") as log:
+            print(json.dumps([op, render, "--plan-only" in args]), file=log)
     if op == "event-batch":
+        plan["render_classes"] = render
         folder = Path(args[1])
         target = {
             "identity": "orb_window",
@@ -180,7 +186,10 @@ def renderer():
     assert option("--views") == "1,0"
     save(
         batch / "batch.json",
-        {"producer_sha256": sha(Path(__file__)), "client": {"views": [1, 0]}},
+        {
+            "producer_sha256": sha(Path(__file__)),
+            "client": {"views": [1, 0], "render_classes": render},
+        },
     )
     rows = []
     for i, tick in ((1, 2250), (0, 2100)):
@@ -214,6 +223,7 @@ def renderer():
         objects = [
             {"id": n, "class": k, "pixels": 100, "bbox": [100 + n, 80, 200 + n, 240]}
             for n, k in enumerate(["hero_1", "hero_6", "hero_52"])
+            if k in render
         ]
         study = {
             "group": f"match-{mid}",
@@ -254,6 +264,14 @@ def check():
         helper = root / "replaylab.exe"
         shutil.copy2(__file__, helper)
         helper.chmod(0o700)
+        for legacy in (
+            "replaylab-batch.exe",
+            "replaylab-entities.exe",
+            "replaylab-studio.exe",
+        ):
+            path = root / legacy
+            path.write_text("#!/bin/sh\nexit 9\n")
+            path.chmod(0o700)
         (root / "game/citadel").mkdir(parents=True)
         shutil.copyfile(Path(__file__).with_name("classes.json"), root / "classes.json")
         for mid in [10, 20, 30]:
@@ -318,6 +336,7 @@ def check():
         original.write_bytes(b"changed")
         run("run", profile, dest, valid=False)
         save(profile, job | {"classes": ["soul_ready"]})
+        run("plan", profile)
         run("run", profile, root / "orbs")
         blocked = root / "all-held"
         for _ in range(2):
@@ -375,6 +394,53 @@ def check():
         demo.write_bytes(prior)
         run("verify", mixed)
         run("run", profile, root / "orbs", valid=False)
+        calls = [
+            json.loads(line) for line in (root / "argv.jsonl").read_text().splitlines()
+        ]
+        for expected in [
+            ["client-batch", ["hero_52", "hero_1"], False],
+            ["event-batch", ["soul_ready"], True],
+            ["event-batch", ["soul_ready"], False],
+            ["event-batch", ["soul_ready", "hero_1"], False],
+            ["client-batch", ["soul_ready", "hero_1"], False],
+        ]:
+            assert expected in calls, (expected, calls)
+        import library
+        from unittest.mock import patch
+
+        with (
+            patch.multiple(library, BIN=helper, HOME=root),
+            patch.multiple(dataset, STORE=root / "Studio", LIB=root / "library"),
+        ):
+            keys = ["deadhead", "hero_1", "soul_ready"]
+            cfg = dataset.capture_config(
+                dataset.check({"classes": keys, "matches": [10], "reserve_gib": 1})
+            )
+            source = {"client": 6965, "build": 27678042}
+            work = root / "python"
+            work.mkdir()
+            digest = sha(demo)
+            list(dataset.event_batches(10, cfg, source, digest, work, plan_only=True))
+            list(dataset.batches(cfg, source, {10: digest}, work))
+            calls = [
+                json.loads(line)
+                for line in (root / "argv.jsonl").read_text().splitlines()
+            ]
+            assert calls[-3:] == [
+                ["event-batch", keys, True],
+                ["event-batch", keys, True],
+                ["client-batch", keys, False],
+            ]
+            batch = work / "10-00000/batch.json"
+            wrong = read(batch)
+            wrong["client"]["render_classes"].reverse()
+            save(batch, wrong)
+            try:
+                list(dataset.batches(cfg, source, {10: digest}, work))
+            except ValueError as exc:
+                assert "selection" in str(exc)
+            else:
+                raise AssertionError("Changed render selection accepted")
         print(
             "Verified synthetic batches, exact filtering, holdouts, resume, reviews, previews and ZIP"
         )

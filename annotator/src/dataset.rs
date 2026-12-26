@@ -181,6 +181,17 @@ impl<'a> Export<'a> {
         );
         let objects = study["objects"].as_array().context("Missing objects")?;
         let catalog = crate::studio::entities()?;
+        if read(&batch.join("batch.json"))?["client"]
+            .get("render_classes")
+            .is_some()
+        {
+            ensure!(
+                objects
+                    .iter()
+                    .all(|obj| self.keys.iter().any(|key| obj["class"] == *key)),
+                "Renderer returned a deselected measured actor"
+            );
+        }
         ensure!(
             !objects.is_empty()
                 && objects
@@ -277,7 +288,12 @@ impl<'a> Export<'a> {
         }
         Ok(())
     }
-    pub fn finish(self, source: &Value, review: Option<&[String]>) -> Result<Value> {
+    pub fn finish(
+        self,
+        source: &Value,
+        review: Option<&[String]>,
+        render: Option<&[String]>,
+    ) -> Result<Value> {
         ensure!(
             !self.images.is_empty() || !self.events.is_empty(),
             "No eligible frames"
@@ -288,6 +304,9 @@ impl<'a> Export<'a> {
             data::source_yaml(&self.keys, &splits),
         )?;
         let mut report = json!({"source":source,"mode":"automatic_free_camera","size":self.size,"images":self.images,"boxes":self.boxes,"skipped":self.skipped,"reviewed_by_person":false});
+        if let Some(keys) = render {
+            report["render_classes"] = json!(keys);
+        }
         if let Some(keys) = review {
             save(&self.root.join("review-classes.json"), &json!(keys))?;
             save(&self.root.join("events.json"), &json!(self.events))?;
@@ -310,7 +329,8 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
     let size = serde_json::from_value(report["size"].clone())?;
     let keys: Vec<String> = serde_json::from_value(read(&root.join("classes.json"))?)?;
     ensure!(
-        !keys.is_empty() && crate::batch::selection(&keys)?.measured == keys,
+        (keys.is_empty() && root.join("review-classes.json").is_file())
+            || (!keys.is_empty() && crate::batch::selection(&keys)?.measured == keys),
         "Invalid class map"
     );
     let mut counts = BTreeMap::<String, usize>::new();
@@ -489,7 +509,7 @@ pub fn filter(root: &Path, out: &Path, names: &[String], draw: bool) -> Result<(
         .get("No selected class")
         .copied()
         .unwrap_or_default();
-    let mut filtered = export.finish(&report["source"], None)?;
+    let mut filtered = export.finish(&report["source"], None, None)?;
     filtered["parent"] = json!(sha(&root.join("audit.jsonl"))?);
     filtered["filtered_out"] = json!(ignored);
     filtered["skipped"] = report["skipped"].clone();

@@ -143,6 +143,12 @@ class TestStudio(unittest.TestCase):
             with patch.object(lib, "BIN", original):
                 self.assertEqual(lib.batch_program(p, []), original)
                 self.assertEqual(lib.batch_program(p, ["--share-scene"]), fast)
+                self.assertEqual(
+                    lib.batch_program(
+                        p, ["--share-scene", "--render-classes", "hero_1"]
+                    ),
+                    original,
+                )
                 current = p / "replaylab-studio.exe"
                 current.write_bytes(b"latest")
                 self.assertEqual(lib.batch_program(p, []), current)
@@ -319,6 +325,7 @@ class TestStudio(unittest.TestCase):
                     self.assertEqual(command, "event-batch")
                     self.assertEqual(args[args.index("--kind") + 1], kind)
                     self.assertEqual(args[args.index("--start") + 1], 2000)
+                    self.assertEqual(args[args.index("--render-classes") + 1], key)
                     folder = args[1]
                     capture = folder / "view-000000/capture"
                     capture.mkdir(parents=True)
@@ -357,6 +364,7 @@ class TestStudio(unittest.TestCase):
                         "demo": "demo",
                         "rows": [target],
                         "options": {"kind": kind},
+                        "render_classes": [key],
                     }
                     lib.save(folder / "event-plan.json", plan)
                     receipt = {
