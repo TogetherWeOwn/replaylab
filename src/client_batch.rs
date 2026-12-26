@@ -236,7 +236,8 @@ impl Worker {
 
     fn draw(
         &self,
-        job: &Planned,
+        plan: &Path,
+        demo: &Path,
         view: u32,
         also: &[u32],
         capture: &Path,
@@ -248,9 +249,9 @@ impl Worker {
             .arg("--game")
             .arg(&self.game)
             .arg("--demo")
-            .arg(&job.demo.path)
+            .arg(demo)
             .arg("--plan")
-            .arg(&job.plan)
+            .arg(plan)
             .arg("--view")
             .arg(view.to_string())
             .args(["--width", "1280", "--measure", "--output"])
@@ -288,7 +289,14 @@ impl Worker {
                 let staging = tempfile::tempdir_in(&job.root)?;
                 let output = staging.path().join("group");
                 eprintln!("Sharing scene for cameras {group:?}");
-                if let Some(rejection) = self.draw(job, group[0], &group[1..], &output, true)? {
+                if let Some(rejection) = self.draw(
+                    &job.plan,
+                    &job.demo.path,
+                    group[0],
+                    &group[1..],
+                    &output,
+                    true,
+                )? {
                     eprintln!(
                         "Retrying separately after a held view. {}",
                         rejection.reason
@@ -579,7 +587,9 @@ impl Camera {
                 "Missing previously captured view"
             );
             fs::create_dir_all(&dir)?;
-            if let Some(reason) = worker.draw(job, index, &[], &capture, no_glow)? {
+            if let Some(reason) =
+                worker.draw(&job.plan, &job.demo.path, index, &[], &capture, no_glow)?
+            {
                 persist(&rejection, &reason)?;
             }
         }
@@ -866,5 +876,184 @@ mod tests {
             assert!(check(&other, true, 8).is_err(), "{key}");
         }
         Ok(())
+    }
+}
+
+#[derive(Args)]
+pub(crate) struct EventBatch {
+    #[arg(long)]
+    plan_only: bool,
+    index: PathBuf,
+    out: PathBuf,
+    #[arg(long)]
+    match_id: u32,
+    #[arg(long, value_enum)]
+    kind: crate::plan::events::Kind,
+    #[arg(long, default_value_t = 0)]
+    start: u32,
+    #[arg(long, default_value_t = u32::MAX)]
+    stop: u32,
+    #[arg(long, default_value_t = 8)]
+    limit: usize,
+}
+
+impl EventBatch {
+    pub(crate) fn run(self, home: &Path) -> Result<()> {
+        use crate::plan::events::{self, Kind};
+        ensure!(
+            self.kind != Kind::Pickup && self.start < self.stop,
+            "Expected an orb or Deadhead interval"
+        );
+        let (citadel, source) = install::identity()?;
+        let game = citadel.parent().context("Game root")?;
+        super::check_client_output(&self.out, game)?;
+        let demo = home
+            .join("library")
+            .join(self.match_id.to_string())
+            .join(format!("{}.dem", self.match_id));
+        let digest = sha(&demo)?;
+        let args = events::Events {
+            index: self.index,
+            out: PathBuf::new(),
+            kind: self.kind,
+            isolated: true,
+            limit: self.limit,
+            before: false,
+            paired: false,
+            from_study: false,
+            subclass: None,
+            state: None,
+            tick: None,
+            actor: None,
+        };
+        let mut plan = events::sample(home, &args, None, Some(self.start..self.stop))?;
+        ensure!(
+            plan["match_id"] == self.match_id
+                && plan["source"] == json!(source)
+                && plan["demo"] == digest,
+            "Event index changed"
+        );
+        plan["status"] = json!("studio_event_review");
+        plan["interval"] = json!([self.start, self.stop]);
+        plan["producer_sha256"] = json!(sha(&std::env::current_exe()?)?);
+        fs::create_dir_all(&self.out)?;
+        let file = self.out.join("event-plan.json");
+        persist(&file, &plan)?;
+        if self.plan_only {
+            return Ok(());
+        }
+        let queue = sha(&file)?;
+        let mode = CaptureMode::open(&self.out, game)?;
+        let mut results = Vec::new();
+        for (i, row) in plan["rows"]
+            .as_array()
+            .context("Missing event rows")?
+            .iter()
+            .enumerate()
+        {
+            let view = i as u32;
+            let dir = self.out.join(format!("view-{view:06}"));
+            let capture = dir.join("capture");
+            let result = dir.join("result.json");
+            let rejection = dir.join("rejection.json");
+            for path in [&dir, &capture, &result, &rejection] {
+                ensure!(!path.is_symlink(), "Unexpected link in event batch");
+            }
+            if !capture.exists() && !rejection.exists() {
+                let CaptureMode::Open(worker) = &mode else {
+                    bail!("Missing event capture")
+                };
+                ensure!(!result.exists(), "Lost event capture");
+                fs::create_dir_all(&dir)?;
+                if let Some(reason) = worker.draw(&self.out, &demo, view, &[], &capture, true)? {
+                    persist(&rejection, &reason)?;
+                }
+            }
+            let mut item =
+                json!({"view":view,"match":self.match_id,"tick":row["tick"],"queue":queue});
+            if rejection.exists() {
+                ensure!(!capture.exists(), "Rejected event has a capture");
+                let held: Rejection = read(&rejection)?;
+                held.check()?;
+                item["status"] = json!("held");
+                item["reason"] = json!(format!(
+                    "Match {} tick {} target #{} serial {}: {}",
+                    self.match_id, row["tick"], row["target"], row["serial"], held.reason
+                ));
+                eprintln!("{}", item["reason"]);
+            } else {
+                let frame: Value = read(&capture.join("frame.json"))?;
+                let proof: Value = read(&capture.join("visibility.json"))?;
+                let image = sha(&capture.join("frame.png"))?;
+                let data = &frame["source"];
+                let target: crate::transient::Target =
+                    serde_json::from_value(row["identity"].clone())?;
+                let runtime = &frame["frame"]["subjects"][1];
+                let expected_class = match target {
+                    crate::transient::Target::OrbWindow => ["CItemXP@@", "C_ItemXP@@"],
+                    crate::transient::Target::Deadhead => [
+                        "CNecro_HauntingSkullEntity@@",
+                        "C_Necro_HauntingSkullEntity@@",
+                    ],
+                };
+                let pose = json!([
+                    row["position"][0],
+                    row["position"][1],
+                    row["position"][2],
+                    row["angles"][0],
+                    row["angles"][1],
+                    0
+                ]);
+                let camera: Camera = serde_json::from_value(
+                    json!({"tick":row["tick"],"engine":row["engine"],"pose":pose,
+                    "hero":[row["event"]["snapshots"][0]["entity"],row["event"]["snapshots"][0]["serial"]],
+                    "unit":[row["target"],row["serial"]]}),
+                )?;
+                camera.check(
+                    &frame,
+                    self.match_id,
+                    &digest,
+                    view,
+                    true,
+                    number(&proof["schema"])?,
+                )?;
+                ensure!(
+                    frame["png_sha256"] == image
+                        && frame["visibility_sha256"] == sha(&capture.join("visibility.json"))?
+                        && data["build"] == source.build
+                        && data["version"] == source.client
+                        && frame["frame"]["tick"] == row["tick"]
+                        && frame["frame"]["engine_tick"] == row["engine"]
+                        && frame["frame"]["observer_mode"] == 4
+                        && data["unit"]["identity"] == row["identity"]
+                        && data["unit"]["tick"] == row["tick"]
+                        && data["unit"]["engine_tick"] == row["engine"]
+                        && frame["frame"]["subjects"][1]["identity"] == row["identity"]
+                        && runtime["event_class"]
+                            .as_str()
+                            .is_some_and(|s| expected_class.contains(&s))
+                        && frame["frame"]["subjects"][1]["entity"] == row["target"]
+                        && frame["frame"]["subjects"][1]["serial"] == row["serial"]
+                        && proof["display"]["citadel_player_glow_disabled"] == true
+                        && proof["display"]["citadel_trooper_glow_disabled"] == true,
+                    "Event receipt changed"
+                );
+                item["status"] = json!("proposal");
+                item["class"] = json!(target.key());
+                item["receipt"] = json!({"requested":row,"runtime":frame["frame"]["subjects"][1],"png_hash":image,"match_id":self.match_id,"demo_sha256":digest,
+                    "reported_demo_tick":camera.tick,"reported_engine_tick":camera.engine,"dimensions":[1280,720],"view":"clean",
+                    "evidence":crate::transient::Evidence::Proposal{queue:queue.clone(),capture:sha(&capture.join("frame.json"))?}});
+            }
+            persist(&result, &item)?;
+            results.push(item);
+        }
+        ensure!(
+            sha(&demo)? == digest && sha(&file)? == queue && install::identity()?.1 == source,
+            "Changed event inputs"
+        );
+        persist(
+            &self.out.join("summary.json"),
+            &json!({"source":source,"matches":[self.match_id],"demo":digest,"views":results,"labels_produced":0}),
+        )
     }
 }

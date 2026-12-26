@@ -1,4 +1,5 @@
 //! Review suggestions only. A replay projection is not a visible silhouette.
+use crate::transient::{Evidence, Target as Kind, bullet};
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ struct Capture {
     dimensions: Option<[u32; 2]>,
     view: Option<String>,
     requested: Target,
+    evidence: Option<Evidence>,
 }
 
 #[derive(Deserialize)]
@@ -180,7 +182,8 @@ fn capture(path: &Path) -> Result<Option<(Capture, Vec<u8>)>> {
         c.png_hash == hash
             && t.tick == c.reported_demo_tick
             && c.reported_engine_tick.is_none_or(|v| v == t.engine)
-            && c.dimensions.is_none_or(|v| v == [2560, 1440])
+            && c.dimensions
+                .is_none_or(|v| v == [2560, 1440] || (v == [1280, 720] && c.evidence.is_some()))
             && t.mode == "fly"
             && c.view.as_deref().is_none_or(|v| v == "clean")
             && t.center.iter().all(|v| (0.0..1.0).contains(v)),
@@ -263,6 +266,23 @@ pub fn suggest(path: &Path) -> Result<Vec<(String, [u32; 4])>> {
         return Ok(vec![]);
     }
     let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.into_rgb8();
+    if c.dimensions == Some([1280, 720]) {
+        ensure!(
+            image.dimensions() == (1280, 720),
+            "Event dimensions changed"
+        );
+        let enlarged =
+            image::imageops::resize(&image, 2560, 1440, image::imageops::FilterType::Nearest);
+        return Ok(shell(&enlarged, c.requested.center)
+            .map(|[l, t, r, b]| {
+                (
+                    "soul_ready".into(),
+                    [l / 2, t / 2, r.div_ceil(2), b.div_ceil(2)],
+                )
+            })
+            .into_iter()
+            .collect());
+    }
     ensure!(
         image.dimensions() == (2560, 1440),
         "Expected original 2560 by 1440 event capture"
@@ -293,28 +313,246 @@ fn bullet_hit(c: &Capture, report: &Value, state: u64) -> bool {
                 && frame["engine"] == t.engine
                 && frame["event"]["state"] == state
                 && frame["event"]["hp"] == t.event["hp"]
-                && life["entity"] == t.target
-                && life["serial"] == t.serial
-                && life["launch"].is_null()
-                && life["messages"].as_array().is_some_and(|messages| {
-                    messages.iter().any(|m| {
-                        m["channel"] == "damage"
-                            && m["in_stream"] == true
-                            && m["attacker_kind"] == "CCitadelPlayerPawn"
-                            && m["damage_type"] == 1
-                            && matches!(m["attacker_team"].as_u64(), Some(2 | 3))
-                            && matches!(m["team"].as_u64(), Some(2 | 3))
-                            && m["team"] != m["attacker_team"]
-                            && m["skull_state"] == state
-                            && m["health_lost"].as_i64().is_some_and(|n| n > 0)
-                            && m["server_net"]
-                                .as_u64()
-                                .zip(m["callback_net"].as_u64())
-                                .is_some_and(|(a, b)| a.abs_diff(b) <= 1)
-                    })
-                })
+                && bullet(life, t.target, t.serial, state)
         })
     })
+}
+
+fn document(path: &Path) -> Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+/// Check both directions before consuming any proposals, even on legacy jobs.
+pub fn inventory(root: &Path, report: &Value) -> Result<Option<Vec<Value>>> {
+    let manifest = root.join("events.json");
+    let dir = root.join("events");
+    let present = manifest.try_exists()?;
+    ensure!(
+        present == report.get("proposals").is_some()
+            && (present || (!dir.try_exists()? && report.get("event_holds").is_none())),
+        "Event inventory changed"
+    );
+    if !present {
+        return Ok(None);
+    }
+    let rows: Vec<Value> = serde_json::from_slice(&fs::read(manifest)?)?;
+    ensure!(report["proposals"] == rows.len(), "Event count changed");
+    let mut count = 0;
+    if dir.try_exists()? {
+        ensure!(dir.symlink_metadata()?.is_dir(), "Invalid events directory");
+        for split in fs::read_dir(dir)? {
+            let split = split?;
+            ensure!(
+                split.file_type()?.is_dir()
+                    && crate::data::split_ok(&split.file_name().to_string_lossy()),
+                "Invalid event folder"
+            );
+            for file in fs::read_dir(split.path())? {
+                ensure!(file?.file_type()?.is_file(), "Invalid event file");
+                count += 1;
+            }
+        }
+    }
+    ensure!(count == rows.len() * 2, "Untracked event file");
+    Ok(Some(rows))
+}
+
+/// Tie a Studio proposal to the original batch, not just its adjacent JSON copy.
+pub fn verify_job(job: &Path, root: &Path, row: &Value, path: &Path, key: &str) -> Result<()> {
+    let receipt = document(&path.with_extension("json"))?;
+    let request = &receipt["requested"];
+    let mid = row["match"].as_u64().context("Missing event match")?;
+    let tick = request["tick"].as_u64().context("Missing event tick")?;
+    ensure!(
+        mid > 0
+            && tick > 0
+            && row["class"] == key
+            && receipt["match_id"] == mid
+            && receipt["png_hash"] == row["image"]
+            && receipt["reported_demo_tick"] == tick
+            && receipt["reported_engine_tick"] == request["engine"],
+        "Event manifest disagrees with receipt"
+    );
+    let work = job.join("work");
+    let inputs = document(&work.join("inputs.json"))?;
+    let config = document(&job.join("job.json"))?;
+    let selection = document(&root.join("review-classes.json"))?;
+    let split = if config["test"]
+        .as_array()
+        .is_some_and(|v| v.contains(&row["match"]))
+    {
+        "test"
+    } else if config["validation"]
+        .as_array()
+        .is_some_and(|v| v.contains(&row["match"]))
+    {
+        "val"
+    } else {
+        "train"
+    };
+    let prefix = format!("m{mid}-{key}-");
+    let id = row["id"].as_str().context("Missing event id")?;
+    let index = id
+        .strip_prefix(&prefix)
+        .context("Wrong event name")?
+        .parse::<usize>()?;
+    let batch = work.join(format!("{mid}-{key}"));
+    let plan_bytes = fs::read(batch.join("event-plan.json"))?;
+    let plan: Value = serde_json::from_slice(&plan_bytes)?;
+    let dir = batch.join(format!("view-{index:06}"));
+    let result = document(&dir.join("result.json"))?;
+    let capture = dir.join("capture");
+    let bytes = fs::read(capture.join("frame.json"))?;
+    let frame: Value = serde_json::from_slice(&bytes)?;
+    let source = &frame["source"];
+    let digest = &inputs["recordings"][mid.to_string()];
+    let evidence = &receipt["evidence"];
+    ensure!(
+        selection == document(&work.join("review-targets.json"))?
+            && (config["classes"] == serde_json::json!(["everything"])
+                || selection == config["classes"])
+            && selection
+                .as_array()
+                .is_some_and(|v| v.contains(&row["class"]))
+            && row["split"] == split
+            && id == format!("{prefix}{index}")
+            && tick >= config["start"].as_u64().context("Missing start")?
+            && tick < config["stop"].as_u64().context("Missing stop")?
+            && plan["source"] == inputs["source"]
+            && plan["demo"] == *digest
+            && plan["match_id"] == mid
+            && plan["rows"][index] == *request
+            && result["status"] == "proposal"
+            && result["match"] == mid
+            && result["class"] == key
+            && result["tick"] == tick
+            && result["view"] == index
+            && result["receipt"] == receipt
+            && result["queue"] == evidence["queue"]
+            && evidence["queue"] == crate::data::hash(&plan_bytes)
+            && evidence["capture"] == crate::data::hash(&bytes)
+            && receipt["demo_sha256"] == *digest,
+        "Event differs from Studio recording, selection, split or plan"
+    );
+    if ["view", "tick", "recording", "engine", "target", "serial"]
+        .iter()
+        .any(|k| row.get(*k).is_some())
+        || inputs.get("render_classes").is_some()
+        || document(&root.join("report.json"))?
+            .get("event_schema")
+            .is_some()
+    {
+        ensure!(
+            row["view"] == index
+                && row["tick"] == tick
+                && row["recording"] == *digest
+                && row["engine"] == request["engine"]
+                && row["target"] == request["target"]
+                && row["serial"] == request["serial"],
+            "Event manifest identity changed"
+        );
+    }
+    ensure!(
+        source["match"] == mid
+            && source["original"] == *digest
+            && source["recording"] == *digest
+            && source["view"] == index
+            && source["tick"] == tick
+            && source["engine_tick"] == request["engine"]
+            && source["unit"]["entity"] == request["target"]
+            && source["unit"]["serial"] == request["serial"]
+            && source["version"] == inputs["source"]["client"]
+            && source["build"] == inputs["source"]["build"]
+            && frame["frame"]["tick"] == tick
+            && frame["frame"]["engine_tick"] == request["engine"]
+            && frame["frame"]["subjects"][1]["entity"] == request["target"]
+            && frame["frame"]["subjects"][1]["serial"] == request["serial"]
+            && frame["png_sha256"] == row["image"]
+            && row["image"] == crate::data::hash(&fs::read(capture.join("frame.png"))?),
+        "Original event capture changed"
+    );
+    Ok(())
+}
+
+fn sha256(v: &str) -> bool {
+    v.len() == 64
+        && v.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub fn proposal(path: &Path, group: &str, digest: &str) -> Result<Kind> {
+    ensure!(
+        crate::data::hash(&fs::read(path.with_extension("json"))?) == digest,
+        "Event receipt changed"
+    );
+    let (c, _) = capture(path)?.context("Missing event receipt")?;
+    let t = &c.requested;
+    let kind: Kind = serde_json::from_value(Value::String(t.identity.clone()))?;
+    ensure!(
+        matches!(c.evidence,Some(Evidence::Proposal{queue,capture}) if sha256(&queue) && sha256(&capture))
+            && c.match_id.is_some_and(|m| m.to_string() == group)
+            && c.demo_sha256.as_deref().is_some_and(sha256)
+            && c.reported_engine_tick == Some(t.engine)
+            && c.view.as_deref() == Some("clean")
+            && c.dimensions == Some([1280, 720])
+            && image::image_dimensions(path)? == (1280, 720)
+            && t.other_candidates == 0
+            && t.clear == 15
+            && t.foreground == 0
+            && t.mask == 0
+            && match kind {
+                Kind::OrbWindow => t.open(),
+                Kind::Deadhead =>
+                    t.event["hp"].as_i64().is_some_and(|hp| hp > 0)
+                        && t.event["state"].as_u64().is_some_and(|state| bullet(
+                            &t.event["lifetime"],
+                            t.target,
+                            t.serial,
+                            state
+                        )),
+            },
+        "Unverified event identity, visibility or lifetime"
+    );
+    Ok(kind)
+}
+
+pub fn validate_box(path: &Path, kind: Kind, bbox: [u32; 4], im: &RgbImage) -> Result<()> {
+    let [l, t, r, b] = bbox;
+    match kind {
+        Kind::OrbWindow => {
+            let proposals = suggest(path)?;
+            let (_, [x, y, u, v]) = proposals
+                .first()
+                .context("No visible open shell. Exclude this frame.")?;
+            ensure!(
+                l.abs_diff(*x) <= 4
+                    && t.abs_diff(*y) <= 4
+                    && r.abs_diff(*u) <= 4
+                    && b.abs_diff(*v) <= 4,
+                "Trace the shell only, without glow or trail"
+            );
+        }
+        Kind::Deadhead => {
+            // Reject misplaced manual traces. A projection cannot prove visibility.
+            let (receipt, _) = capture(path)?.context("Missing skull capture")?;
+            let [x, y] = receipt.requested.center;
+            let x = x * f64::from(im.width());
+            let y = y * f64::from(im.height());
+            ensure!(
+                receipt.requested.identity == "deadhead"
+                    && (f64::from(l)..f64::from(r)).contains(&x)
+                    && (f64::from(t)..f64::from(b)).contains(&y),
+                "Manual skull trace misses the planned subject. Exclude uncertain frames."
+            );
+            // Uniform pixels can reject an empty crop. Texture never confirms a skull.
+            let crop = image::imageops::crop_imm(im, l, t, r - l, b - t).to_image();
+            ensure!(
+                crop.pixels().any(|p| p != crop.get_pixel(0, 0)),
+                "No visible skull detail"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The message can come from another tick of this same skull's lifetime.
@@ -336,6 +574,12 @@ pub fn review_hint(path: &Path) -> Result<Option<String>> {
             };
             if !t.event["hp"].as_i64().is_some_and(|n| n > 0) {
                 return Ok(Some("No living Deadhead verified. Skip this frame.".into()));
+            }
+            if bullet(&t.event["lifetime"], t.target, t.serial, state) {
+                return Ok(Some(format!(
+                    "Bullet damage verified for skull #{} in state {state}. Trace only visible body pixels. Exclude hidden or uncertain frames.",
+                    t.target
+                )));
             }
             let dir = path.parent().context("Missing image directory")?;
             for folder in [Some(dir), dir.parent()].into_iter().flatten() {

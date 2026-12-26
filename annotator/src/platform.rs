@@ -31,7 +31,7 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
         "Choose a new .zip file"
     );
     ensure!(
-        !root.join("review-classes.json").exists(),
+        !root.join("review-classes.json").exists() && !root.join("events.json").exists(),
         "Open the job in Annotate. Check all requested entities and export confirmed frames there."
     );
     let keys: Vec<String> = serde_json::from_slice(
@@ -76,7 +76,12 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
         let labels = std::str::from_utf8(&annotation)?;
         row.check_classes(labels, &keys)?;
         let (mut replay, group) = row.identity()?;
-        replay.merge(events::metadata(&root.join(&path), &row.image)?.0)?;
+        let (claim, event) = events::metadata(&root.join(&path), &row.image)?;
+        ensure!(
+            !event.is_some_and(|v| v["evidence"]["kind"] == "proposal"),
+            "Cannot package an event proposal"
+        );
+        replay.merge(claim)?;
         identities.push((replay, group));
         frame_splits.push(s.to_owned());
         let im = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.to_rgb8();
@@ -158,6 +163,29 @@ mod tests {
             format!("{}\n{}\n", rows[0], rows[1]),
         )?;
         package(root, &root.join("data.zip"))
+    }
+
+    #[test]
+    fn zip_excludes_unconfirmed_events() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut rows = pair(root)?;
+        rows[0]["evidence"] =
+            serde_json::json!({"kind":"proposal","queue":"a".repeat(64),"capture":"b".repeat(64)});
+        rows[0]["reviewed"] = serde_json::json!(true);
+        assert!(archive(root, &rows).is_err());
+        rows[0]["evidence"] = serde_json::json!({"kind":"manual","proposal":"b".repeat(64)});
+        rows[0]["reviewed"] = serde_json::json!(false);
+        assert!(archive(root, &rows).is_err());
+        rows[0]["reviewed"] = serde_json::json!(true);
+        fs::write(root.join("events.json"), "[]")?;
+        assert!(archive(root, &rows).is_err());
+        fs::remove_file(root.join("events.json"))?;
+        let sidecar = root.join("images/train/a0.json");
+        fs::write(&sidecar,serde_json::json!({"png_hash":rows[0]["image"],"requested":{"identity":"orb_window"},"evidence":{"kind":"proposal"}}).to_string())?;
+        assert!(archive(root, &rows).is_err());
+        assert!(!root.join("data.zip").exists());
+        Ok(())
     }
 
     #[test]

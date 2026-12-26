@@ -2,6 +2,8 @@ use anyhow::{Context, Result, ensure};
 use std::path::Path;
 mod data;
 mod events;
+#[path = "../../src/transient.rs"]
+mod transient;
 mod gui;
 mod platform;
 #[path = "../../src/preview.rs"]

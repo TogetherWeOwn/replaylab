@@ -7,7 +7,7 @@ import struct
 
 from engine_host import F, I, P, S, require
 
-from client_plan import FollowShot, confirm_pose, require_view
+from client_plan import EventSubject, FollowShot, confirm_pose, require_view
 from client_start import B, integer, invoke, ptr, shown
 
 Float = C.c_float
@@ -43,13 +43,28 @@ def entity(p, index):
 
 
 def actor(p, subject, ready=True):
-    require(current_members(p) & (1 << subject.entity), "Subject missing in this tick")
+    transient = isinstance(subject, EventSubject)
+    check = require_view if transient else require
+    if transient:
+        require_view(
+            (p.relative, p.tick) == (subject.tick, subject.engine_tick),
+            "Event clock mismatch",
+        )
+    check(
+        current_members(p) & (1 << subject.entity),
+        f"Subject #{subject.entity} missing in this tick",
+    )
     obj, serial, label = entity(p, subject.entity)
-    require(serial == subject.serial, "Entity slot was reused")
+    check(
+        serial == subject.serial,
+        f"Entity #{subject.entity} slot reused, expected {subject.serial}, found {serial}",
+    )
     node = ptr(obj + 0x330)
-    rc = ptr(obj + 0x338)
-    require(node and rc and ptr(node + 0x30) == obj, "Missing actor scene node")
-    if ready:
+    check(node and ptr(node + 0x30) == obj, f"Missing scene node for #{subject.entity}")
+    if not transient:
+        rc = ptr(obj + 0x338)
+        require(rc, "Missing actor render component")
+    if ready and not transient:
         model = ptr(node + 0x1E0)
         require(
             model
@@ -62,10 +77,21 @@ def actor(p, subject, ready=True):
         )
     xyz = struct.unpack("<fff", C.string_at(node + 0xC8, 12))
     require(all(math.isfinite(v) for v in xyz), "Invalid scene coordinates")
+    if transient:
+        runtime = class_id(p.runtime.modules, obj)
+        expected = {"orb_window": "CItemXP", "deadhead": "CNecro_HauntingSkullEntity"}[
+            subject.identity
+        ]
+        observed = "unresolved" if " 0x" in runtime else runtime
+        require_view(
+            runtime in (expected + "@@", "C_" + expected[1:] + "@@"),
+            f"Expected {expected} #{subject.entity} serial {serial} class={ascii(observed)[:72]} label={ascii(label)[:72]}",
+        )
     return obj, {
+        **({"event_class": runtime, "identity": subject.identity} if transient else {}),
         "entity": subject.entity,
         "serial": serial,
-        "type": label.decode("ascii"),
+        "type": runtime if transient and not label else label.decode("ascii"),
         "scene_origin": xyz,
         "packet_origin": subject.origin,
     }

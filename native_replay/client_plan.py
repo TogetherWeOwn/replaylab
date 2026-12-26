@@ -39,6 +39,13 @@ class Subject:
 
 
 @dataclass(frozen=True)
+class EventSubject(Subject):
+    identity: str
+    tick: int
+    engine_tick: int
+
+
+@dataclass(frozen=True)
 class Shot:
     match: int | None
     view: int | None
@@ -132,22 +139,51 @@ def confirm_world(groups, *, practice, build):
 def shot_for(
     plan: Path, index: int, game: Path, demo: Path, rewrite: Path | None = None
 ):
-    rows = read_document(plan / "views.json")
-    source = read_document(plan / "motion.json")
-    require(
-        source["frame"] == "native"
-        and source["schema"] == 12
-        and natural(source["labels_produced"])
-        and source["labels_produced"] == 0,
-        "Expected a native camera study",
-    )
-    require(
-        natural(index) and index < len(rows) == len(source["cameras"]),
-        "Camera index outside the study",
-    )
-    row = rows[index]
-    camera = {k: row[k] for k in ("tick", "engine", "pose")}
-    require(camera == source["cameras"][index], "Different camera or time in the study")
+    events = plan / "event-plan.json"
+    is_event = events.is_file()
+    if is_event:
+        source = read_document(events)
+        require(
+            source["status"] == "studio_event_review"
+            and source["labels_produced"] == 0
+            and rewrite is None
+            and natural(index)
+            and index < len(source["rows"]),
+            "Invalid event plan",
+        )
+        row = source["rows"][index]
+        source["snapshots"] = row["event"]["snapshots"]
+        hero, target = source["snapshots"]
+        require(
+            row["identity"] in ("orb_window", "deadhead")
+            and row["mode"] == "fly"
+            and row["clear"] == 15
+            and row["mask"] == row["foreground"] == row["other_candidates"] == 0
+            and (row["target"], row["serial"]) == (target["entity"], target["serial"]),
+            "Invalid event target",
+        )
+        row["pose"] = [*row["position"], *row["angles"], 0.0]
+        row["hero"] = [hero["entity"], hero["serial"]]
+        row["unit"] = [target["entity"], target["serial"]]
+    else:
+        rows = read_document(plan / "views.json")
+        source = read_document(plan / "motion.json")
+        require(
+            source["frame"] == "native"
+            and source["schema"] == 12
+            and natural(source["labels_produced"])
+            and source["labels_produced"] == 0,
+            "Expected a native camera study",
+        )
+        require(
+            natural(index) and index < len(rows) == len(source["cameras"]),
+            "Camera index outside the study",
+        )
+        row = rows[index]
+        camera = {k: row[k] for k in ("tick", "engine", "pose")}
+        require(
+            camera == source["cameras"][index], "Different camera or time in the study"
+        )
     tick, net = row["tick"], row["engine"]
     require(
         natural(tick) and natural(net) and tick > 9 and net >= tick,
@@ -188,6 +224,10 @@ def shot_for(
 
     hero = subject(row["hero"])
     unit = subject(row["unit"])
+    if is_event:
+        unit = EventSubject(
+            unit.entity, unit.serial, unit.origin, row["identity"], tick, net
+        )
     require(hero.entity != unit.entity, "Hero and unit share an identity")
     version = source["source"]
     require(

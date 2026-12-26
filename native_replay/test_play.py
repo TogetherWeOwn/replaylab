@@ -265,6 +265,47 @@ class PlaybackTests(unittest.TestCase):
         o = self.options
         return shot_for(o.plan, o.view, o.game, o.demo, o.rewrite)
 
+    def test_event_camera_without_a_fight(self):
+        plan = self.options.plan
+        (plan / "motion.json").unlink()
+        (plan / "views.json").unlink()
+        for kind in ("orb_window", "deadhead"):
+            row = {
+                "tick": 12,
+                "engine": 112,
+                "serial": 23,
+                "target": 165,
+                "identity": kind,
+                "mode": "fly",
+                "position": [51, 2, 70],
+                "angles": [-3, 270],
+                "clear": 15,
+                "mask": 0,
+                "foreground": 0,
+                "other_candidates": 0,
+                "event": {"snapshots": self.source["snapshots"]},
+            }
+            data = self.source | {"rows": [row], "status": "studio_event_review"}
+            save(plan / "event-plan.json", data)
+            shot = self.shot()
+            self.assertEqual(
+                (shot.tick, shot.engine_tick, shot.unit.entity, shot.unit.serial),
+                (12, 112, 165, 23),
+            )
+            for field in (
+                "mask",
+                "foreground",
+                "other_candidates",
+                "serial",
+                "tick",
+                "engine",
+                "target",
+                "clear",
+            ):
+                save(plan / "event-plan.json", data | {"rows": [row | {field: 1}]})
+                with self.assertRaises(ValueError):
+                    self.shot()
+
     def test_reads_real_offsets_and_packet_counts(self):
         r = inspect_recording(self.options.demo, self.shot())
         self.assertEqual((r.level, r.signon, r.last_tick), ("start", 1, 12))
