@@ -20,6 +20,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    Plan {
+        profile: PathBuf,
+    },
+    Run {
+        profile: PathBuf,
+        output: PathBuf,
+        #[arg(long)]
+        no_previews: bool,
+    },
+    Filter {
+        source: PathBuf,
+        output: PathBuf,
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[arg(long)]
+        no_previews: bool,
+    },
+    Verify {
+        dataset: PathBuf,
+    },
+    #[command(alias = "preview")]
+    Previews {
+        dataset: PathBuf,
+    },
     Entities,
     Local,
     Inspect {
@@ -176,6 +200,32 @@ pub fn run(args: &[OsString]) -> Result<()> {
     let cli =
         Cli::parse_from(std::iter::once(OsString::from("studio")).chain(args.iter().cloned()));
     match cli.action {
+        Action::Plan { profile } => {
+            crate::batch::execute(&profile, None, false)?;
+        }
+        Action::Run {
+            profile,
+            output,
+            no_previews,
+        } => {
+            println!(
+                "{}",
+                crate::batch::execute(&profile, Some(&output), !no_previews)?.display()
+            );
+        }
+        Action::Filter {
+            source,
+            output,
+            names,
+            no_previews,
+        } => crate::dataset::filter(&source, &output, &names, !no_previews)?,
+        Action::Verify { dataset } => println!(
+            "{}",
+            crate::dataset::verify(&data::dataset(&dataset), false)?
+        ),
+        Action::Previews { dataset } => {
+            crate::dataset::verify(&data::dataset(&dataset), true)?;
+        }
         Action::Local => {
             for r in local(&home()?)? {
                 println!(

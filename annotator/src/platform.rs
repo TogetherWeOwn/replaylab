@@ -18,7 +18,7 @@ struct Entry {
     r#match: Option<u64>,
     group: Option<String>,
 }
-fn source_yaml(keys: &[String], splits: &BTreeSet<&str>) -> String {
+pub(crate) fn source_yaml(keys: &[String], splits: &BTreeSet<&str>) -> String {
     let mut s = String::new();
     for k in ["train", "val", "test"] {
         let dir = if splits.contains(k) {

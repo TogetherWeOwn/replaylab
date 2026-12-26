@@ -9,6 +9,8 @@ mod platform;
 mod studio;
 mod library;
 mod archive;
+mod batch;
+mod dataset;
 #[path = "../../src/preview.rs"]
 mod preview;
 
