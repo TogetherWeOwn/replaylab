@@ -325,6 +325,7 @@ impl Project {
             if p.root.join("events.json").is_file() {
                 let mut splits = BTreeMap::new();
                 let mut ids = BTreeSet::new();
+                let mut recordings = BTreeMap::new();
                 p.review_manifest = Some(hash(&serde_json::to_vec(&(
                     hash(&fs::read(p.root.join("events.json"))?),
                     hash(&fs::read(&choice)?),
@@ -375,6 +376,15 @@ impl Project {
                         &row,
                         &path,
                         kind.key(),
+                    )?;
+                    let capture: Value =
+                        serde_json::from_slice(&fs::read(path.with_extension("json"))?)?;
+                    crate::library::verify_recording(
+                        &mut recordings,
+                        group.parse()?,
+                        capture["demo_sha256"]
+                            .as_str()
+                            .context("Missing replay digest")?,
                     )?;
                     let digest = hash(&fs::read(&path)?);
                     ensure!(
