@@ -139,6 +139,7 @@ fn track(
 struct Measurement {
     surfaces: Vec<Region>,
     all_attached: bool,
+    neighbours: BTreeSet<u16>,
 }
 
 fn measure(
@@ -153,13 +154,17 @@ fn measure(
     let mut core = Region::new();
     let mut contacts = Region::new();
     let mut all_attached = true;
+    let mut adjacent = BTreeSet::new();
     for surface in &surfaces {
         let mut contact = Region::new();
         for &(x, y) in surface {
             for (u, v) in neighbours((x, y)) {
                 if let Some(pixel) = ids.get_pixel_checked(u, v).filter(|pixel| pixel[0] != 0) {
-                    ensure!(pixel[0] == patch.entity, "Glass touches another actor");
-                    contact.insert((u, v));
+                    if pixel[0] == patch.entity {
+                        contact.insert((u, v));
+                    } else {
+                        adjacent.insert(pixel[0]);
+                    }
                 }
             }
             let clear = (y.saturating_sub(pad - 1)..(y + pad).min(ids.height())).all(|v| {
@@ -194,6 +199,7 @@ fn measure(
     Ok(Measurement {
         surfaces,
         all_attached,
+        neighbours: adjacent,
     })
 }
 
@@ -266,6 +272,16 @@ pub(crate) fn restore(
         measurements.push((patch, measurement));
     }
 
+    let mut shared_edge = false;
+    for (_, measurement) in &measurements {
+        for &other in &measurement.neighbours {
+            ensure!(
+                measurements.iter().any(|(patch, _)| patch.entity == other),
+                "Glass touches another actor"
+            );
+            shared_edge = true;
+        }
+    }
     let mut additions = Vec::new();
     for (patch, measurement) in measurements {
         let entity = patch.entity;
@@ -304,6 +320,10 @@ pub(crate) fn restore(
             added_pixels: measurement.surfaces.iter().map(Region::len).sum(),
         });
     }
+    ensure!(
+        !shared_edge,
+        UnusableView("Glass touches another measured Specimen".into())
+    );
     for (point, entity) in pending {
         ids[point][0] = entity;
     }
