@@ -157,6 +157,7 @@ pub(super) struct HeldView {
 }
 pub(super) struct Capture {
     pub pixels: Vec<u8>,
+    pub arrival: Option<Vec<u8>>,
     pub frame: Value,
     pub held: HeldView,
 }
@@ -176,6 +177,12 @@ pub(super) struct Sequence<'a, 'b> {
     pub advance_free: bool,
     pub held: Option<&'a HeldView>,
 }
+
+fn probe_step(history: u32, step: u32) -> Option<u32> {
+    step.checked_sub(history)
+        .filter(|&n| history == 0 || n >= WARMUP - 2)
+}
+
 impl Sequence<'_, '_> {
     fn subjects(&self, samples: Option<&dyn Samples>, at_end: bool) -> Result<Vec<Value>> {
         let p = &self.world.player;
@@ -225,8 +232,13 @@ impl Sequence<'_, '_> {
                 .checked_sub(p.relative())
                 .context("Camera before held frame")?
         } else {
-            WARMUP
+            shot.lead()
         };
+        let history = shot.lead() - WARMUP;
+        ensure!(
+            history == 0 || (!held && !follow),
+            "Orb history needs a fresh camera"
+        );
         if follow || self.advance_free {
             ensure!(
                 samples.is_some() && (1..=128).contains(&lead),
@@ -250,6 +262,8 @@ impl Sequence<'_, '_> {
                 WARMUP - 2
             };
         let mut pixels = Vec::new();
+        let mut arrival = None;
+        let mut first_seen = None;
         let mut final_frame = None;
         let mut step = 0;
         stage("rendering", "settled camera");
@@ -289,15 +303,23 @@ impl Sequence<'_, '_> {
                 );
                 if (!held || continuing) && step <= lead {
                     world.simulate(dt)?;
+                    if history != 0
+                        && first_seen.is_none()
+                        && p.members()?.has(shot.unit.entity)
+                        && p.entity(shot.unit.entity)?.serial == shot.unit.serial
+                    {
+                        first_seen = Some(p.tick());
+                    }
                 } else if held && !follow && (pose_start + 4..=pose_start + 5).contains(&step) {
                     world.simulate_frame(dt)?;
                 }
                 let draw = step >= first_draw;
+                let probe = probe_step(history, step);
                 if draw {
                     self.camera(observer, samples.as_deref())?;
                     gfx.request((offset + step) as I, step == first_draw, world.session)?;
-                    if let Some(s) = samples.as_deref_mut() {
-                        s.begin(p, step)?;
+                    if let (Some(s), Some(n)) = (samples.as_deref_mut(), probe) {
+                        s.begin(p, n)?;
                     }
                 }
                 if step >= 3 || continuing {
@@ -318,22 +340,31 @@ impl Sequence<'_, '_> {
                 }
                 gfx.flush(world, draw)?;
                 if draw {
-                    if let Some(s) = samples.as_deref_mut() {
+                    if let Some(s) = samples.as_deref_mut()
+                        && probe.is_some()
+                    {
                         s.restore(p)?;
                     }
                     let view = self.camera(observer, samples.as_deref())?;
                     let mut state =
                         completed(world, view, f64::from(dt), if follow { 2 } else { 4 })?;
-                    let sampled = samples.as_ref().map_or(step == WARMUP, |s| s.sampled(step));
-                    if step <= lead || sampled {
+                    let sampled = probe
+                        .is_some_and(|n| samples.as_ref().map_or(n == WARMUP, |s| s.sampled(n)));
+                    if (probe.is_some() && step <= lead) || sampled {
                         let readout = rt.target()?.rgba()?;
-                        if sampled {
+                        if history != 0 && step == lead && samples.is_some() {
+                            arrival = Some(readout);
+                        } else if sampled {
+                            if history != 0 {
+                                state["orb_first_seen_engine_tick"] =
+                                    json!(first_seen.context("No recorded orb arrival")?);
+                            }
                             let (count, identity) = p.identities()?;
                             state["entities"] = json!(count);
                             state["identity_sha256"] = json!(identity);
                             state["subjects"] = json!(self.subjects(None, true)?);
                             if let Some(s) = samples.as_deref_mut() {
-                                s.measure(p, step, &state, &readout)?;
+                                s.measure(p, step - history, &state, &readout)?;
                             }
                             if final_frame.is_none() {
                                 pixels = readout;
@@ -345,7 +376,7 @@ impl Sequence<'_, '_> {
                 }
                 gfx.present(rt, dt, draw, endpoints)
             })?;
-            let last = samples.as_ref().map_or(WARMUP, |s| s.last_step());
+            let last = history + samples.as_ref().map_or(WARMUP, |s| s.last_step());
             ensure!(step <= last && last <= 4096, "Invalid capture sequence");
             if step == last {
                 break;
@@ -364,6 +395,7 @@ impl Sequence<'_, '_> {
             .to_owned();
         Ok(Capture {
             pixels,
+            arrival,
             frame,
             held: HeldView {
                 observer,
@@ -372,4 +404,18 @@ impl Sequence<'_, '_> {
             },
         })
     }
+}
+
+#[test]
+fn orb_history_replays_the_launch_before_selection_and_depth() {
+    let extra = crate::sequence::SEEK_LEAD - WARMUP;
+    for step in 0..=128 {
+        assert_eq!(probe_step(0, step), Some(step));
+    }
+    let mut draws = (6..=395).filter_map(|step| probe_step(extra, step).map(|p| (step, p)));
+    assert_eq!(draws.next(), Some((273, 6)));
+    assert_eq!(draws.next(), Some((274, 7)));
+    assert_eq!(draws.next(), Some((275, 8)));
+    assert_eq!(draws.find(|&(_, p)| p == 72), Some((339, 72)));
+    assert_eq!(draws.last(), Some((395, 128)));
 }

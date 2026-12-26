@@ -114,16 +114,16 @@ struct Record {
     other_candidates: usize,
 }
 fn clocks(launch: &Launch, f: &Frame) -> Option<u32> {
-    let ticks = f
-        .net
-        .checked_sub(launch.first_net)?
-        .checked_add(8)?
-        .max(128);
+    orb_pre_roll(f.tick, f.net, launch.first_net)
+}
+
+pub(crate) fn orb_pre_roll(tick: u32, engine: u32, first: u32) -> Option<u32> {
+    let ticks = engine.checked_sub(first)?.checked_add(8)?.max(128);
     // The verified sequence starts with a 275-tick seek.
-    if ticks > 275 {
+    if ticks > crate::sequence::SEEK_LEAD {
         return None;
     }
-    f.tick.checked_sub(ticks).filter(|v| *v > 0)
+    tick.checked_sub(ticks).filter(|v| *v > 0)
 }
 // Check timing and stream membership before an expensive camera sweep.
 // A sparse index can have hundreds of in-window samples and no controls.

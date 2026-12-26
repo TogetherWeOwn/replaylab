@@ -858,6 +858,9 @@ mod tests {
 
 #[derive(Args)]
 pub(crate) struct EventBatch {
+    /// Diagnose orb playback from the stock camera seek. Save arrival.png and hold all results.
+    #[arg(long)]
+    orb_history: bool,
     /// Sample the intact soul shell before it can be shot.
     #[arg(long)]
     before: bool,
@@ -890,6 +893,10 @@ impl EventBatch {
     pub(crate) fn run(mut self, home: &Path) -> Result<()> {
         use crate::plan::events::{self, Kind};
         use crate::transient::Target;
+        ensure!(
+            !self.orb_history || self.kind == Kind::Orb,
+            "--orb-history requires --kind orb"
+        );
         if let Some(ref path) = self.render_class_file {
             self.render_classes = read_render_keys(path)?;
         }
@@ -939,6 +946,12 @@ impl EventBatch {
             "Event index changed"
         );
         plan["status"] = json!("studio_event_review");
+        if self.orb_history {
+            plan["orb_history"] = json!(1);
+            for row in plan["rows"].as_array().context("Missing event rows")? {
+                crate::offline::orb_seek(&plan, row)?;
+            }
+        }
         plan["interval"] = json!([self.start, self.stop]);
         plan["producer_sha256"] = json!(sha(&std::env::current_exe()?)?);
         if !self.render_classes.is_empty() {
@@ -1057,7 +1070,20 @@ impl EventBatch {
                 let mut receipt = json!({"requested":row,"runtime":frame["frame"]["subjects"][1],"png_hash":image,"match_id":self.match_id,"demo_sha256":digest,
                     "reported_demo_tick":camera.tick,"reported_engine_tick":camera.engine,"dimensions":[1280,720],"view":"clean",
                     "evidence":crate::transient::Evidence::Proposal{queue:queue.clone(),capture:sha(&capture.join("frame.json"))?}});
-                let hold = if let Some(units) = &skull_units {
+                let seek = crate::offline::orb_seek(&plan, row)?;
+                ensure!(
+                    data["unit"].get("seek_tick") == seek.map(Value::from).as_ref(),
+                    "Changed replay history"
+                );
+                let hold = if let Some(start) = seek {
+                    crate::offline::check_orb_history(
+                        &capture,
+                        &frame,
+                        &serde_json::from_value(proof)?,
+                        start,
+                    )?;
+                    Some("Orb playback diagnostic only")
+                } else if let Some(units) = &skull_units {
                     let proof = serde_json::from_value(proof)?;
                     match crate::event_mask::deadhead(&capture, &frame, &proof, row, units)? {
                         Some(measured) => {

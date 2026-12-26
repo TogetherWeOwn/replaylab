@@ -55,6 +55,19 @@ A selected orb batch checks the recorded slot, serial, launch and state against 
 
 On client 6965 an orb can have a valid shooting interval and no drawable mesh. The offline renderer can omit the particle that shows the orb in the game. Check the original image before accepting a box. The command keeps a held capture for inspection and omits it from the review proposals.
 
+### Compare an orb at arrival and after the camera settles
+
+Use a fresh output folder for each run. Keep the match, tick, subclass and render selection fixed.
+
+```powershell
+& $lab event-batch $index "$work\short" --match-id 160831926 --kind orb --start 5448 --stop 5449 --limit 1 --subclass 494398941 --render-classes soul_ready
+& $lab event-batch $index "$work\history" --match-id 160831926 --kind orb --start 5448 --stop 5449 --limit 1 --subclass 494398941 --render-classes soul_ready --orb-history
+```
+
+The regular run starts eight ticks before the target. The diagnostic run seeks 275 ticks back and draws through the launch. It applies the same selection for the final two advancing ticks and the target. In `view-000000\capture`, compare `arrival.png` at the target with `frame.png` from the first depth pass after 64 more draws at that same tick. The diagnostic always holds the result, even if a shell appears.
+
+Compare `frame.json` → `frame.orb_first_seen_engine_tick` with `event-plan.json` → `rows[0].event.launch.first_net`. The first counts the earliest frame the offline client reported the requested slot and serial during this run. The second comes from the recording index and can be coarser. Neither measures pixels. Remove `--render-classes soul_ready` from both commands to isolate the selection effect. Use new paths each time.
+
 ## Trace hero positions and aim
 
 Run `hero-track` on a verified match in the local library. This reads replay packets without starting the game. Use a new output file. The default keeps every eligible tick. For a smaller file, use `--stride 64` to sample once per second or add `--offset 32` to shift those samples by half a second.

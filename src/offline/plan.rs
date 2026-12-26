@@ -22,6 +22,8 @@ pub(super) struct Event {
     pub identity: String,
     pub tick: u32,
     pub engine_tick: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seek_tick: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -38,6 +40,44 @@ pub(super) struct Shot {
     pub recording: String,
     pub version: u32,
     pub build: u64,
+}
+
+impl Shot {
+    pub fn lead(&self) -> u32 {
+        self.unit
+            .event
+            .as_ref()
+            .and_then(|event| event.seek_tick)
+            .map_or(super::player::WARMUP, |start| self.tick - start)
+    }
+}
+
+pub(crate) fn orb_seek(plan: &Value, row: &Value) -> Result<Option<u32>> {
+    let Some(mode) = plan.get("orb_history") else {
+        return Ok(None);
+    };
+    let tick = natural(&row["tick"])?;
+    let engine = natural(&row["engine"])?;
+    let launch = &row["event"]["launch"];
+    let first = natural(&launch["first_net"])?;
+    let last = natural(&launch["last_net"])?;
+    let latest = natural(&row["pre_roll"])?;
+    let start = tick
+        .checked_sub(crate::sequence::SEEK_LEAD)
+        .context("Short orb recording")?;
+    ensure!(
+        mode == 1
+            && matches!(row["identity"].as_str(), Some("orb_window" | "orb_closed"))
+            && launch["entity"] == row["target"]
+            && launch["serial"] == row["serial"]
+            && engine >= tick
+            && last >= engine + 3
+            && start > 1
+            && start <= latest
+            && crate::plan::events::orb_pre_roll(tick, engine, first) == Some(latest),
+        "Invalid orb playback history"
+    );
+    Ok(Some(start))
 }
 
 pub(super) fn vector<const N: usize>(v: &Value) -> Result<[f64; N]> {
@@ -232,6 +272,7 @@ impl Study {
                 identity: row["identity"].as_str().unwrap().to_owned(),
                 tick,
                 engine_tick: net,
+                seek_tick: orb_seek(s, row)?,
             });
         }
         Ok(Shot {
@@ -247,5 +288,70 @@ impl Study {
             version: self.profile.client,
             build: self.profile.build,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn study() -> Study {
+        let subject =
+            |entity| json!({"entity":entity,"serial":7,"tick":3000,"net":5000,"origin":[3,4,5]});
+        Study {
+            source: json!({"match_id":1, "rows":[{
+                "mode":"fly","identity":"orb_window","clear":15,"mask":0,"foreground":0,
+                "other_candidates":0, "position":[1,2,3], "angles":[1,2], "target":2,"serial":7,
+                "tick":3000, "engine":5000, "pre_roll":2872,
+                "event":{"launch":{"entity":2,"serial":7,"first_net":4952,"last_net":5005},
+                         "snapshots":[subject(1),subject(2)]}
+            }]}),
+            views: None,
+            recording: "a".repeat(64),
+            original: "a".repeat(64),
+            profile: Source {
+                build: 27678042,
+                client: 6965,
+                hashes: Default::default(),
+                revision: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn orb_history_requires_explicit_selection_and_starts_before_first_packet() -> Result<()> {
+        let mut plan = study();
+        let short = plan.shot(0)?;
+        assert_eq!(short.lead(), 8);
+        assert!(json!(short)["unit"].get("seek_tick").is_none());
+        plan.source["orb_history"] = json!(1);
+        for id in ["orb_window", "orb_closed"] {
+            plan.source["rows"][0]["identity"] = json!(id);
+            let long = plan.shot(0)?;
+            assert_eq!(long.lead(), 275);
+            assert_eq!(json!(long)["unit"]["seek_tick"], 2725);
+            assert_eq!(long.pose, short.pose);
+            assert_eq!(long.tick, short.tick);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn orb_history_rejects_reused_slots_stale_clocks_and_non_orbs() {
+        for (path, value) in [
+            ("/orb_history", json!(true)),
+            ("/rows/0/identity", json!("deadhead")),
+            ("/rows/0/pre_roll", json!(2871)),
+            ("/rows/0/event/launch/serial", json!(8)),
+            ("/rows/0/event/launch/entity", json!(3)),
+            ("/rows/0/event/launch/first_net", json!(5001)),
+            ("/rows/0/event/launch/last_net", json!(5002)),
+            ("/rows/0/event/launch/first_net", json!(4700)),
+        ] {
+            let mut plan = study();
+            plan.source["orb_history"] = json!(1);
+            *plan.source.pointer_mut(path).unwrap() = value;
+            assert!(plan.shot(0).is_err(), "{path}");
+        }
     }
 }
