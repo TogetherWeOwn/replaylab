@@ -323,8 +323,34 @@ class TestStudio(unittest.TestCase):
                     capture = folder / "view-000000/capture"
                     capture.mkdir(parents=True)
                     (capture / "frame.png").write_bytes(b"synthetic clean capture")
-                    lib.save(capture / "frame.json", {})
-                    target = {"tick": 2304, "serial": 5, "target": 12}
+                    target = {
+                        "tick": 2304,
+                        "engine": 2404,
+                        "serial": 5,
+                        "target": 12,
+                        "identity": "orb_window" if key == "soul_ready" else "deadhead",
+                    }
+                    unit = {"entity": 12, "serial": 5}
+                    clocks = {"tick": 2304, "engine_tick": 2404}
+                    lib.save(
+                        capture / "frame.json",
+                        {
+                            "png_sha256": lib.sha(capture / "frame.png"),
+                            "source": dict(
+                                clocks,
+                                **{
+                                    "match": 17,
+                                    "view": 0,
+                                    "original": "demo",
+                                    "recording": "demo",
+                                    "unit": unit,
+                                    "version": 6965,
+                                    "build": 27678042,
+                                },
+                            ),
+                            "frame": dict(clocks, subjects=[{}, unit]),
+                        },
+                    )
                     plan = {
                         "match_id": 17,
                         "source": source,
@@ -336,11 +362,20 @@ class TestStudio(unittest.TestCase):
                     receipt = {
                         "requested": target,
                         "png_hash": lib.sha(capture / "frame.png"),
-                        "evidence": {"capture": lib.sha(capture / "frame.json")},
+                        "match_id": 17,
+                        "demo_sha256": "demo",
+                        "reported_demo_tick": 2304,
+                        "reported_engine_tick": 2404,
+                        "evidence": {
+                            "kind": "proposal",
+                            "queue": lib.sha(folder / "event-plan.json"),
+                            "capture": lib.sha(capture / "frame.json"),
+                        },
                     }
                     row = {
                         "match": 17,
                         "view": 0,
+                        "tick": 2304,
                         "status": "proposal",
                         "class": key,
                         "receipt": receipt,
@@ -391,6 +426,24 @@ class TestStudio(unittest.TestCase):
                     )
                     review = dest / "for-review"
                     self.assertEqual(lib.read(review / "review-classes.json"), [key])
+                    with patch.object(ds, "LIB", root / "library"):
+                        replay = ds.LIB / "17" / "17.dem"
+                        replay.parent.mkdir(parents=True)
+                        replay.write_bytes(b"wrong replay")
+                        with self.assertRaisesRegex(ValueError, "Local replay changed"):
+                            ds.generate(job, dest)
+                    manifest = review / "events.json"
+                    rows = lib.read(manifest)
+                    for field, value in [
+                        ("tick", 2305),
+                        ("recording", "wrong"),
+                        ("serial", 6),
+                        ("view", 1),
+                    ]:
+                        lib.save(manifest, [{**rows[0], field: value}])
+                        with self.assertRaisesRegex(ValueError, "original recording"):
+                            ds.generate(job, dest)
+                    lib.save(manifest, rows)
                     image = next((review / "events/val").glob("*.png"))
                     image.write_bytes(b"changed")
                     with self.assertRaisesRegex(ValueError, "Changed event pair"):

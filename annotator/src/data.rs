@@ -48,6 +48,10 @@ pub struct Project {
     pub current: usize,
     #[serde(default)]
     source_classes: Option<Vec<String>>,
+    #[serde(default)]
+    review_manifest: Option<String>,
+    #[serde(default, skip_serializing)]
+    review_decision: Option<String>,
 }
 pub fn valid(key: &str) -> bool {
     key.len() <= 96
@@ -186,10 +190,29 @@ impl Project {
                     "Invalid saved path or split"
                 );
             }
+            if p.frames
+                .iter()
+                .any(|f| matches!(f.evidence, Some(Evidence::Manual { .. })))
+            {
+                if let Some(saved) = &p.review_decision {
+                    ensure!(
+                        Some(saved) == p.decision()?.as_ref(),
+                        "Saved event decisions changed"
+                    );
+                } else {
+                    // Older states did not bind confirmations to boxes or the active selection.
+                    for frame in &mut p.frames {
+                        if matches!(frame.evidence, Some(Evidence::Manual { .. })) {
+                            frame.confirmed = false;
+                        }
+                    }
+                }
+            }
             let source = p.source_project()?;
             p.refresh(source.as_ref())?;
             if let Some(source) = source {
                 p.source_classes = source.source_classes;
+                p.review_manifest = source.review_manifest;
             }
             return Ok(p);
         }
@@ -210,6 +233,8 @@ impl Project {
     fn import(root: PathBuf) -> Result<Self> {
         let mut p = Self {
             source_classes: None,
+            review_manifest: None,
+            review_decision: None,
             root,
             classes: catalogue()?,
             frames: vec![],
@@ -234,7 +259,7 @@ impl Project {
             }
             let choice = p.root.join("review-classes.json");
             if choice.is_file() {
-                let requested: Vec<String> = serde_json::from_slice(&fs::read(choice)?)?;
+                let requested: Vec<String> = serde_json::from_slice(&fs::read(&choice)?)?;
                 ensure!(
                     !requested.is_empty()
                         && requested
@@ -299,6 +324,12 @@ impl Project {
             }
             if p.root.join("events.json").is_file() {
                 let mut splits = BTreeMap::new();
+                let mut ids = BTreeSet::new();
+                let mut recordings = BTreeMap::new();
+                p.review_manifest = Some(hash(&serde_json::to_vec(&(
+                    hash(&fs::read(p.root.join("events.json"))?),
+                    hash(&fs::read(&choice)?),
+                ))?));
                 for f in &p.frames {
                     ensure!(
                         splits
@@ -309,6 +340,11 @@ impl Project {
                 }
                 let rows: Vec<Value> =
                     serde_json::from_slice(&fs::read(p.root.join("events.json"))?)?;
+                if p.root.join("report.json").is_file() {
+                    let report: Value =
+                        serde_json::from_slice(&fs::read(p.root.join("report.json"))?)?;
+                    ensure!(report["proposals"] == rows.len(), "Event count changed");
+                }
                 for row in rows {
                     let id = row["id"].as_str().context("Missing event ID")?;
                     let split = row["split"].as_str().context("Missing split")?;
@@ -322,6 +358,7 @@ impl Project {
                             && id
                                 .bytes()
                                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                            && ids.insert(id.to_ascii_lowercase())
                             && splits
                                 .insert(group.clone(), split.into())
                                 .is_none_or(|s| s == split),
@@ -333,6 +370,22 @@ impl Project {
                         .context("Missing receipt")?
                         .to_owned();
                     let kind = events::proposal(&path, &group, &proposal)?;
+                    events::verify_job(
+                        p.root.parent().context("Missing event job")?,
+                        &p.root,
+                        &row,
+                        &path,
+                        kind.key(),
+                    )?;
+                    let capture: Value =
+                        serde_json::from_slice(&fs::read(path.with_extension("json"))?)?;
+                    crate::library::verify_recording(
+                        &mut recordings,
+                        group.parse()?,
+                        capture["demo_sha256"]
+                            .as_str()
+                            .context("Missing replay digest")?,
+                    )?;
                     let digest = hash(&fs::read(&path)?);
                     ensure!(
                         row["image"] == digest
@@ -380,6 +433,12 @@ impl Project {
                 "Source classes changed"
             );
         }
+        if let Some(expected) = &self.review_manifest {
+            ensure!(
+                source.review_manifest.as_ref() == Some(expected),
+                "Event manifest or selection changed"
+            );
+        }
         Ok(Some(source))
     }
 
@@ -390,7 +449,17 @@ impl Project {
             .flat_map(|p| &p.frames)
             .map(|f| (&f.path, f))
             .collect::<BTreeMap<_, _>>();
+        let mut paths = BTreeSet::new();
+        if let Some(s) = source
+            && s.review_manifest.is_some()
+        {
+            ensure!(
+                s.frames.len() == self.frames.len(),
+                "Saved event inventory changed"
+            );
+        }
         for f in &self.frames {
+            ensure!(paths.insert(&f.path), "Duplicate saved frame");
             let mut replay = f.replay.clone();
             let mut group = &f.group;
             if source.is_some() {
@@ -398,6 +467,14 @@ impl Project {
                 group = &original.group;
                 replay.merge(original.replay.clone())?;
                 ensure!(original.hash == f.hash, "Source image changed");
+                if matches!(original.evidence, Some(Evidence::Manual { .. }))
+                    || matches!(f.evidence, Some(Evidence::Manual { .. }))
+                {
+                    ensure!(
+                        original.evidence == f.evidence && original.split == f.split,
+                        "Saved event evidence or split changed"
+                    );
+                }
                 for b in f.boxes.iter().filter(|b| b.source == "imported") {
                     ensure!(
                         original.boxes.iter().any(|o| o.key == b.key
@@ -408,7 +485,18 @@ impl Project {
                 }
             }
 
-            replay.merge(events::metadata(&f.path, &f.hash)?.0)?;
+            let (claim, sidecar) = events::metadata(&f.path, &f.hash)?;
+            if sidecar
+                .as_ref()
+                .is_some_and(|v| v["evidence"]["kind"] == "proposal")
+            {
+                ensure!(
+                    matches!(f.evidence, Some(Evidence::Manual { .. }))
+                        && self.root.join("events.json").is_file(),
+                    "Open Studio event proposals through the original review job"
+                );
+            }
+            replay.merge(claim)?;
             if source.is_none()
                 && self.source_classes.is_none()
                 && group.len() == 64
@@ -423,9 +511,40 @@ impl Project {
         Ok(result)
     }
 
+    fn decision(&self) -> Result<Option<String>> {
+        let Some(manifest) = &self.review_manifest else {
+            return Ok(None);
+        };
+        let events = self
+            .frames
+            .iter()
+            .filter(|f| matches!(f.evidence, Some(Evidence::Manual { .. })))
+            .collect::<Vec<_>>();
+        let selection = self
+            .classes
+            .iter()
+            .filter(|c| self.selected.contains(&c.key))
+            .map(|c| &c.key)
+            .collect::<Vec<_>>();
+        Ok(Some(hash(&serde_json::to_vec(&(
+            manifest, selection, events,
+        ))?)))
+    }
     pub fn save(&self) -> Result<()> {
+        #[derive(Serialize)]
+        struct Saved<'a> {
+            #[serde(flatten)]
+            project: &'a Project,
+            review_decision: Option<String>,
+        }
         let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
-        serde_json::to_writer(&mut tmp, self)?;
+        serde_json::to_writer(
+            &mut tmp,
+            &Saved {
+                project: self,
+                review_decision: self.decision()?,
+            },
+        )?;
         tmp.flush()?;
         tmp.persist(self.root.join(STATE))?;
         Ok(())
@@ -443,7 +562,16 @@ impl Project {
         });
         Ok(())
     }
+    pub fn split_locked(&self) -> bool {
+        self.frames.iter().any(|f| {
+            f.group == self.frames[self.current].group
+                && matches!(f.evidence, Some(Evidence::Manual { .. }))
+        })
+    }
     pub fn set_split(&mut self, split: &str) {
+        if self.split_locked() {
+            return;
+        }
         let group = self.frames[self.current].group.clone();
         for f in self.frames.iter_mut().filter(|f| f.group == group) {
             f.split = split.into()
@@ -615,6 +743,8 @@ pub struct AuditRow {
     pub image: String,
     pub labels: String,
     mask: Option<String>,
+    evidence: Option<Evidence>,
+    reviewed: Option<bool>,
     r#match: Option<u64>,
     group: Option<String>,
     recording: Option<String>,
@@ -653,6 +783,12 @@ impl AuditRow {
     }
 
     pub fn check_classes(&self, txt: &str, names: &[String]) -> Result<()> {
+        ensure!(
+            !matches!(self.evidence, Some(Evidence::Proposal { .. }))
+                && (!matches!(self.evidence, Some(Evidence::Manual { .. }))
+                    || self.reviewed == Some(true)),
+            "Unconfirmed event evidence"
+        );
         for (items, key) in [(&self.objects, "class"), (&self.boxes, "key")] {
             if let Some(items) = items {
                 ensure!(
@@ -1047,8 +1183,46 @@ mod tests {
             Ok(serde_json::from_slice(&fs::read(path)?)?)
         }
         let temp = tempfile::tempdir()?;
-        let root = temp.path();
-        let image = root.join("events/train/orb.png");
+        let job = temp.path();
+        let root = &job.join("for-review");
+        let work = job.join("work");
+        fs::create_dir_all(&work)?;
+        let selection = json!(["deadhead", "soul_ready", "hero_1"]);
+        fs::write(
+            job.join("job.json"),
+            json!({"classes":selection,"validation":[18],"test":[],"start":1,"stop":3000})
+                .to_string(),
+        )?;
+        fs::write(work.join("review-targets.json"), selection.to_string())?;
+        let source = json!({"build":27678042,"client":6965});
+        fs::write(
+            work.join("inputs.json"),
+            json!({"recordings":{"17":"a".repeat(64),"18":"d".repeat(64)},"source":source})
+                .to_string(),
+        )?;
+        let original = |path: &Path, key: &str, v: &Value| -> Result<Vec<u8>> {
+            let mid = &v["match_id"];
+            let demo = &v["demo_sha256"];
+            let batch = work.join(format!("{mid}-{key}"));
+            let dir = batch.join("view-000000");
+            let capture = dir.join("capture");
+            fs::create_dir_all(&capture)?;
+            fs::copy(path, capture.join("frame.png"))?;
+            let plan = json!({"source":source,"match_id":mid,"demo":demo,"rows":[v["requested"]]})
+                .to_string();
+            fs::write(batch.join("event-plan.json"), &plan)?;
+            let unit = json!({"entity":15,"serial":7});
+            let frame=json!({"source":{"match":mid,"view":0,"original":demo,"recording":demo,"tick":2000,"engine_tick":2100,
+                "version":6965,"build":27678042,"unit":unit},"frame":{"tick":2000,"engine_tick":2100,"subjects":[{},unit]},"png_sha256":v["png_hash"]}).to_string();
+            fs::write(capture.join("frame.json"), &frame)?;
+            let mut receipt = v.clone();
+            let queue = hash(plan.as_bytes());
+            receipt["evidence"]["queue"] = json!(queue);
+            receipt["evidence"]["capture"] = json!(hash(frame.as_bytes()));
+            fs::write(dir.join("result.json"),json!({"match":mid,"tick":2000,"view":0,"status":"proposal","class":key,"queue":queue,"receipt":receipt}).to_string())?;
+            Ok(serde_json::to_vec(&receipt)?)
+        };
+        let image = root.join("events/train/m17-soul_ready-0.png");
         fs::create_dir_all(image.parent().unwrap())?;
         fs::write(root.join("classes.json"), "[]")?;
         fs::write(root.join("data.yaml"), "names:\n")?;
@@ -1073,12 +1247,12 @@ mod tests {
             "center":[0.5,0.5],"event":{"clock_seconds":32.0,"launch":{"entity":15,"serial":7,
             "launch":9,"start":30.0,"open":31.0,"close":33.0,"first_net":2000,"last_net":2140}}}});
         let publish = |v: &Value| -> Result<()> {
-            let bytes = serde_json::to_vec(v)?;
+            let bytes = original(&image, "soul_ready", v)?;
             fs::write(image.with_extension("json"), &bytes)?;
             fs::write(
                 root.join("events.json"),
                 serde_json::to_vec(
-                    &json!([{"id":"orb","split":"train","match":17,"class":"soul_ready","image":digest,"receipt":hash(&bytes)}]),
+                    &json!([{"id":"m17-soul_ready-0","split":"train","view":0,"tick":2000,"engine":2100,"recording":"a".repeat(64),"target":15,"serial":7,"match":17,"class":"soul_ready","image":digest,"receipt":hash(&bytes)}]),
                 )?,
             )?;
             Ok(())
@@ -1098,7 +1272,7 @@ mod tests {
             assert!(Project::open(root).is_err(), "{field}");
         }
         publish(&receipt)?;
-        let skull = root.join("events/val/skull.png");
+        let skull = root.join("events/val/m18-deadhead-0.png");
         fs::create_dir_all(skull.parent().unwrap())?;
         let mut pixels = image::RgbImage::new(1280, 720);
         for x in 626..654 {
@@ -1116,16 +1290,24 @@ mod tests {
         deadhead["requested"]["event"] = json!({"state":2,"hp":8,"lifetime":{"entity":15,"serial":7,"launch":null,"messages":[{
             "channel":"damage","in_stream":true,"attacker_kind":"CCitadelPlayerPawn","damage_type":1,
             "team":2,"attacker_team":3,"skull_state":2,"health_lost":3,"server_net":2101,"callback_net":2100}]}});
-        let bytes = serde_json::to_vec(&deadhead)?;
+        let bytes = original(&skull, "deadhead", &deadhead)?;
         fs::write(skull.with_extension("json"), &bytes)?;
         let mut rows = fixture_json(&root.join("events.json"))?;
-        rows.as_array_mut().unwrap().push(json!({"id":"skull","split":"val","match":18,"class":"deadhead","image":skull_hash,"receipt":hash(&bytes)}));
+        rows.as_array_mut().unwrap().push(json!({"id":"m18-deadhead-0","split":"val","match":18,"class":"deadhead","image":skull_hash,"receipt":hash(&bytes)}));
         fs::write(root.join("events.json"), serde_json::to_vec(&rows)?)?;
         let mut p = Project::open(root)?;
         assert!(p.frames[0].boxes.is_empty());
         assert_eq!(p.suggest()?, 1);
         let out = root.join("export");
         assert!(p.export(&out).is_err());
+        p.save()?;
+        let mut forged = fixture_json(&root.join(STATE))?;
+        forged["frames"][0]["confirmed"] = json!(true);
+        fs::write(root.join(STATE), forged.to_string())?;
+        assert!(Project::open(root).is_err());
+        forged.as_object_mut().unwrap().remove("review_decision");
+        fs::write(root.join(STATE), forged.to_string())?;
+        assert!(!Project::open(root)?.frames[0].confirmed);
         p.frames[0].confirmed = true;
         let shell = p.frames[0].boxes[0].bbox;
         p.frames[0].boxes[0].bbox = [590, 330, 690, 390];
@@ -1144,6 +1326,48 @@ mod tests {
         p.frames[1].boxes[0].bbox = [626, 346, 654, 374];
         p.save()?;
         let p = Project::open(root)?;
+        let state = root.join(STATE);
+        let saved = fixture_json(&state)?;
+        for (field, bad) in [
+            ("split", json!("test")),
+            ("evidence", Value::Null),
+            ("hash", json!("f".repeat(64))),
+        ] {
+            let mut changed = saved.clone();
+            changed["frames"][0][field] = bad;
+            fs::write(&state, changed.to_string())?;
+            assert!(Project::open(root).is_err(), "saved {field}");
+        }
+        fs::write(&state, saved.to_string())?;
+        for (file, pointer, bad) in [
+            (root.join("events.json"), "/0/tick", json!(2001)),
+            (root.join("events.json"), "/0/serial", json!(9)),
+            (root.join("review-classes.json"), "/2", json!("hero_2")),
+            (
+                work.join("inputs.json"),
+                "/recordings/17",
+                json!("e".repeat(64)),
+            ),
+            (job.join("job.json"), "/validation/0", json!(17)),
+            (
+                work.join("17-soul_ready/view-000000/capture/frame.json"),
+                "/source/recording",
+                json!("d".repeat(64)),
+            ),
+            (
+                work.join("17-soul_ready/event-plan.json"),
+                "/rows/0/tick",
+                json!(2001),
+            ),
+        ] {
+            let old = fs::read(&file)?;
+            let mut changed = fixture_json(&file)?;
+            *changed.pointer_mut(pointer).unwrap() = bad;
+            fs::write(&file, changed.to_string())?;
+            assert!(Project::open(root).is_err(), "{pointer}");
+            assert!(p.export(&out).is_err(), "{pointer}");
+            fs::write(&file, old)?;
+        }
         assert_eq!(p.export(&out)?, 2);
         assert_eq!(
             fixture_json(&out.join("classes.json"))?,

@@ -389,19 +389,25 @@ impl Editor {
                 "Excluded until confirmed"
             },
         );
-        ui.horizontal(|ui| {
-            ui.label("Split");
-            for s in ["train", "val", "test"] {
-                if ui
-                    .selectable_label(split == s, s)
-                    .on_hover_text("Move this entire match")
-                    .clicked()
-                {
-                    p.set_split(s);
-                    self.dirty = true;
+        let locked = p.split_locked();
+        ui.add_enabled_ui(!locked, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Split");
+                for s in ["train", "val", "test"] {
+                    if ui
+                        .selectable_label(split == s, s)
+                        .on_hover_text("Move this entire match")
+                        .clicked()
+                    {
+                        p.set_split(s);
+                        self.dirty = true;
+                    }
                 }
-            }
+            })
         });
+        if locked {
+            ui.label("Match split pinned by the event job.");
+        }
         ui.separator();
         ui.label("Orbs need an open shell. Leave out glow and trails. Include only damageable Deadheads.");
         let loaded = matches!(self.photo, Some(Ok(_)));
