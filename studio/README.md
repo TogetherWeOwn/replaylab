@@ -135,7 +135,9 @@ Automatic runs save a finished dataset. If any selection says **review**, choose
 
 Keep the job profile, work folder and for-review folder together. On reopen and export, Annotate checks each proposal against the planned event, original camera receipt, replay digest and selected class. When the local demo is available it checks the file contents too. Event matches retain their assigned split. Legacy event saves without a decision digest retain their boxes and need confirmation again.
 
-Filtering a completed measured dataset still supports subsets. An unresolved mixed job lists the review keys that filtering would discard and stops before creating an output. Export confirmed frames in Annotate first. Platform reuse requires the same verified audit as the uploaded export, even when the image and label files have not changed.
+Use the `filter` command on a completed automatic dataset, a collection with all reviews resolved, or a confirmed YOLO export from Annotate. Finish pending reviews first. For a standalone review, export the confirmed frames in Annotate and select that export as the source.
+
+Choose a new folder. Only frames with a selected label are copied. The images, box coordinates and train, validation or test assignments stay the same. In a reviewed subset the selected classes keep their source order and get consecutive numbers starting at zero. The original dataset keeps its IDs. Platform reuse requires the same verified audit as the uploaded export, even when the image and label files have not changed.
 
 - Draw around visible body pixels only. Select the entity name before dragging. Leave out glow, trails, effects, and fully hidden bodies. Check every selected target before confirming. Exclude uncertain frames. Changing the selection clears confirmations.
 - Choose **soul_ready** for a visible open shell. Only matching clean event captures with verified timing and a visible turquoise shell can suggest a box. A regular batch image needs manual review. Leave dark launches out.

@@ -225,6 +225,88 @@ fn carry_png(src: &Path, dst: &Path, frozen: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn filter_confirmed(root: &Path, out: &Path, names: &[String]) -> Result<()> {
+    let old = keys(root)?;
+    let requested = match names {
+        [k] if matches!(k.as_str(), "*" | "all" | "everything") => {
+            batch::selection(names)?.requested
+        }
+        _ => names.to_vec(),
+    };
+    let chosen: BTreeSet<_> = requested.iter().collect();
+    let keys: Vec<_> = old.iter().filter(|k| chosen.contains(k)).cloned().collect();
+    ensure!(
+        !keys.is_empty() && keys.len() == requested.len(),
+        "Unknown or repeated filter class"
+    );
+    let ids: BTreeMap<_, _> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
+    let mut capture = Capture::load(root)?;
+    if keys.len() < old.len()
+        && let Some(info) = &mut capture
+    {
+        info.filtered = false;
+    }
+    let mut audit = fs::File::create_new(out.join("audit.jsonl"))?;
+    let mut splits = BTreeSet::new();
+    for row in dataset::rows(root)? {
+        let mut row = row?;
+        let id = row["id"].as_str().context("Missing frame ID")?;
+        let split = row["split"].as_str().context("Missing split")?.to_owned();
+        let label = format!("labels/{split}/{id}.txt");
+        let image = format!("images/{split}/{id}.png");
+        let text = fs::read_to_string(root.join(&label))?;
+        ensure!(
+            row["labels"] == data::hash(text.as_bytes()),
+            "Changed labels"
+        );
+        let mut encoded = String::new();
+        for line in text.split_inclusive('\n') {
+            let pos = line.find(char::is_whitespace).context("Malformed label")?;
+            let key = old
+                .get(line[..pos].parse::<usize>()?)
+                .context("Unknown class ID")?;
+            if let Some(n) = ids.get(key.as_str()) {
+                encoded.push_str(&format!("{n}{}", &line[pos..]));
+            }
+        }
+        ensure!(
+            (row["boxes"].is_array()
+                && (row["reviewed"] == true || row["event_original"].is_object()))
+                || (capture.is_some() && row["objects"].is_array()),
+            "Missing confirmed boxes or capture information"
+        );
+        if encoded.is_empty() {
+            continue;
+        }
+        for (field, key) in [("objects", "class"), ("boxes", "key")] {
+            if let Some(items) = row.get_mut(field).and_then(Value::as_array_mut) {
+                items.retain(|v| v[key].as_str().is_some_and(|k| ids.contains_key(k)));
+            }
+        }
+        carry_png(&root.join(&image), &out.join(image), false)?;
+        fs::create_dir_all(out.join("labels").join(&split))?;
+        fs::write(out.join(label), &encoded)?;
+        row["labels"] = json!(data::hash(encoded.as_bytes()));
+        writeln!(audit, "{row}")?;
+        splits.insert(split);
+    }
+    drop(audit);
+    ensure!(!splits.is_empty(), "No frames contain a selected class");
+    if root.join("held.jsonl").try_exists()? {
+        fs::copy(root.join("held.jsonl"), out.join("held.jsonl"))?;
+    }
+    save(&out.join("classes.json"), &json!(keys))?;
+    fs::write(
+        out.join("data.yaml"),
+        data::yaml(&keys, &splits.iter().map(String::as_str).collect()),
+    )?;
+    write(out, &keys, false, capture)
+}
+
 pub fn expand(profile: &Path, job: &Path) -> Result<PathBuf> {
     let raw = read(profile)?;
     let names: Vec<String> = serde_json::from_value(raw["classes"].clone())?;

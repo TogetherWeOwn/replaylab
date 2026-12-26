@@ -1386,6 +1386,9 @@ mod scheduler {
         let revision = data::dataset(&c.output);
         assert!(has_pending(&revision)?);
         assert_eq!(report(&revision, None, &c.goals)?["review_required"], true);
+        let blocked = tmp.path().join("pending-subset");
+        assert!(crate::dataset::filter(&revision, &blocked, &["hero_1".into()], false).is_err());
+        assert!(!blocked.exists());
         assert!(
             crate::platform::inspect(&revision)
                 .err()
@@ -1502,6 +1505,13 @@ mod scheduler {
         let first = data::dataset(&c.output);
         let label = "labels/train/m10-t1-v0.txt";
         let original = sha(&first.join(label))?;
+        let automatic = tmp.path().join("automatic-subset");
+        crate::dataset::filter(&first, &automatic, &["hero_1".into()], false)?;
+        assert_eq!(sha(&automatic.join(label))?, original);
+        assert_eq!(
+            crate::dataset::verify(&automatic, false)?["boxes"],
+            json!({"hero_1":1})
+        );
         let mut profile = read(&c.profile)?;
         profile["classes"] = json!(["net_ccitadel_priest_slidetrap", "hero_1"]);
         ledger::replace(&c.profile, &profile)?;
@@ -1570,6 +1580,17 @@ mod scheduler {
         assert_eq!(ledger::inspect(&both, false)?["boxes"], json!({"hero_1":2}));
         assert!(!both.join("previews").exists());
         assert_eq!(sha(&both.join(label))?, original);
+        let all = tmp.path().join("both-classes");
+        let reversed = ["net_ccitadel_priest_slidetrap".into(), "hero_1".into()];
+        crate::dataset::filter(&second, &all, &reversed, false)?;
+        assert_eq!(ledger::keys(&all)?, ledger::keys(&second)?);
+        assert_eq!(ledger::inspect(&all, false)?, summary);
+        assert_eq!(fs::read_to_string(all.join(reviewed))?, text);
+        let expanded_subset = ledger::expand(&c.profile, &both)?;
+        assert_eq!(
+            ledger::inspect(&expanded_subset, false)?["review_required"],
+            true
+        );
         profile["classes"] = json!(["hero_6", "hero_1"]);
         ledger::replace(&c.profile, &profile)?;
         let expanded = ledger::expand(&c.profile, &c.output)?;

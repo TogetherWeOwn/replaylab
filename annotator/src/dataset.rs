@@ -506,7 +506,7 @@ impl<'a> Export<'a> {
     }
 }
 
-fn rows(root: &Path) -> Result<impl Iterator<Item = Result<Value>>> {
+pub(crate) fn rows(root: &Path) -> Result<impl Iterator<Item = Result<Value>>> {
     Ok(BufReader::new(fs::File::open(root.join("audit.jsonl"))?)
         .lines()
         .map(|line| Ok(serde_json::from_str(&line?)?)))
@@ -688,7 +688,11 @@ pub fn verify(root: &Path, draw: bool) -> Result<Value> {
 }
 
 pub fn filter(root: &Path, out: &Path, names: &[String], draw: bool) -> Result<()> {
-    let report = verify(root, false)?;
+    ensure!(
+        data::dataset(root) == root,
+        "Select a single dataset revision"
+    );
+    let report = crate::ledger::inspect(root, false)?;
     ensure!(
         report["review_required"] != true,
         "Review legacy images before filtering"
@@ -707,23 +711,37 @@ pub fn filter(root: &Path, out: &Path, names: &[String], draw: bool) -> Result<(
         );
     }
     ensure!(
-        !root.join("events.json").try_exists()?,
+        !root.join("events.json").try_exists()? && !root.join("events").try_exists()?,
         "Unresolved event manifest. Open in Annotate"
     );
+    let out = std::path::absolute(out)?;
+    let parent = out.parent().context("Missing parent")?;
+    let existing = parent
+        .ancestors()
+        .find(|p| p.exists())
+        .context("Missing output drive")?;
+    ensure!(
+        !out.try_exists()? && !existing.canonicalize()?.starts_with(root.canonicalize()?),
+        "Choose a new folder outside the dataset"
+    );
+    fs::create_dir_all(parent)?;
+    ensure!(
+        !parent.canonicalize()?.starts_with(root.canonicalize()?),
+        "Choose a new folder outside the dataset"
+    );
+    let tmp = tempfile::tempdir_in(parent)?;
+    if !root.join("report.json").try_exists()? {
+        crate::ledger::filter_confirmed(root, tmp.path(), names)?;
+        crate::ledger::inspect(tmp.path(), draw)?;
+        fs::rename(tmp.path(), out)?;
+        return Ok(());
+    }
     let keys = crate::batch::selection(names)?;
     let available: Vec<String> = serde_json::from_value(read(&root.join("classes.json"))?)?;
     ensure!(
         !keys.review && keys.measured.iter().all(|k| available.contains(k)),
         "Unknown filter class"
     );
-    let out = std::path::absolute(out)?;
-    let parent = out.parent().context("Missing parent")?;
-    fs::create_dir_all(parent)?;
-    ensure!(
-        !out.exists() && !parent.canonicalize()?.starts_with(root.canonicalize()?),
-        "Choose a new folder outside the dataset"
-    );
-    let tmp = tempfile::tempdir_in(parent)?;
     let mut export = Export::new(
         tmp.path(),
         keys.measured,

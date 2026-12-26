@@ -1288,10 +1288,32 @@ mod tests {
             "0 0.5000000000 0.5000000000 0.5000000000 0.5000000000\n"
         );
         let bad = root.join("bad");
+        let nested = source.join("child/subset");
+        assert!(crate::dataset::filter(&source, &nested, &keep, false).is_err());
+        assert!(!source.join("child").exists());
+        assert!(crate::dataset::filter(&source, &out, &keep, false).is_err());
+        assert!(
+            crate::dataset::filter(
+                &source,
+                &bad,
+                &["deadhead".into(), "deadhead".into()],
+                false
+            )
+            .is_err()
+        );
+        assert!(!bad.exists());
         for key in ["hero_1", "hero_6"] {
             assert!(crate::dataset::filter(&source, &bad, &[key.into()], false).is_err());
             assert!(!bad.exists());
         }
+        let map = source.join("id-map.json");
+        let original = fs::read(&map)?;
+        let mut changed: Value = serde_json::from_slice(&original)?;
+        changed["review_required"] = json!(true);
+        fs::write(&map, serde_json::to_vec(&changed)?)?;
+        assert!(crate::dataset::filter(&source, &bad, &keep, false).is_err());
+        assert!(!bad.exists());
+        fs::write(&map, original)?;
         fs::write(source.join(label), "")?;
         assert!(crate::dataset::filter(&source, &bad, &keep, false).is_err());
         assert!(!bad.exists());
