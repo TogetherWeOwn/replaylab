@@ -1,6 +1,7 @@
 import unittest
 from dataclasses import replace
-from hero_plan import Sampling, chunks, selected, validate_header, validate_frame
+
+from hero_plan import Sampling, chunks, selected, validate_frame, validate_header
 
 
 def hero(entity=75, hero_id=52):

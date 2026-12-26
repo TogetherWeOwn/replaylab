@@ -332,33 +332,63 @@ def run(a):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("track", type=Path)
+    parser = argparse.ArgumentParser(
+        prog="replaylab hero-batch", description=__doc__, allow_abbrev=False
+    )
+    parser.add_argument("track", type=Path, help="Local hero-track JSON Lines file")
     parser.add_argument(
         "--every",
         type=int,
         default=64,
-        help="Step in demo ticks. Use 1 for every eligible tick.",
+        help="Step in replay ticks. Default 64 (one second). Use 1 for every eligible tick.",
     )
-    parser.add_argument("--offset", type=int, default=0)
-    parser.add_argument("--start", type=int, default=0)
+    parser.add_argument(
+        "--offset", type=int, default=0, help="Remainder on the tick grid"
+    )
+    parser.add_argument(
+        "--start", type=int, default=0, help="First allowed replay tick"
+    )
     parser.add_argument("--stop", type=int, default=2**32, help="Exclusive tick")
     parser.add_argument("--heroes", type=int, nargs="+", help="Hero IDs. Omit for all.")
     parser.add_argument("--limit", type=int, help="Maximum number of hero samples")
-    parser.add_argument("--chunk", type=int, default=8)
     parser.add_argument(
-        "--visibility", choices=["visible", "hidden", "both"], default="visible"
+        "--chunk", type=int, default=8, help="Views per worker, 1 to 32. Default 8."
     )
-    parser.add_argument("--width", type=int, choices=[640, 1280], default=1280)
-    parser.add_argument("--game", type=Path)
-    parser.add_argument("--home", type=Path, default=os.getenv("REPLAYLAB_HOME"))
-    parser.add_argument("--out", type=Path)
+    parser.add_argument(
+        "--visibility",
+        choices=["visible", "hidden", "both"],
+        default="visible",
+        help="Show the followed hero, hide them, or compare both at the same camera.",
+    )
+    parser.add_argument(
+        "--width",
+        type=int,
+        choices=[640, 1280],
+        default=1280,
+        help="16:9 image width. Default 1280.",
+    )
+    parser.add_argument(
+        "--game", type=Path, help="Steam game folder. Detected by ReplayLab."
+    )
+    parser.add_argument(
+        "--home",
+        type=Path,
+        default=os.getenv("REPLAYLAB_HOME"),
+        help="Local data folder containing library",
+    )
+    parser.add_argument(
+        "--out", type=Path, help="Directory outside the game for review images"
+    )
     parser.add_argument(
         "--render",
         action="store_true",
         help="Render the requested selection. Otherwise only count it.",
     )
-    parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Verify and reuse completed chunks with the original options.",
+    )
     args = parser.parse_args()
     require(args.render or not args.resume, "Use --resume with --render")
     run(args)

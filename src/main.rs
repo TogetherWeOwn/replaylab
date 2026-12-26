@@ -79,6 +79,12 @@ enum Action {
         #[arg(long, default_value_t = 0)]
         offset: u32,
     },
+    /// Count or capture native spectator views. Defaults to one sample per second per living hero.
+    #[command(disable_help_flag = true)]
+    HeroBatch(engine::batch::HeroArgs),
+    /// Plot hero movement with recorded aim or measured spectator cameras.
+    #[command(disable_help_flag = true)]
+    HeroHeatmap(engine::batch::HeroArgs),
     /// Plan verified recordings, render HUD-free encounters and prepare an empty review.
     EngineBatch(engine::batch::Batch),
     /// Capture verified public recordings in the installed replay client for visual review.
@@ -758,6 +764,8 @@ fn main() -> Result<()> {
         } => {
             replay::hero_tracks::write(&dir, match_id, &out, stride, offset)?;
         }
+        Action::HeroBatch(a) => a.batch(&dir)?,
+        Action::HeroHeatmap(a) => a.heatmap(&dir)?,
         Action::Index {
             input,
             out,

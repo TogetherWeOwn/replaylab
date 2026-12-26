@@ -253,15 +253,38 @@ def svg(data):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("paths", nargs="+", type=Path)
-    parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--captures", action="store_true")
-    parser.add_argument("--client", type=int)
-    parser.add_argument("--hero", type=int)
+    parser = argparse.ArgumentParser(
+        prog="replaylab hero-heatmap", description=__doc__, allow_abbrev=False
+    )
+    parser.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        help="Tracks or folders of tracks. With --captures, hero-batch output folders.",
+    )
+    parser.add_argument(
+        "--out",
+        required=True,
+        type=Path,
+        help="New folder for the map, distributions and sampled observations",
+    )
+    parser.add_argument(
+        "--captures",
+        action="store_true",
+        help="Use verified spectator cameras. Otherwise use recorded eye angles.",
+    )
+    parser.add_argument("--client", type=int, help="Keep one replay client version")
+    parser.add_argument("--hero", type=int, help="Keep one hero ID")
     parser.add_argument("--team", choices=(2, 3), type=int)
-    parser.add_argument("--samples", type=int, default=256)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=256,
+        help="Maximum examples to draw. Default 256.",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=42, help="Reproducible sample seed. Default 42."
+    )
     a = parser.parse_args()
     require(
         not a.out.exists() and not a.out.is_symlink(), "Choose a new heatmap directory"

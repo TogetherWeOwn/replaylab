@@ -26,7 +26,7 @@ from client_plan import (
 )
 from client_start import Endpoints, open_client
 from engine_host import require, sha
-from hero_plan import validate_header, validate_frame
+from hero_plan import validate_frame, validate_header
 from play import REJECTED_VIEW, game_closed, worker_slot, write_capture, write_json
 from practice_config import without_spectator_glow
 
