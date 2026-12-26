@@ -1019,6 +1019,42 @@ mod tests {
     }
 
     #[test]
+    fn exclude_large_removes_definitions_types_and_states_from_all() -> Result<()> {
+        let mut app = Desktop::load(None)?;
+        let ctx = Context::default();
+        draw(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, "All");
+        let all = app.selected.clone();
+        click(&mut app, &ctx, "Exclude large");
+        for key in [
+            "walker",
+            "alt_npc_boss_tier2_weak",
+            "npc_barrack_boss_sapphire",
+            "npc_super_neutral",
+            "net_cnpc_basedefensesentry",
+            "net_cnpc_trooperboss__m_npcstate_2",
+            "net_cnpc_boss_tier3core",
+            "net_ccitadel_destroyable_building__m_bactive_0",
+        ] {
+            assert!(all.iter().any(|k| k == key), "missing {key}");
+            assert!(!app.selected.iter().any(|k| k == key), "kept {key}");
+        }
+        let once = app.selected.clone();
+        for key in [
+            "deadhead",
+            "soul_ready",
+            "npc_shielded_sentry",
+            "net_cnpc_trooper__m_npcstate_2",
+            "net_ccitadel_priest_slidetrap",
+        ] {
+            assert!(once.iter().any(|k| k == key), "removed {key}");
+        }
+        click(&mut app, &ctx, "Exclude large");
+        assert_eq!(app.selected, once);
+        Ok(())
+    }
+
+    #[test]
     fn shootable_switch_keeps_state_choices_and_omits_large_targets() -> Result<()> {
         let mut app = Desktop::load(None)?;
         let ctx = Context::default();

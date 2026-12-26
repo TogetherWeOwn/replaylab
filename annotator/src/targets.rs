@@ -1,5 +1,5 @@
 //! Exact selection keys shared with the compatibility GUI.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::LazyLock};
 
@@ -59,11 +59,11 @@ pub fn preset(name: &str) -> Result<Vec<String>> {
     Ok(keys)
 }
 pub fn large(key: &str) -> bool {
-    static LARGE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    LARGE
-        .get_or_init(|| serde_json::from_value(contract()["large"].clone()).unwrap())
-        .iter()
-        .any(|k| k == key)
+    static LARGE: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+        serde_json::from_value(contract()["large"].clone()).expect("packaged large targets")
+    });
+    let parent = key.split_once("__").map_or(key, |(kind, _)| kind);
+    LARGE.contains(parent)
 }
 pub fn describe(name: Option<&str>, client: u64, build: u64) -> Result<Value> {
     let mut spec = contract();
@@ -74,7 +74,17 @@ pub fn describe(name: Option<&str>, client: u64, build: u64) -> Result<Value> {
     if let Some(name) = name {
         spec["classes"] = json!(preset(name)?);
     }
-    spec["replay_choices"] = json!(crate::replay_types::catalog().len());
+    let choices = crate::replay_types::catalog();
+    spec["large"]
+        .as_array_mut()
+        .context("Missing large targets")?
+        .extend(
+            choices
+                .iter()
+                .filter(|row| row.state.is_some() && large(&row.key))
+                .map(|row| json!(row.key)),
+        );
+    spec["replay_choices"] = json!(choices.len());
     spec["events"]["soul_expired"] = json!("After the shooting window. Requires visual review.");
     Ok(spec)
 }
@@ -96,6 +106,32 @@ pub fn search(query: &str) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exclude_large_reports_the_same_keys_for_cli_search_and_preset() -> Result<()> {
+        let all = describe(Some("everything"), 6965, 27678042)?;
+        let blocked: Vec<String> = serde_json::from_value(all["large"].clone())?;
+        let choices: BTreeSet<String> = serde_json::from_value(all["classes"].clone())?;
+        assert!(blocked.iter().all(|key| choices.contains(key)));
+        assert_eq!(blocked.iter().collect::<BTreeSet<_>>().len(), blocked.len());
+        for (prefix, expected) in [
+            ("net_cnpc_boss_tier2", true),
+            ("net_cnpc_boss_tier3", true),
+            ("net_cnpc_midboss", true),
+            ("net_cnpc_barrackboss", true),
+            ("net_cnpc_shieldedsentry", false),
+            ("net_ccitadel_priest_slidetrap", false),
+        ] {
+            let rows = search(prefix)?;
+            assert!(rows.len() > 1);
+            for row in rows {
+                let key = row["key"].as_str().unwrap();
+                assert_eq!(row["large"], expected, "{key}");
+                assert_eq!(blocked.iter().any(|k| k == key), expected, "{key}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn select_recorded_states_and_keep_old_ids() -> Result<()> {
         let all = crate::batch::selection(&["everything".into()])?.requested;
