@@ -950,6 +950,9 @@ impl EventBatch {
         plan["producer_sha256"] = json!(sha(&std::env::current_exe()?)?);
         if !self.render_classes.is_empty() {
             plan["render_classes"] = json!(self.render_classes);
+            if self.kind == Kind::Orb {
+                plan["orb_evidence"] = json!(1);
+            }
         }
         fs::create_dir_all(&self.out)?;
         let file = self.out.join("event-plan.json");
@@ -1058,23 +1061,35 @@ impl EventBatch {
                         && proof["display"]["citadel_trooper_glow_disabled"] == true,
                     "Event receipt changed"
                 );
-                item["status"] = json!("proposal");
-                item["class"] = json!(target.key());
-                item["receipt"] = json!({"requested":row,"runtime":frame["frame"]["subjects"][1],"png_hash":image,"match_id":self.match_id,"demo_sha256":digest,
+                let mut receipt = json!({"requested":row,"runtime":frame["frame"]["subjects"][1],"png_hash":image,"match_id":self.match_id,"demo_sha256":digest,
                     "reported_demo_tick":camera.tick,"reported_engine_tick":camera.engine,"dimensions":[1280,720],"view":"clean",
                     "evidence":crate::transient::Evidence::Proposal{queue:queue.clone(),capture:sha(&capture.join("frame.json"))?}});
-                if let Some(units) = &skull_units {
+                let hold = if let Some(units) = &skull_units {
                     let proof = serde_json::from_value(proof)?;
-                    if let Some(measured) =
-                        crate::event_mask::deadhead(&capture, &frame, &proof, row, units)?
-                    {
-                        item["receipt"]["measurement"] = measured;
-                    } else {
-                        item["status"] = json!("held");
-                        item["reason"] =
-                            json!("No isolated, measurable Deadhead body at this tick");
-                        item.as_object_mut().unwrap().remove("receipt");
+                    match crate::event_mask::deadhead(&capture, &frame, &proof, row, units)? {
+                        Some(measured) => {
+                            receipt["measurement"] = measured;
+                            None
+                        }
+                        None => Some("No isolated, measurable Deadhead body at this tick"),
                     }
+                } else if !self.render_classes.is_empty() {
+                    crate::orb_shell::hold_reason(
+                        &proof["selection"],
+                        row,
+                        target.key(),
+                        &capture.join("frame.png"),
+                    )?
+                } else {
+                    None
+                };
+                item["class"] = json!(target.key());
+                if let Some(reason) = hold {
+                    item["status"] = json!("held");
+                    item["reason"] = json!(reason);
+                } else {
+                    item["status"] = json!("proposal");
+                    item["receipt"] = receipt;
                 }
             }
             persist(&result, &item)?;

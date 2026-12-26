@@ -30,6 +30,7 @@ mod keyframes;
 mod locations;
 mod npc;
 mod offline;
+mod orb_shell;
 mod package;
 mod plan;
 mod playback;
