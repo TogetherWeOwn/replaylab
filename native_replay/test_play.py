@@ -34,7 +34,6 @@ def save(path, payload):
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-@unittest.skipUnless(sys.platform == "win32", "Windows worker")
 class PracticeWorld(unittest.TestCase):
     def test_require_the_installed_midtown_groups_in_order(self):
         root = ["dl_midtown"]
@@ -57,6 +56,7 @@ class PracticeWorld(unittest.TestCase):
                 confirm_world(groups, practice=True, build=27678042)
 
 
+@unittest.skipUnless(sys.platform == "win32", "Windows worker")
 class WorkerEndpoints(unittest.TestCase):
     def test_isolated_worker_rejects_an_own_loopback_endpoint(self):
         check = """
