@@ -318,6 +318,126 @@ fn bullet_hit(c: &Capture, report: &Value, state: u64) -> bool {
     })
 }
 
+fn document(path: &Path) -> Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+/// Tie a Studio proposal to the original batch, not just its adjacent JSON copy.
+pub fn verify_job(job: &Path, root: &Path, row: &Value, path: &Path, key: &str) -> Result<()> {
+    let receipt = document(&path.with_extension("json"))?;
+    let request = &receipt["requested"];
+    let mid = row["match"].as_u64().context("Missing event match")?;
+    let tick = request["tick"].as_u64().context("Missing event tick")?;
+    ensure!(
+        mid > 0
+            && tick > 0
+            && row["class"] == key
+            && receipt["match_id"] == mid
+            && receipt["png_hash"] == row["image"]
+            && receipt["reported_demo_tick"] == tick
+            && receipt["reported_engine_tick"] == request["engine"],
+        "Event manifest disagrees with receipt"
+    );
+    let work = job.join("work");
+    let inputs = document(&work.join("inputs.json"))?;
+    let config = document(&job.join("job.json"))?;
+    let selection = document(&root.join("review-classes.json"))?;
+    let split = if config["test"]
+        .as_array()
+        .is_some_and(|v| v.contains(&row["match"]))
+    {
+        "test"
+    } else if config["validation"]
+        .as_array()
+        .is_some_and(|v| v.contains(&row["match"]))
+    {
+        "val"
+    } else {
+        "train"
+    };
+    let prefix = format!("m{mid}-{key}-");
+    let id = row["id"].as_str().context("Missing event id")?;
+    let index = id
+        .strip_prefix(&prefix)
+        .context("Wrong event name")?
+        .parse::<usize>()?;
+    let batch = work.join(format!("{mid}-{key}"));
+    let plan_bytes = fs::read(batch.join("event-plan.json"))?;
+    let plan: Value = serde_json::from_slice(&plan_bytes)?;
+    let dir = batch.join(format!("view-{index:06}"));
+    let result = document(&dir.join("result.json"))?;
+    let capture = dir.join("capture");
+    let bytes = fs::read(capture.join("frame.json"))?;
+    let frame: Value = serde_json::from_slice(&bytes)?;
+    let source = &frame["source"];
+    let digest = &inputs["recordings"][mid.to_string()];
+    let evidence = &receipt["evidence"];
+    ensure!(
+        selection == document(&work.join("review-targets.json"))?
+            && (config["classes"] == serde_json::json!(["everything"])
+                || selection == config["classes"])
+            && selection
+                .as_array()
+                .is_some_and(|v| v.contains(&row["class"]))
+            && row["split"] == split
+            && id == format!("{prefix}{index}")
+            && tick >= config["start"].as_u64().context("Missing start")?
+            && tick < config["stop"].as_u64().context("Missing stop")?
+            && plan["source"] == inputs["source"]
+            && plan["demo"] == *digest
+            && plan["match_id"] == mid
+            && plan["rows"][index] == *request
+            && result["status"] == "proposal"
+            && result["match"] == mid
+            && result["class"] == key
+            && result["tick"] == tick
+            && result["view"] == index
+            && result["receipt"] == receipt
+            && result["queue"] == evidence["queue"]
+            && evidence["queue"] == crate::data::hash(&plan_bytes)
+            && evidence["capture"] == crate::data::hash(&bytes)
+            && receipt["demo_sha256"] == *digest,
+        "Event differs from Studio recording, selection, split or plan"
+    );
+    if row.get("view").is_some() {
+        ensure!(
+            row["view"] == index
+                && row["tick"] == tick
+                && row["recording"] == *digest
+                && row["engine"] == request["engine"]
+                && row["target"] == request["target"]
+                && row["serial"] == request["serial"],
+            "Event manifest identity changed"
+        );
+    }
+    ensure!(
+        source["match"] == mid
+            && source["original"] == *digest
+            && source["recording"] == *digest
+            && source["view"] == index
+            && source["tick"] == tick
+            && source["engine_tick"] == request["engine"]
+            && source["unit"]["entity"] == request["target"]
+            && source["unit"]["serial"] == request["serial"]
+            && source["version"] == inputs["source"]["client"]
+            && source["build"] == inputs["source"]["build"]
+            && frame["frame"]["tick"] == tick
+            && frame["frame"]["engine_tick"] == request["engine"]
+            && frame["frame"]["subjects"][1]["entity"] == request["target"]
+            && frame["frame"]["subjects"][1]["serial"] == request["serial"]
+            && frame["png_sha256"] == row["image"]
+            && row["image"] == crate::data::hash(&fs::read(capture.join("frame.png"))?),
+        "Original event capture changed"
+    );
+    Ok(())
+}
+
+fn sha256(v: &str) -> bool {
+    v.len() == 64
+        && v.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 pub fn proposal(path: &Path, group: &str, digest: &str) -> Result<Kind> {
     ensure!(
         crate::data::hash(&fs::read(path.with_extension("json"))?) == digest,
@@ -327,9 +447,9 @@ pub fn proposal(path: &Path, group: &str, digest: &str) -> Result<Kind> {
     let t = &c.requested;
     let kind: Kind = serde_json::from_value(Value::String(t.identity.clone()))?;
     ensure!(
-        matches!(c.evidence,Some(Evidence::Proposal{queue,capture}) if queue.len()==64 && capture.len()==64)
+        matches!(c.evidence,Some(Evidence::Proposal{queue,capture}) if sha256(&queue) && sha256(&capture))
             && c.match_id.is_some_and(|m| m.to_string() == group)
-            && c.demo_sha256.is_some_and(|v| v.len() == 64)
+            && c.demo_sha256.as_deref().is_some_and(sha256)
             && c.reported_engine_tick == Some(t.engine)
             && c.view.as_deref() == Some("clean")
             && c.dimensions == Some([1280, 720])

@@ -214,6 +214,12 @@ def stage_events(c, source, records, work, stage, holds):
                     "class": key,
                     "image": receipt["png_hash"],
                     "receipt": sha(target.with_suffix(".json")),
+                    "view": i,
+                    "recording": digest,
+                    **{
+                        k: receipt["requested"][k]
+                        for k in ("tick", "engine", "target", "serial")
+                    },
                 }
             )
     save(stage / "events.json", rows)
@@ -698,7 +704,83 @@ class ReviewIndex:
         return json.loads(raw)
 
 
-def verify(out, index=None):
+def verify_event(job, out, row, path):
+    config = check(read(job / "job.json"))
+    work = job / "work"
+    inputs = read(work / "inputs.json")
+    mid, key = row["match"], row["class"]
+    digest = inputs["recordings"][str(mid)]
+    selected_keys = read(out / "review-classes.json")
+    receipt = read(path.with_suffix(".json"))
+    request = receipt["requested"]
+    view = int(row["id"].rsplit("-", 1)[-1])
+    batch = work / f"{mid}-{key}"
+    plan = read(batch / "event-plan.json")
+    folder = batch / f"view-{view:06}"
+    result = read(folder / "result.json")
+    capture = folder / "capture"
+    frame = read(capture / "frame.json")
+    source = frame["source"]
+    tick, engine = request["tick"], request["engine"]
+    require(
+        selected_keys == review_keys(config) == read(work / "review-targets.json")
+        and key in selected_keys
+        and row["id"] == f"m{mid}-{key}-{view}"
+        and row["split"] == split_for(config, mid)
+        and config["start"] <= tick < config["stop"]
+        and request["identity"]
+        == {"soul_ready": "orb_window", "deadhead": "deadhead"}[key]
+        and plan["source"] == inputs["source"]
+        and plan["demo"] == receipt["demo_sha256"] == digest
+        and plan["match_id"] == receipt["match_id"] == result["match"] == mid
+        and plan["rows"][view] == request
+        and result["receipt"] == receipt
+        and result["class"] == key
+        and result["view"] == view
+        and result["status"] == "proposal"
+        and receipt["evidence"]["kind"] == "proposal"
+        and receipt["evidence"]["queue"]
+        == result["queue"]
+        == sha(batch / "event-plan.json")
+        and receipt["evidence"]["capture"] == sha(capture / "frame.json")
+        and receipt["png_hash"]
+        == row["image"]
+        == frame["png_sha256"]
+        == sha(capture / "frame.png")
+        and source["match"] == mid
+        and source["view"] == view
+        and source["original"] == source["recording"] == digest
+        and source["version"] == inputs["source"]["client"]
+        and source["build"] == inputs["source"]["build"]
+        and source["tick"]
+        == frame["frame"]["tick"]
+        == result["tick"]
+        == receipt["reported_demo_tick"]
+        == tick
+        and source["engine_tick"]
+        == frame["frame"]["engine_tick"]
+        == receipt["reported_engine_tick"]
+        == engine
+        and all(
+            (s["entity"], s["serial"]) == (request["target"], request["serial"])
+            for s in (source["unit"], frame["frame"]["subjects"][1])
+        )
+        and all(
+            row.get(k, v) == v
+            for k, v in dict(
+                view=view,
+                recording=digest,
+                tick=tick,
+                engine=engine,
+                target=request["target"],
+                serial=request["serial"],
+            ).items()
+        ),
+        "Event does not match the original recording, plan, capture or selection",
+    )
+
+
+def verify(out, index=None, *, job_root=None):
     classes = read(out / "classes.json")
     require(classes == selected(classes), "Incorrect class order")
     report = read(out / "report.json")
@@ -768,6 +850,7 @@ def verify(out, index=None):
                 and sha(path.with_suffix(".json")) == row["receipt"],
                 "Changed event pair",
             )
+            verify_event(job_root or out.parent, out, row, path)
             ids.add(row["id"])
     for kind in ("labels", "images"):
         require(
@@ -857,7 +940,12 @@ def generate(config, root):
                 report["proposals"] = proposals
                 save(stage / "report.json", report)
             require(doctor(c["build"])[1] == source, "Game updated during export")
-            verify(stage)
+            if review:
+                save(
+                    stage / "review-classes.json",
+                    requested(job["classes"]) if legacy else review_keys(job),
+                )
+            verify(stage, job_root=root)
             if not report["images"] and not report.get("proposals"):
                 save(root / "no-frames.json", report)
                 atomic(root / "held.jsonl", (stage / "held.jsonl").read_bytes())
@@ -866,11 +954,6 @@ def generate(config, root):
                         f"No eligible captures. Inspect {work} for event plans, bullet evidence and held views."
                     )
                 raise ValueError(f"No training images. See {root / 'held.jsonl'}")
-            if review:
-                save(
-                    stage / "review-classes.json",
-                    requested(job["classes"]) if legacy else review_keys(job),
-                )
             stage.rename(dest)
         print(
             f"Completed in {time.perf_counter() - started:.1f} s including native capture and verification."
@@ -884,9 +967,18 @@ def refilter(root, output, names):
         not output.exists() and not output.is_relative_to(root),
         "Select a new output outside the original dataset",
     )
+    if (root / "review-classes.json").exists():
+        discarded = [
+            key for key in read(root / "review-classes.json") if key not in SELECTABLE
+        ]
+        raise ValueError(
+            "Filtering would discard review classes "
+            + ", ".join(discarded)
+            + ". Open the job in Annotate and export confirmed frames."
+        )
     require(
-        not (root / "review-classes.json").exists(),
-        "Cannot filter an unresolved review. Open the job in Annotate and export confirmed frames.",
+        not (root / "events.json").exists(),
+        "Unresolved event manifest. Open in Annotate.",
     )
     report = verify(root)
     available = read(root / "classes.json")
