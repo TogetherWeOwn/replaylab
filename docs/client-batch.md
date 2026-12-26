@@ -4,7 +4,18 @@ Use `client-batch` to collect free-camera views from the installed replay client
 
 ## Start small
 
-Use the Windows release build, Python 3.11 or newer on PATH, a complete supported game installation and the [offline planner prerequisites](offline-plan.md). Leave Steam running and close Deadlock. Create an output parent outside the game. Keep the executable and the recording library for restarts.
+Use the Windows release build, a complete supported game installation and the [offline planner prerequisites](offline-plan.md). Leave Steam running and close Deadlock. Create an output parent outside the game. Keep the executable and the recording library for restarts.
+
+Public replay batches and event batches use the Rust executable for both planning and capture. A fresh worker loads the checked installation in its own process. It leaves the recording and game files untouched. An unsupported build, mismatched recording or failed offline check stops the capture.
+
+To diagnose one view from a plan, set `$game` to the installed `Deadlock\game` directory and `$demo` to the verified recording. Use a new folder for the result.
+
+```powershell
+& $lab check-capture --game $game --demo $demo --plan $plan --view 0 --device
+& $lab replay-frame --game $game --demo $demo --plan $plan --view 0 --measure --no-spectator-glow --output "$work\review-0"
+```
+
+The first command verifies the game files, recording, camera and initial playback tick. The second saves one review image, its camera receipt and depth evidence. For selected classes, use the batch command below. It derives the unit and team list from the active game catalog.
 
 Use one of these PowerShell commands for each new directory. Replace the paths and match number with your own.
 

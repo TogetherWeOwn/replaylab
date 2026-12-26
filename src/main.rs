@@ -29,6 +29,7 @@ mod inventory;
 mod keyframes;
 mod locations;
 mod npc;
+mod offline;
 mod package;
 mod plan;
 mod playback;
@@ -69,6 +70,14 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Check the recording, installed client and planned views without rendering any frames.
+    CheckCapture(offline::Request),
+    #[command(hide = true)]
+    RendererCheckWorker,
+    /// Render a verified local replay to a new review folder.
+    ReplayFrame(offline::CaptureJob),
+    #[command(hide = true)]
+    RenderFrameWorker,
     /// Trace active heroes and recorded aim from a verified local match.
     HeroTrack {
         match_id: u32,
@@ -880,6 +889,10 @@ fn main() -> Result<()> {
             plan::fights::review::audit::run(&motion, &out, study.as_deref())?
         }
         Action::EngineBatch(batch) => batch.run(&dir)?,
+        Action::CheckCapture(request) => request.inspect()?,
+        Action::RendererCheckWorker => offline::worker(offline::device_check)?,
+        Action::ReplayFrame(job) => job.execute()?,
+        Action::RenderFrameWorker => offline::worker(offline::render_worker)?,
         Action::EventBatch(batch) => batch.run(&dir)?,
         Action::ClientBatch(batch) => batch.run(&dir)?,
         Action::EngineRender(options) => options.run(&dir)?,

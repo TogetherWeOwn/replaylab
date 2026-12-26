@@ -7,6 +7,8 @@
 !/README.md
 !/src/
 !/src/*.rs
+!/src/offline/
+!/src/offline/*.rs
 !/src/targets.txt
 !/src/target_order_v1.json
 !/src/bin/

@@ -28,7 +28,7 @@ ruzstd = "0.8"
 flate2 = "1"
 font8x8 = "0.3"
 windows-capture = "=2.0.1"
-windows-sys = { version = "0.61", features=["Win32_Foundation","Win32_System_Threading","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features=["Win32_Foundation","Win32_System_Threading","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_System_Diagnostics_Debug","Win32_System_Diagnostics_ToolHelp","Win32_NetworkManagement_IpHelper","Win32_Networking_WinSock","Win32_Security"] }
 chrono = { version = "0.4.42", default-features = false, features = ["std"] }
 
 [patch.crates-io]
