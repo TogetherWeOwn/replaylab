@@ -552,6 +552,18 @@ pub fn validate_box(path: &Path, kind: Kind, bbox: [u32; 4], im: &RgbImage) -> R
             );
         }
         Kind::Deadhead => {
+            // Reject misplaced manual traces. A projection cannot prove visibility.
+            let (receipt, _) = capture(path)?.context("Missing skull capture")?;
+            let [x, y] = receipt.requested.center;
+            let x = x * f64::from(im.width());
+            let y = y * f64::from(im.height());
+            ensure!(
+                receipt.requested.identity == "deadhead"
+                    && (f64::from(l)..f64::from(r)).contains(&x)
+                    && (f64::from(t)..f64::from(b)).contains(&y),
+                "Manual skull trace misses the planned subject. Exclude uncertain frames."
+            );
+            // Uniform pixels can reject an empty crop. Texture never confirms a skull.
             let crop = image::imageops::crop_imm(im, l, t, r - l, b - t).to_image();
             ensure!(
                 crop.pixels().any(|p| p != crop.get_pixel(0, 0)),

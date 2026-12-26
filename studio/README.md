@@ -267,7 +267,63 @@ Check the original capture at tick 19628, view 36. Abrams #95 serial 300 must be
 
 The active revision is named in active.json. Expansion adds permanent IDs without recapturing prior images. The first three IDs in this example stay 0, 1 and 2. Legacy images without exclusion evidence require review before packaging. Use an independent match for validation. ZIP creation requires usable training and validation images. Either match may yield no evidence in a real replay.
 
-Collection checkpoints one match at a time in collection.json. Run the same command to continue. The default goals require both 1,500 training positives and 10,000 instances for every selected class. A zero count is still a deficit. Use `--positives` and `--instances` to change the goals. An unresolved review or disk limit stops the wave. Discovery is off by default. It requires download enabled in the input profile and an explicit discovery limit. A download attempt consumes its allowance before the request. A rate hold preserves the queue for a later invocation.
+Collection checkpoints one match at a time in collection.json. Run the same command to continue. The default goals require both 1,500 training positives and 10,000 instances for every selected class. A zero count is still a deficit. Use `--positives` and `--instances` to change the goals. An unresolved review or disk limit stops the wave. Discovery is off by default. It requires download enabled in the input profile and an explicit discovery limit. A download attempt consumes its allowance before the request.
+
+### Select recorded states
+
+The Rust editor and Studio use the same build 6965 catalogue as the renderer.
+**Toggle shootable** adds gun targets. Press it again to remove those targets
+and keep other choices. **Small only** replaces the selection with gun targets
+except the large objectives, including shrines. **Small + souls** also selects
+the open-shell reward. A shot at an orb claims a reward. The gun damage marker
+requires evidence of damage.
+
+~~~powershell
+.\rust.cmd states --search "Soul orb"
+.\rust.cmd states --search "Skull state"
+.\rust.cmd states --search "Slide trap"
+.\rust.cmd states --preset shootable-small-with-souls
+~~~
+
+Search returns stable keys and display names. Use the keys in the profile.
+The catalogue includes named roles, replay types, declared booleans and numeric
+states observed in five recordings. Some are invisible game logic. A replay
+field alone does not establish a visible object. Check a review frame before
+including it in a dataset. Selecting a whole type includes all of its states.
+To isolate a single state, select just that state. Specific hero selections
+take precedence over the generic player type.
+
+`["all"]` keeps the measured selection. `["everything"]` includes the full
+replay catalogue. The latter is useful for inventory and editing. Many choices
+cannot produce positive training images. For a large selection the engine reads
+the ordered keys directly from the pinned `work/render-classes.json` in the
+job folder. Use `expand` to append classes to the ID map of a verified dataset.
+It preserves previous ID assignments and existing image and label files.
+
+### Continuous collection
+
+Without `--continuous`, the match limit applies to one invocation and defaults to one. In continuous mode, `--max-matches` caps the whole collection. If omitted, the collector can process the available queue within the other budgets. A rate hold preserves the queue for the next invocation. Continuous mode waits through the interval and service retry deadlines. It checks for a pause every second during a delay. A pause during capture takes effect between matches. Use the same profile and output to resume. These examples only use the local matches in the preceding profile.
+
+~~~powershell
+.\rust.cmd states --preset shootable-small-with-souls
+$dest = "$work\Continuous"
+$collect = @('collect', "$work\waves.json", $dest, '--continuous', '--max-matches', '2', '--max-downloads', '0', '--positives', '1500', '--instances', '10000')
+.\rust.cmd @collect
+.\rust.cmd coverage $dest --positives 1500 --instances 10000
+Get-Content "$dest\collection.json" -Raw | ConvertFrom-Json | Select-Object reason,pending,splits
+
+# From another PowerShell window while collecting, using the same $dest
+New-Item -ItemType File -Force "$dest\pause.request" | Out-Null
+# Once paused, resume from the original PowerShell window
+Remove-Item "$dest\pause.request"
+.\rust.cmd @collect
+~~~
+
+Continuous mode exits nonzero when review is needed, a limit is reached or the queue runs out before both goals are met. The small offline example will usually exhaust its limit. Check the saved reason. A pause exits normally. Increase the absolute limits to grant more work. Match attempts that yielded no eligible frames still use a slot. Newly assigned continuous matches ending in 8 go to validation and those ending in 9 go to test, with other IDs used for training. Explicit validation and test assignments take priority. Existing wave assignments stay fixed.
+
+Discovery requires a profile with `download` enabled, a positive `--max-downloads` and `--discover N` between 1 and 100. Each refresh takes up to N previously unseen IDs from the latest feed. Two consecutive empty refreshes end the run. `--max-pages` defaults to eight continuous discovery attempts per job. Throttled requests consume attempts. `--interval-seconds` defaults to ten. The native fetcher also enforces its own retry deadline and library budget. Interrupted downloads stay charged. Verified recordings already present in the library can resume without another download. Unavailable IDs retain their reason and are skipped unless the recording later appears locally.
+
+The Small + souls preset adds only `soul_ready` to Small only. A shell needs original mask proof or a manual decision. A wave with any unresolved proposals waits for Annotate before publication. Keep the wave folders with the collection so measured event exports can be verified again.
 
 ## Optional Platform panel on Windows
 

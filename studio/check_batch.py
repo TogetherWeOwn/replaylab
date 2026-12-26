@@ -48,7 +48,7 @@ def png(path, mid, width, height, rgba=False):
     )
 
 
-def measure_event(capture, receipt, mid, identity):
+def measure_event(capture, receipt, mid, identity, render):
     # Real zlib D24S8 pass streams. A single actor owns a 32 x 40 region.
     width, height = 1280, 720
     area = width * height * 4
@@ -82,7 +82,23 @@ def measure_event(capture, receipt, mid, identity):
         dict(
             schema=8,
             display=display,
-            actors=[dict(entity=12, serial=7, drawable=True)],
+            selection=dict(classes=render, excluded=[]),
+            actors=[
+                dict(
+                    entity=12,
+                    serial=7,
+                    drawable=True,
+                    kind="CNecro_HauntingSkullEntity"
+                    if identity == "deadhead"
+                    else "CItemXP",
+                    team=2,
+                    token=0,
+                    origin=[4.0, 5.0, 6.0],
+                    model="models/particle/blend/necro_skull.vmdl"
+                    if identity == "deadhead"
+                    else None,
+                )
+            ],
             passes=passes,
             color_patches=[],
         ),
@@ -95,6 +111,7 @@ def measure_event(capture, receipt, mid, identity):
         entity=12,
         serial=7,
         identity=identity,
+        scene_origin=[4.0, 5.0, 6.0],
         event_class="C_Necro_HauntingSkullEntity@@"
         if identity == "deadhead"
         else "C_ItemXP@@",
@@ -162,8 +179,18 @@ def renderer():
     digest = sha(root / f"library/{mid}/{mid}.dem")
     plan = {"source": source, "match_id": mid, "demo": digest}
     if op in ("event-batch", "client-batch") and "--resume" not in args:
-        render = option("--render-classes").split(",")
-        assert render and not set(render) & {"*", "all", "everything"}
+        if "--render-class-file" in args:
+            assert "--render-classes" not in args
+            render = read(Path(option("--render-class-file")))
+        else:
+            render = option("--render-classes").split(",")
+        assert isinstance(render, list) and render
+        assert all(isinstance(key, str) and key for key in render)
+        assert len(set(render)) == len(render) and not set(render) & {
+            "*",
+            "all",
+            "everything",
+        }
         with (root / "argv.jsonl").open("a") as log:
             print(json.dumps([op, render, "--plan-only" in args]), file=log)
     if op == "event-batch":
@@ -280,7 +307,7 @@ def renderer():
             },
         }
         if measured:
-            measure_event(capture, receipt, mid, target["identity"])
+            measure_event(capture, receipt, mid, target["identity"], render)
         row = {
             "match": mid,
             "tick": 2100,
@@ -317,11 +344,17 @@ def renderer():
         (batch / "resumed").touch()
         return
     assert option("--views") == "1,0"
+    extra = option("--extra-targets").split(",") if "--extra-targets" in args else []
+    assert set(extra).issubset(render)
     save(
         batch / "batch.json",
         {
             "producer_sha256": sha(Path(__file__)),
-            "client": {"views": [1, 0], "render_classes": render},
+            "client": {
+                "views": [1, 0],
+                "render_classes": render,
+                "extra_targets": extra,
+            },
         },
     )
     rows = []
@@ -333,6 +366,7 @@ def renderer():
         save(
             capture / "visibility.json",
             {
+                "selection": {"classes": render, "excluded": []},
                 "color_patches": [],
                 "display": {
                     "citadel_player_glow_disabled": True,
@@ -533,6 +567,33 @@ def check():
             dataset.verify(current)
         assert len(read(current / "classes.json")) == 70
         run("platform", first, root / "expanded.zip")
+        all_keys = json.loads(run("states", "--preset", "everything"))["classes"]
+        assert len(all_keys) == len(set(all_keys)) and "soul_expired" in all_keys
+        assert "net_cnecro_hauntingskullentity__m_eskullstate_2" in all_keys
+        manual = root / "every state"
+        save(profile, {"classes": ["everything"], "matches": [10], "reserve_gib": 1})
+        run("run", profile, manual)
+        assert read(manual / "work/render-classes.json") == all_keys
+        assert read(manual / "for-review/review-classes.json") == all_keys
+        for op in ("client-batch", "event-batch"):
+            assert any(
+                json.loads(line) == [op, all_keys, False]
+                for line in (root / "argv.jsonl").read_text().splitlines()
+            )
+        original_keys = read(current / "classes.json")
+        save(profile, job | {"classes": ["everything"]})
+        run("expand", profile, first)
+        revision = dataset.current(first)
+        expanded = read(revision / "classes.json")
+        assert expanded[: len(original_keys)] == original_keys
+        assert set(expanded) == set(all_keys)
+        for path, digest in original_files.items():
+            if path.parts[0] in ("images", "labels"):
+                assert sha(revision / path) == digest
+        run("expand", profile, first)
+        assert dataset.current(first) == revision
+        run("verify", first)
+        save(profile, job | {"classes": ["all"]})
         legacy = root / "legacy"
         shutil.copytree(seed, legacy)
         (legacy / "id-map.json").unlink()
@@ -630,12 +691,22 @@ def check():
             "display",
             "passes",
             "actors",
+            "selection",
+            "excluded",
+            "model",
+            "team",
             "effects",
             "serial",
         ):
             proof = read(visibility)
             if field == "effects":
                 proof[field] = ["trail"]
+            elif field == "excluded":
+                proof["selection"]["excluded"] = [12]
+            elif field == "model":
+                proof["actors"][0]["model"] = "other.vmdl"
+            elif field == "team":
+                proof["actors"][0]["team"] = 3
             elif field == "serial":
                 proof["actors"][0]["serial"] += 1
             else:
@@ -666,6 +737,50 @@ def check():
         assert read(waves / "collection.json")["done"] == [10, 20]
         assert json.loads(run("coverage", waves))["classes"][0]["instances"] == 1
         run("platform", waves, root / "events-waves.zip")
+        both = measured / "grouped"
+        save(profile, job | {"classes": ["deadhead", "hero_1"], "matches": [10, 20]})
+        args = [
+            "collect",
+            profile,
+            both,
+            "--continuous",
+            "--max-matches",
+            "2",
+            "--positives",
+            "1",
+            "--instances",
+            "2",
+        ]
+        for _ in range(2):
+            run(*args, valid=False)
+            result = read(both / "collection.json")
+            assert result["done"] == [10, 20] and result["reason"] == "wave limit", (
+                result
+            )
+            assert result["coverage"]["review_required"] is False
+            assert [
+                (r["key"], r["positives"], r["instances"])
+                for r in result["coverage"]["classes"]
+            ] == [("deadhead", 1, 1), ("hero_1", 1, 1)]
+        run(*args[:-1], "1")
+        run("platform", both, root / "combined.zip")
+        unconfirmed = root / "grouped-proposals"
+        run("collect", profile, unconfirmed, "--continuous", valid=False)
+        hold = read(unconfirmed / "collection.json")
+        assert hold["reason"] == "review" and hold["done"] == []
+        assert json.loads(run("coverage", unconfirmed))["review_required"]
+        assert not (unconfirmed / "active.json").exists()
+        small = json.loads(run("states", "--preset", "shootable-small"))["classes"]
+        assert json.loads(run("states", "--preset", "shootable-small-with-souls"))[
+            "classes"
+        ] == small + ["soul_ready"]
+        save(profile, job | {"classes": ["neutral_midboss"]})
+        run("collect", profile, root / "manual", "--continuous", valid=False)
+        manual = read(root / "manual/collection.json")
+        assert (
+            manual["reason"] == "manual classes require review"
+            and not manual["coverage"]["complete"]
+        )
         save(profile, job | {"classes": ["soul_ready"]})
         blocked = root / "all-held"
         for _ in range(2):

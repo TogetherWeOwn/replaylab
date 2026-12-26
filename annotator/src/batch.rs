@@ -47,7 +47,7 @@ pub struct Selection {
 
 pub fn selection(names: &[String]) -> Result<Selection> {
     let base: Vec<String> = serde_json::from_str(include_str!("../../studio/classes.json"))?;
-    let catalogue = studio::entities()?;
+    let catalogue = studio::entities();
     let automatic: Vec<_> = catalogue
         .iter()
         .filter(|r| r.2)
@@ -59,17 +59,15 @@ pub fn selection(names: &[String]) -> Result<Selection> {
         [k] if k == "everything" => catalogue.iter().map(|r| r.0.clone()).collect(),
         _ => names.to_vec(),
     };
+    let known: BTreeSet<_> = catalogue.iter().map(|r| &r.0).collect();
+    let unique: BTreeSet<_> = requested.iter().collect();
     ensure!(
-        !requested.is_empty()
-            && requested.iter().collect::<BTreeSet<_>>().len() == requested.len()
-            && requested
-                .iter()
-                .all(|k| catalogue.iter().any(|r| r.0 == *k)),
+        !requested.is_empty() && requested.len() == unique.len() && unique.is_subset(&known),
         "Unknown or repeated class"
     );
     let measured: Vec<_> = automatic
         .into_iter()
-        .filter(|k| requested.contains(k))
+        .filter(|k| unique.contains(k))
         .collect();
     let review = measured.len() != requested.len();
     let extras = measured
@@ -195,6 +193,15 @@ struct Match<'a> {
     split: &'static str,
 }
 
+fn render_args(cmd: &mut Command, keys: &[String], work: &Path) {
+    if keys.iter().map(|key| key.len() + 1).sum::<usize>() > 6000 {
+        cmd.arg("--render-class-file")
+            .arg(work.join("render-classes.json"));
+    } else {
+        cmd.arg("--render-classes").arg(keys.join(","));
+    }
+}
+
 impl Match<'_> {
     fn space(&self, count: usize) -> Result<()> {
         ensure!(
@@ -256,8 +263,7 @@ impl Match<'_> {
                 cmd.arg("--before");
             }
             if self.targeted {
-                cmd.arg("--render-classes")
-                    .arg(self.keys.requested.join(","));
+                render_args(&mut cmd, &self.keys.requested, self.work);
             }
             if output.is_none() {
                 cmd.arg("--plan-only");
@@ -443,8 +449,7 @@ impl Match<'_> {
                     )
                     .arg("--no-spectator-glow");
                 if self.targeted {
-                    cmd.arg("--render-classes")
-                        .arg(self.keys.requested.join(","));
+                    render_args(&mut cmd, &self.keys.requested, self.work);
                 }
                 if shared {
                     cmd.arg("--share-scene");
@@ -724,7 +729,18 @@ pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBu
 fn selection_and_spacing() -> Result<()> {
     let all = selection(&["everything".into()])?;
     assert!(all.review);
-    assert_eq!(all.requested.len(), studio::entities()?.len());
+    let mut cmd = Command::new("replaylab");
+    render_args(&mut cmd, &all.requested, Path::new("filter folder"));
+    assert_eq!(
+        cmd.get_args().collect::<Vec<_>>(),
+        [
+            Path::new("--render-class-file").as_os_str(),
+            Path::new("filter folder")
+                .join("render-classes.json")
+                .as_os_str()
+        ]
+    );
+    assert_eq!(all.requested.len(), studio::entities().len());
     assert_eq!(all.measured, selection(&["all".into()])?.measured);
     assert!(selection(&["deadhead".into(), "deadhead".into()]).is_err());
     let mut job: Job = serde_json::from_value(studio::defaults(&[1]))?;

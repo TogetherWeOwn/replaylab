@@ -112,6 +112,26 @@ pub fn verify(dir: &Path, key: &str) -> Result<[u32; 4]> {
             && proof.get("effects").is_none_or(|v| *v == json!([])),
         "Effects or missing display evidence"
     );
+    let plan = read(
+        &dir.parent()
+            .context("Missing event batch")?
+            .join("event-plan.json"),
+    )?;
+    let selection = &proof["selection"];
+    let keys: Vec<String> = serde_json::from_value(selection["classes"].clone())?;
+    let excluded: Vec<u16> = serde_json::from_value(selection["excluded"].clone())?;
+    ensure!(
+        selection["classes"] == plan["render_classes"]
+            && keys.iter().any(|k| k == key)
+            && crate::batch::selection(&keys)?.requested == keys
+            && !excluded.contains(&target)
+            && excluded
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == excluded.len(),
+        "Visibility selection changed or target excluded"
+    );
     let actors = proof["actors"]
         .as_array()
         .context("Missing original actors")?;
@@ -126,12 +146,34 @@ pub fn verify(dir: &Path, key: &str) -> Result<[u32; 4]> {
         {
             if id == target {
                 ensure!(actor["serial"] == serial, "Wrong actor serial");
+                if key == "deadhead" {
+                    let origin: [f32; 3] = serde_json::from_value(actor["origin"].clone())?;
+                    ensure!(
+                        actor["kind"] == "CNecro_HauntingSkullEntity"
+                            && actor["model"] == "models/particle/blend/necro_skull.vmdl"
+                            && actor["token"] == 0
+                            && actor["hero"].is_null()
+                            && matches!(actor["team"].as_u64(), Some(2 | 3))
+                            && subject["scene_origin"] == json!(origin)
+                            && request["event"]["lifetime"]["messages"]
+                                .as_array()
+                                .is_some_and(|messages| messages
+                                    .iter()
+                                    .filter(|m| m["channel"] == "damage"
+                                        && m["in_stream"] == true
+                                        && m["skull_state"] == request["event"]["state"]
+                                        && m["health_lost"].as_i64().is_some_and(|n| n > 0))
+                                    .all(|m| m["team"] == actor["team"])),
+                        "Deadhead actor identity disagrees with the original capture"
+                    );
+                }
             }
             active.push(id);
         }
     }
     ensure!(
-        active.contains(&target)
+        excluded.iter().all(|id| active.contains(id))
+            && active.contains(&target)
             && (measure["visible_actors"] == 1 || measure["visible_actors"] == json!([target])),
         "Ambiguous visible actors"
     );

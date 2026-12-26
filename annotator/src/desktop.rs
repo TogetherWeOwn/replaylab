@@ -50,7 +50,7 @@ struct Desktop {
     job: PathBuf,
     profile: Value,
     library: Vec<Recording>,
-    catalog: Vec<(String, String, bool)>,
+    catalog: &'static [studio::Entity],
     selected: Vec<String>,
     search: String,
     message: String,
@@ -177,7 +177,7 @@ impl Desktop {
             job: PathBuf::new(),
             profile: p,
             library,
-            catalog: studio::entities()?,
+            catalog: studio::entities(),
             selected: keys.requested,
             search: String::new(),
             message,
@@ -395,9 +395,18 @@ impl Desktop {
             }
         });
         ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Toggle shootable")
+                .on_hover_text(
+                    "Add all gun targets, or remove them if all are selected. Keep other choices.",
+                )
+                .clicked()
+            {
+                crate::targets::toggle_bullets(&mut self.selected);
+            }
             for (label, preset) in [
-                ("Shootable", "shootable"),
                 ("Small only", "shootable-small"),
+                ("Small + souls", "shootable-small-with-souls"),
                 ("Open souls", "souls"),
                 ("Events", "events"),
             ] {
@@ -420,15 +429,34 @@ impl Desktop {
                 ui.label(text.as_str().unwrap());
             }
         });
-        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Find entity"));
-        let query = self.search.to_lowercase();
-        egui::ScrollArea::vertical()
-            .id_salt("catalog")
-            .show(ui, |ui| {
-                for (key, name, auto) in &self.catalog {
-                    if !key.contains(&query) && !name.to_lowercase().contains(&query) {
-                        continue;
-                    }
+        ui.small("Small excludes large objectives. Souls adds open shells. Replay states require review.");
+        let reset = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.search).hint_text("Find entity, state or key"),
+            )
+            .changed();
+        let query = self.search.trim().to_ascii_lowercase();
+        let shown: Vec<_> = self
+            .catalog
+            .iter()
+            .filter(|(key, name, _)| {
+                query.is_empty()
+                    || key.contains(&query)
+                    || name.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+        ui.small(format!("{} matches", shown.len()));
+        let mut scroll = egui::ScrollArea::vertical().id_salt("catalog");
+        if reset {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
+        scroll.show_rows(
+            ui,
+            ui.spacing().interact_size.y,
+            shown.len(),
+            |ui, range| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                for (key, name, auto) in &shown[range] {
                     let mut selected = self.selected.contains(key);
                     let label = if *auto {
                         name.clone()
@@ -436,9 +464,12 @@ impl Desktop {
                         format!("{name}  ·  review")
                     };
                     if ui
-                        .checkbox(&mut selected, label)
-                        .on_hover_text(key)
-                        .changed()
+                        .push_id(key, |ui| {
+                            ui.checkbox(&mut selected, &label)
+                                .on_hover_text(format!("{label}\n{key}"))
+                                .changed()
+                        })
+                        .inner
                     {
                         if selected {
                             self.selected.push(key.clone())
@@ -447,7 +478,8 @@ impl Desktop {
                         }
                     }
                 }
-            });
+            },
+        );
     }
     fn playback(&mut self, ui: &mut Ui) -> Result<()> {
         let ctx = ui.ctx().clone();
@@ -677,5 +709,87 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.draw(ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    use std::collections::BTreeMap;
+
+    fn draw(app: &mut Desktop, ctx: &Context, events: Vec<Event>) -> BTreeMap<String, Pos2> {
+        let input = RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 780.))),
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.classes(ui));
+        })
+        .shapes
+        .into_iter()
+        .filter_map(|s| {
+            let egui::Shape::Text(t) = s.shape else {
+                return None;
+            };
+            Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
+        })
+        .collect()
+    }
+    fn click(app: &mut Desktop, ctx: &Context, label: &str) {
+        let pos = draw(app, ctx, vec![])[label];
+        for pressed in [true, false] {
+            draw(
+                app,
+                ctx,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::default(),
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn shootable_switch_keeps_state_choices_and_omits_large_targets() -> Result<()> {
+        let mut app = Desktop::load(None)?;
+        let ctx = Context::default();
+        draw(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, "None");
+        app.search = "after the shooting window".into();
+        click(
+            &mut app,
+            &ctx,
+            "Soul orb · after the shooting window  ·  review",
+        );
+        assert_eq!(app.selected, ["soul_expired"]);
+        click(&mut app, &ctx, "Toggle shootable");
+        assert!(app.selected.iter().any(|k| k == "deadhead"));
+        click(&mut app, &ctx, "Toggle shootable");
+        assert_eq!(app.selected, ["soul_expired"]);
+        click(&mut app, &ctx, "Small + souls");
+        assert_eq!(
+            app.config()?["classes"],
+            json!(crate::targets::preset("shootable-small-with-souls")?)
+        );
+        app.search = "abrams".into();
+        let names = draw(&mut app, &ctx, vec![]);
+        let abrams = names
+            .keys()
+            .find(|row| row.contains("Abrams") && row.contains("shootable"))
+            .context("Missing shootable tag")?;
+        click(&mut app, &ctx, abrams);
+        assert!(
+            app.selected
+                .iter()
+                .all(|k| k != "hero_6" && !crate::targets::large(k))
+        );
+        Ok(())
     }
 }

@@ -62,14 +62,14 @@ pub fn verify_recording(
     mid: u64,
     digest: &str,
 ) -> Result<()> {
-    if !seen.contains_key(&mid) {
+    if let std::collections::btree_map::Entry::Vacant(slot) = seen.entry(mid) {
         let demo = home()?.join(format!("library/{mid}/{mid}.dem"));
         let actual = if demo.try_exists()? {
             sha(&demo)?
         } else {
             digest.to_owned()
         };
-        seen.insert(mid, actual);
+        slot.insert(actual);
     }
     ensure!(
         seen[&mid] == digest,

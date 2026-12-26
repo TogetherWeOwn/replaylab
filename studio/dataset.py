@@ -380,6 +380,13 @@ def sample(batch, row, source, recording, size):
     if (batch / "batch.json").is_file() and "render_classes" in read(
         batch / "batch.json"
     )["client"]:
+        selection = proof.get("selection", {})
+        require(
+            selection.get("classes")
+            == read(batch / "batch.json")["client"]["render_classes"]
+            and isinstance(selection.get("excluded"), list),
+            "Changed renderer selection",
+        )
         require(
             isinstance(proof.get("color_patches"), list)
             and proof["color_patches"] == s.get("color_patches"),

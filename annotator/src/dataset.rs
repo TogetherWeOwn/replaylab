@@ -34,6 +34,15 @@ fn labels(keys: &[String], objects: &[Value], size: u32) -> Result<String> {
     Ok(text)
 }
 
+#[derive(Debug)]
+pub struct NoEligibleFrames(std::path::PathBuf);
+impl std::fmt::Display for NoEligibleFrames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "No eligible frames. Inspect {}", self.0.display())
+    }
+}
+impl std::error::Error for NoEligibleFrames {}
+
 pub struct Export<'a> {
     root: &'a Path,
     keys: Vec<String>,
@@ -186,11 +195,12 @@ impl<'a> Export<'a> {
             "Frame or mask changed"
         );
         let objects = study["objects"].as_array().context("Missing objects")?;
-        let catalog = crate::studio::entities()?;
-        if read(&batch.join("batch.json"))?["client"]
-            .get("render_classes")
-            .is_some()
-        {
+        let catalog = crate::studio::entities();
+        if let Some(keys) = read(&batch.join("batch.json"))?["client"].get("render_classes") {
+            ensure!(
+                proof["selection"]["classes"] == *keys && proof["selection"]["excluded"].is_array(),
+                "Changed renderer selection"
+            );
             ensure!(
                 proof["color_patches"].is_array()
                     && proof["color_patches"] == study["color_patches"],
@@ -295,7 +305,7 @@ impl<'a> Export<'a> {
                 &mut file,
             )?;
             file.persist(&path)?;
-            anyhow::bail!("No eligible frames. Inspect {}", path.display());
+            return Err(NoEligibleFrames(path).into());
         }
         Ok(())
     }

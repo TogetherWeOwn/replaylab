@@ -52,6 +52,9 @@ enum Action {
     States {
         #[arg(long)]
         preset: Option<String>,
+        /// Filter the catalogue by display name or stable key.
+        #[arg(long, conflicts_with = "preset")]
+        search: Option<String>,
         #[arg(long, default_value_t = 6965)]
         client: u64,
         #[arg(long, default_value_t = 27678042)]
@@ -138,29 +141,28 @@ pub fn defaults(matches: &[u32]) -> Value {
         "views":{},"plans":{},"reserve_gib":5})
 }
 
-pub fn entities() -> Result<Vec<(String, String, bool)>> {
-    let mut keys: Vec<String> = serde_json::from_str(include_str!("../../studio/classes.json"))?;
-    let extra: Value = serde_json::from_str(include_str!("../../studio/extra-classes.json"))?;
-    let catalog = data::catalogue()?;
-    let mut rows = Vec::new();
-    for c in &catalog {
-        if extra.get(&c.key).is_some() {
-            keys.push(c.key.clone());
-        }
-    }
-    for key in keys {
-        let c = catalog
-            .iter()
-            .find(|c| c.key == key)
-            .context("Unknown entity")?;
-        rows.push((key, extra[&c.key].as_str().unwrap_or(&c.name).into(), true));
-    }
-    for c in catalog {
-        if !rows.iter().any(|(key, _, _)| key == &c.key) {
-            rows.push((c.key, c.name, false));
-        }
-    }
-    Ok(rows)
+pub type Entity = (String, String, bool);
+pub fn entities() -> &'static [Entity] {
+    static ROWS: std::sync::LazyLock<Vec<Entity>> = std::sync::LazyLock::new(|| {
+        let measured: std::collections::BTreeSet<String> =
+            serde_json::from_value(crate::targets::contract()["measured"].clone())
+                .expect("packaged measured classes");
+        let extra: Value = serde_json::from_str(include_str!("../../studio/extra-classes.json"))
+            .expect("packaged objectives");
+        let mut rows: Vec<_> = data::catalogue()
+            .expect("packaged entity catalogue")
+            .into_iter()
+            .map(|c| {
+                let name = extra[&c.key].as_str().unwrap_or(&c.name);
+                let name = crate::targets::label(&c.key, name);
+                let auto = measured.contains(&c.key);
+                (c.key, name, auto)
+            })
+            .collect();
+        rows.sort_by_key(|r| !r.2);
+        rows
+    });
+    &ROWS
 }
 
 fn builds(root: &Path) -> Result<()> {
@@ -354,21 +356,31 @@ pub fn run(args: &[OsString]) -> Result<()> {
 
         Action::States {
             preset,
+            search,
             client,
             build,
-        } => println!(
-            "{}",
-            serde_json::to_string_pretty(&crate::targets::describe(
-                preset.as_deref(),
-                client,
-                build
-            )?)?
-        ),
+        } => {
+            let mut result = crate::targets::describe(preset.as_deref(), client, build)?;
+            if let Some(query) = search {
+                result = json!(crate::targets::search(&query)?);
+            }
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
         Action::Coverage { folder, goals } => println!(
             "{}",
             serde_json::to_string_pretty(&crate::coverage::report(&folder, None, &goals)?)?
         ),
-        Action::Collect(action) => println!("{}", serde_json::to_string_pretty(&action.run()?)?),
+        Action::Collect(action) => {
+            let state = action.run()?;
+            println!("{}", serde_json::to_string_pretty(&state)?);
+            if action.continuous && state["reason"] != "paused" {
+                ensure!(
+                    state["reason"] == "complete",
+                    "Collection incomplete ({})",
+                    state["reason"]
+                );
+            }
+        }
         Action::Player(request) => request.render()?,
         Action::Gui { profile, dataset } => crate::desktop::open(profile, dataset)?,
         Action::Plan { profile } => {
@@ -426,10 +438,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
             println!("{}", crate::ledger::expand(&profile, &job)?.display())
         }
         Action::Entities => {
-            for (key, name, auto) in entities()? {
+            for (key, name, auto) in entities() {
                 println!(
                     "{key} / {name} / {}",
-                    if auto { "automatic" } else { "review" }
+                    if *auto { "automatic" } else { "review" }
                 );
             }
         }
@@ -453,8 +465,8 @@ pub fn run(args: &[OsString]) -> Result<()> {
                     && base.iter().all(|k| roster["names"][k].is_string()),
                 "Class catalogue changed"
             );
-            for (key, name, _) in entities()?.into_iter().filter(|r| r.2) {
-                println!("{key} {}", roster["names"][&key].as_str().unwrap_or(&name));
+            for (key, name, _) in entities().iter().filter(|r| r.2) {
+                println!("{key} {}", roster["names"][key].as_str().unwrap_or(name));
             }
         }
         Action::Import {

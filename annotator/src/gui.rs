@@ -264,7 +264,21 @@ impl Editor {
                 self.dirty = true;
             }
         });
-        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search name, group or key"));
+        if ui
+            .button("Toggle shootable")
+            .on_hover_text("Add or remove all gun targets without changing other choices")
+            .clicked()
+        {
+            let mut keys: Vec<_> = p.selected.iter().cloned().collect();
+            crate::targets::toggle_bullets(&mut keys);
+            p.selected = keys.into_iter().collect();
+            self.dirty = true;
+        }
+        let reset = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.search).hint_text("Search name, group or key"),
+            )
+            .changed();
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.custom)
@@ -285,48 +299,58 @@ impl Editor {
                 }
             }
         });
-        let query = self.search.trim().to_lowercase();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let mut last_group = "";
-            for c in &p.classes {
-                if !query.is_empty()
-                    && ![&c.key, &c.name, &c.group]
-                        .iter()
-                        .any(|s| s.to_lowercase().contains(&query))
-                {
-                    continue;
-                }
-                if last_group != c.group {
-                    ui.separator();
-                    ui.colored_label(MINT, &c.group);
-                    last_group = &c.group;
-                }
-                ui.push_id(&c.key, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut checked = p.selected.contains(&c.key);
-                        if ui.checkbox(&mut checked, "").changed() {
-                            if checked {
-                                p.selected.insert(c.key.clone());
+        let query = self.search.trim().to_ascii_lowercase();
+        let shown: Vec<_> = p
+            .classes
+            .iter()
+            .filter(|c| {
+                query.is_empty()
+                    || c.key.contains(&query)
+                    || c.group.to_ascii_lowercase().contains(&query)
+                    || crate::targets::label(&c.key, &c.name)
+                        .to_ascii_lowercase()
+                        .contains(&query)
+            })
+            .collect();
+        let mut scroll = egui::ScrollArea::vertical();
+        if reset {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
+        scroll.show_rows(
+            ui,
+            ui.spacing().interact_size.y,
+            shown.len(),
+            |ui, range| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                for c in &shown[range] {
+                    let label = crate::targets::label(&c.key, &c.name);
+                    ui.push_id(&c.key, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut checked = p.selected.contains(&c.key);
+                            if ui.checkbox(&mut checked, "").changed() {
+                                if checked {
+                                    p.selected.insert(c.key.clone());
+                                    self.active = Some(c.key.clone());
+                                    self.boxes_visible = true;
+                                } else {
+                                    p.selected.remove(&c.key);
+                                }
+                                self.dirty = true;
+                            }
+                            if ui
+                                .selectable_label(self.active.as_ref() == Some(&c.key), &label)
+                                .on_hover_text(format!("{} · {label}\n{}", c.group, c.key))
+                                .clicked()
+                            {
+                                self.dirty |= p.selected.insert(c.key.clone());
                                 self.active = Some(c.key.clone());
                                 self.boxes_visible = true;
-                            } else {
-                                p.selected.remove(&c.key);
                             }
-                            self.dirty = true;
-                        }
-                        if ui
-                            .selectable_label(self.active.as_ref() == Some(&c.key), &c.name)
-                            .on_hover_text(&c.key)
-                            .clicked()
-                        {
-                            self.dirty |= p.selected.insert(c.key.clone());
-                            self.active = Some(c.key.clone());
-                            self.boxes_visible = true;
-                        }
+                        });
                     });
-                });
-            }
-        });
+                }
+            },
+        );
     }
 
     fn frame(&mut self, ctx: &Context, message: &mut String) {
@@ -685,6 +709,13 @@ fn image_box(drag: Rect, image: Rect, dims: Vec2) -> Option<[u32; 4]> {
     (a.x < b.x && a.y < b.y).then_some([a.x as u32, a.y as u32, b.x as u32, b.y as u32])
 }
 
+fn package_review(project: &Project, path: &Path) -> Result<usize> {
+    let tmp = tempfile::tempdir()?;
+    let output = tmp.path().join("review");
+    project.export(&output)?;
+    crate::platform::package(&output, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,11 +794,4 @@ mod tests {
         assert_eq!(reset.frames[0].boxes.len(), 1);
         Ok(())
     }
-}
-
-fn package_review(project: &Project, path: &Path) -> Result<usize> {
-    let tmp = tempfile::tempdir()?;
-    let output = tmp.path().join("review");
-    project.export(&output)?;
-    crate::platform::package(&output, path)
 }
