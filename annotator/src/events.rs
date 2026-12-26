@@ -322,6 +322,41 @@ fn document(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
+/// Check both directions before consuming any proposals, even on legacy jobs.
+pub fn inventory(root: &Path, report: &Value) -> Result<Option<Vec<Value>>> {
+    let manifest = root.join("events.json");
+    let dir = root.join("events");
+    let present = manifest.try_exists()?;
+    ensure!(
+        present == report.get("proposals").is_some()
+            && (present || (!dir.try_exists()? && report.get("event_holds").is_none())),
+        "Event inventory changed"
+    );
+    if !present {
+        return Ok(None);
+    }
+    let rows: Vec<Value> = serde_json::from_slice(&fs::read(manifest)?)?;
+    ensure!(report["proposals"] == rows.len(), "Event count changed");
+    let mut count = 0;
+    if dir.try_exists()? {
+        ensure!(dir.symlink_metadata()?.is_dir(), "Invalid events directory");
+        for split in fs::read_dir(dir)? {
+            let split = split?;
+            ensure!(
+                split.file_type()?.is_dir()
+                    && crate::data::split_ok(&split.file_name().to_string_lossy()),
+                "Invalid event folder"
+            );
+            for file in fs::read_dir(split.path())? {
+                ensure!(file?.file_type()?.is_file(), "Invalid event file");
+                count += 1;
+            }
+        }
+    }
+    ensure!(count == rows.len() * 2, "Untracked event file");
+    Ok(Some(rows))
+}
+
 /// Tie a Studio proposal to the original batch, not just its adjacent JSON copy.
 pub fn verify_job(job: &Path, root: &Path, row: &Value, path: &Path, key: &str) -> Result<()> {
     let receipt = document(&path.with_extension("json"))?;
@@ -399,7 +434,14 @@ pub fn verify_job(job: &Path, root: &Path, row: &Value, path: &Path, key: &str) 
             && receipt["demo_sha256"] == *digest,
         "Event differs from Studio recording, selection, split or plan"
     );
-    if row.get("view").is_some() {
+    if ["view", "tick", "recording", "engine", "target", "serial"]
+        .iter()
+        .any(|k| row.get(*k).is_some())
+        || inputs.get("render_classes").is_some()
+        || document(&root.join("report.json"))?
+            .get("event_schema")
+            .is_some()
+    {
         ensure!(
             row["view"] == index
                 && row["tick"] == tick
