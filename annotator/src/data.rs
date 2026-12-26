@@ -342,6 +342,14 @@ impl Project {
             }
 
             replay.merge(events::metadata(&f.path, &f.hash)?.0)?;
+            if source.is_none()
+                && self.source_classes.is_none()
+                && group.len() == 64
+                && group.bytes().all(|b| b.is_ascii_hexdigit())
+                && (replay.match_id.is_some() || replay.demo_sha256.is_some())
+            {
+                group = &f.hash;
+            }
             result.push((replay, group.clone()));
         }
         resolve_replays(&mut result)?;
@@ -802,6 +810,32 @@ mod tests {
         let mut custom = Project::open(root)?;
         custom.set_split("test");
         assert_eq!(custom.frames[1].split, "val");
+        Ok(())
+    }
+
+    #[test]
+    fn old_manifest_hash_does_not_override_distinct_captures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        capture_pair(root, ["orb-shots.json"; 2], [1, 2])?;
+        let mut rows = vec![];
+        for split in ["train", "val"] {
+            let file = root.join(split).join("orb-shots.json");
+            let entries: Vec<Value> = serde_json::from_slice(&fs::read(file)?)?;
+            rows.push(entries[1].clone());
+        }
+        let manifest = serde_json::to_vec(&rows)?;
+        for split in ["train", "val"] {
+            fs::write(root.join(split).join("orb-shots.json"), &manifest)?;
+        }
+        let mut saved = serde_json::to_value(Project::open(root)?)?;
+        for frame in saved["frames"].as_array_mut().unwrap() {
+            frame.as_object_mut().unwrap().remove("replay");
+            frame["group"] = json!(hash(&manifest));
+            frame["confirmed"] = json!(true);
+        }
+        fs::write(root.join(STATE), saved.to_string())?;
+        assert_eq!(Project::open(root)?.export(&root.join("out"))?, 2);
         Ok(())
     }
 
