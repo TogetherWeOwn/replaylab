@@ -22,7 +22,14 @@ from client_plan import (
     shot_for,
     steam_build,
 )
-from play import run, verify_result, write_capture
+from play import (
+    camera_indices,
+    needs_own_scene,
+    public_views,
+    run,
+    verify_result,
+    write_capture,
+)
 
 PREFIX = b"\x0a\x08PBDEMS2\0\x2a\x05start"
 LEVEL = b"citadel_v6957/citadel"
@@ -32,6 +39,72 @@ SETUP = b"\xff\xff\xff\xff\x0f"
 
 def save(path, payload):
     path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+class SharedScenes(unittest.TestCase):
+    def setUp(self):
+        self.options = SimpleNamespace(
+            view=8,
+            also=[0, 5],
+            measure=True,
+            no_spectator_glow=True,
+            width=1280,
+            rewrite=None,
+            plan="plan",
+            game="game",
+            demo="recording",
+        )
+
+    def test_require_distinct_measured_original_views(self):
+        self.assertEqual(camera_indices(self.options), (8, 0, 5))
+        for key, value in (
+            ("also", [8]),
+            ("also", list(range(6))),
+            ("also", [-1]),
+            ("no_spectator_glow", False),
+            ("width", 640),
+            ("measure", False),
+            ("rewrite", "other"),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                camera_indices(SimpleNamespace(**(vars(self.options) | {key: value})))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows client inventory")
+    def test_a_rear_camp_may_force_just_the_next_angle_to_restart(self):
+        actor = SimpleNamespace(
+            drawable=False,
+            kind="CNPC_TrooperNeutral",
+            token=2433738403,
+            team=4,
+            model="models/npc/neutral_drain_creature/neutral_drain_creature.vmdl",
+            origin=(-2304, 2672, -43.96875),
+        )
+        self.assertFalse(needs_own_scene([actor], (640, 0, 0, 0, 0, 0)))
+        self.assertTrue(needs_own_scene([actor], (-1930, 0, 0, 0, 0, 0)))
+        actor.drawable = True
+        self.assertFalse(needs_own_scene([actor], (-1930, 0, 0, 0, 0, 0)))
+
+    def test_bind_each_camera_to_both_clocks_and_the_same_game(self):
+        shot = {
+            "match": 1,
+            "original": "file",
+            "recording": "file",
+            "version": 6965,
+            "build": 27678042,
+            "tick": 100,
+            "engine_tick": 200,
+        }
+        primary = SimpleNamespace(**shot)
+        with patch("play.shot_for", return_value=primary):
+            self.assertEqual(list(public_views(self.options)), ["8", "0", "5"])
+        for key in shot:
+            changed = SimpleNamespace(**(shot | {key: 0}))
+            with (
+                self.subTest(key=key),
+                patch("play.shot_for", side_effect=[primary, primary, changed]),
+                self.assertRaises(ValueError),
+            ):
+                public_views(self.options)
 
 
 class PracticeWorld(unittest.TestCase):

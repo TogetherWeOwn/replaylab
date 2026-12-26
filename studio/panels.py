@@ -274,6 +274,7 @@ class Jobs(ttk.Frame):
             )
         }
         self.download = tk.BooleanVar()
+        self.shared = tk.BooleanVar()
         self.output = tk.StringVar()
         self.detail = tk.StringVar()
         self.advanced = {}
@@ -317,8 +318,11 @@ class Jobs(ttk.Frame):
         field(1, 0, "validation", "Validation IDs", wide=True)
         field(2, 0, "test", "Test IDs", wide=True)
         ttk.Checkbutton(
-            body, text="Fetch missing matches before export", variable=self.download
-        ).grid(row=3, column=1, columnspan=3, sticky="w")
+            body, text="Fetch missing matches", variable=self.download
+        ).grid(row=3, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(
+            body, text="Share scenes across cameras", variable=self.shared
+        ).grid(row=3, column=2, columnspan=2, sticky="w")
         field(
             4, 0, "encounters", "Encounters", ("all", "neutrals", "troopers", "summons")
         )
@@ -466,6 +470,7 @@ class Jobs(ttk.Frame):
             var.set(ids_text(value) if isinstance(value, list) else str(value))
         self.app.build.set(c["build"])
         self.download.set(c["download"])
+        self.shared.set(c["share_scene"])
         names = dataset.selected(c["classes"])
         self.classbox.selection_clear(0, "end")
         for i, name in enumerate(lib.CLASSES):
@@ -479,6 +484,7 @@ class Jobs(ttk.Frame):
         result = self.advanced | {
             "build": self.app.build.get(),
             "download": self.download.get(),
+            "share_scene": self.shared.get(),
             "classes": self.selected(),
         }
         for name, val in self.fields.items():

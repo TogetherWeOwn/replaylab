@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from collections import deque
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -67,11 +68,47 @@ def sha(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def batch_program(folder, options):
+    fast = BIN.with_name("replaylab-batch.exe")
+    if "--resume" in options:
+        expected = read(Path(folder) / "batch.json")["producer_sha256"]
+        for binary in (BIN, fast):
+            if binary.is_file() and sha(binary) == expected:
+                return binary
+        raise ValueError(
+            "Restore the exact ReplayLab executable that began this batch."
+        )
+    if "--share-scene" in options and fast.is_file():
+        return fast
+    return BIN
+
+
 def native(*args, build="installed", quiet=False):
     env = dict(os.environ, REPLAYLAB_HOME=str(HOME))
     if build != "installed":
         env["STEAM_ROOT"] = str(build_dir(build))
-    cmd = [str(BIN), *map(str, args)]
+    program = batch_program(args[1], args[2:]) if args[0] == "client-batch" else BIN
+    cmd = [str(program), *map(str, args)]
+    if args[0] == "client-batch":
+        tail = deque(maxlen=12)
+        with subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        ) as process:
+            for line in process.stdout:
+                tail.append(line)
+                if not quiet or line.startswith(
+                    ("Match ", "Sharing ", "Using a fresh", "Retrying ")
+                ):
+                    print(line.rstrip(), flush=True)
+            if process.wait():
+                raise RuntimeError("client-batch failed. " + "".join(tail)[-1300:])
+        return "".join(tail)
     result = subprocess.run(
         cmd,
         check=False,
@@ -102,6 +139,16 @@ def doctor(build="installed"):
             "Wrong archived game",
         )
     return folder, info
+
+
+def targets(build="installed"):
+    raw = native("roster", "--targets", build=build, quiet=True)
+    roster = json.loads(raw[raw.index("{") :])
+    require(
+        roster["order"] == CLASSES and set(CLASSES) <= set(roster["names"]),
+        "The game's target catalogue changed. Check classes.json against roster --targets before exporting.",
+    )
+    return roster
 
 
 def build_dir(build):

@@ -28,6 +28,12 @@ def trial(app, root, job, native, public):
     lib.require(len(app.classes()) == 19, "Unexpected NPC list")
     app.jobs.load_profile(job / "job.json")
     lib.require(app.jobs.profile() == source, "GUI changed the CLI profile")
+    app.jobs.shared.set(not source["share_scene"])
+    lib.require(
+        app.jobs.profile() == source | {"share_scene": not source["share_scene"]},
+        "Shared scene toggle changed other settings",
+    )
+    app.jobs.shared.set(source["share_scene"])
     print(
         "PASS library, build, classes, profile",
         len(app.records),
@@ -39,7 +45,8 @@ def trial(app, root, job, native, public):
     lib.require(
         not app.last_error and app.review.records, app.last_error or "No review"
     )
-    for i, rec in enumerate(app.review.records[:6]):
+    for i in range(min(6, len(app.review.records))):
+        rec = app.review.records[i]
         canvas = app.review.canvas
         lib.require(
             len(canvas.find_withtag("rect")) == len(rec["objects"]), "Overlay count"

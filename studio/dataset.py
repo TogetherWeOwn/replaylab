@@ -1,6 +1,7 @@
 """Automatic free-camera labels. Original game renders and review decisions stay separate."""
 
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -23,6 +24,7 @@ from library import (
     require,
     save,
     sha,
+    targets,
 )
 
 DEFAULT = {
@@ -35,6 +37,7 @@ DEFAULT = {
     "encounters": "all",
     "max_views": 8,
     "study_stride": 1,
+    "share_scene": True,
     "min_gap": 64,
     "start": 0,
     "stop": 2**32 - 1,
@@ -249,6 +252,11 @@ def lock(path):
 
 def resolve(c):
     _, source = doctor(c["build"])
+    roster = targets(c["build"])
+    require(
+        (roster["client"], roster["build"]) == (source["client"], source["build"]),
+        "The game changed while reading the target catalogue.",
+    )
     if c["download"]:
         fetch(c["matches"], c["build"], c["budget_gib"])
     mids = sorted(
@@ -318,6 +326,7 @@ def plan_for(mid, c, source, digest):
 def batches(c, source, records, work):
     for mid, digest in records.items():
         plan, ids = plan_for(mid, c, source, digest)
+        planned = read(plan / "views.json")
         camera_file = work / f"cameras-{mid}.json"
         if camera_file.exists():
             prior = read(camera_file)
@@ -328,6 +337,8 @@ def batches(c, source, records, work):
             )
             ids = prior["ids"]
         else:
+            if c["share_scene"] and len(ids) > 32:
+                ids = sorted(ids, key=lambda i: planned[i]["tick"])
             save(
                 camera_file,
                 {
@@ -351,6 +362,10 @@ def batches(c, source, records, work):
                 ",".join(map(str, views)),
                 "--no-spectator-glow",
             ]
+            if c["share_scene"] and len({planned[i]["tick"] for i in views}) < len(
+                views
+            ):
+                args.append("--share-scene")
             if (folder / "batch.json").exists():
                 require(
                     read(folder / "batch.json")["client"]["views"] == views,
@@ -480,7 +495,33 @@ def export(c, source, records, streams, out):
     return report
 
 
-def verify(out):
+class ReviewIndex:
+    """Keep row summaries and offsets in memory. Read full object lists on demand."""
+
+    def __init__(self, dataset):
+        self.path = dataset / "audit.jsonl"
+        self.entries = []
+
+    def add(self, row, offset, raw):
+        title = f"  {row['split']}    {row['match']}   ·   {row['tick']}"
+        self.entries.append((title, offset, hashlib.sha256(raw).digest()))
+
+    def __len__(self):
+        return len(self.entries)
+
+    def __getitem__(self, index):
+        _, offset, digest = self.entries[index]
+        with self.path.open("rb") as stream:
+            stream.seek(offset)
+            raw = stream.readline()
+        require(
+            hashlib.sha256(raw).digest() == digest,
+            "Review changed. Open the dataset again.",
+        )
+        return json.loads(raw)
+
+
+def verify(out, index=None):
     classes = read(out / "classes.json")
     require(classes == selected(classes), "Incorrect class order")
     report = read(out / "report.json")
@@ -497,7 +538,8 @@ def verify(out):
         (out / "data.yaml").read_text().splitlines() == expected,
         "Incorrect class mapping or split",
     )
-    with (out / "audit.jsonl").open(encoding="utf-8") as audit:
+    offset = 0
+    with (out / "audit.jsonl").open("rb") as audit:
         for line in audit:
             r = json.loads(line)
             stem, split = r["id"], r["split"]
@@ -526,6 +568,9 @@ def verify(out):
             )
             counts[split] += 1
             boxes.update(o["class"] for o in r["objects"])
+            if index is not None:
+                index.add(r, offset, line)
+            offset += len(line)
     for kind in ("labels", "images"):
         require(
             sum(p.is_file() for p in (out / kind).rglob("*")) == len(ids),

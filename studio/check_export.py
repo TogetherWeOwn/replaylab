@@ -61,16 +61,37 @@ def decode(path):
     return boxes
 
 
+def records(path):
+    with path.open("rb") as stream:
+        for line in stream:
+            yield json.loads(line)
+
+
 def audit(root):
     dataset = root / "dataset"
     items = read(dataset / "classes.json")
     report = read(dataset / "report.json")
-    files = {sha(p): p for p in (root / "work").glob("*/*/view-*/review/ids.png")}
+    files = {
+        (int(p.parents[2].name), int(p.parents[1].name[5:])): p
+        for p in (root / "work").glob("*/*/view-*/review/ids.png")
+        if p.parents[3].name[0].isdigit()
+    }
     counts = Counter()
-    for line in (dataset / "audit.jsonl").read_text().splitlines():
-        r = json.loads(line)
+    for r in records(dataset / "audit.jsonl"):
         stem, split = r["id"], r["split"]
-        masks = decode(files[r["mask"]])
+        path = files[r["match"], r["view"]]
+        review = path.with_name("client.json")
+        require(sha(path) == r["mask"] and sha(review) == r["review"], "Changed source")
+        doc = read(review)
+        expected = [o for o in doc["study"]["objects"] if o["class"] in items]
+        require(
+            doc["mask"] == r["mask"]
+            and expected == r["objects"]
+            and r["camera"] == doc["study"]["camera"]
+            and r["tick"] == doc["study"]["tick"],
+            "Missing selected object or incorrect camera",
+        )
+        masks = decode(path)
         image = dataset / "images" / split / (stem + ".png")
         w, h = struct.unpack(">II", image.read_bytes()[16:24])
         require(
@@ -80,7 +101,10 @@ def audit(root):
         text = (dataset / "labels" / split / (stem + ".txt")).read_text().splitlines()
         for o, label in zip(r["objects"], text, strict=True):
             i, cx, cy, bw, bh = map(float, label.split())
-            require(i.is_integer() and items[int(i)] == o["class"], "Class changed")
+            require(
+                i.is_integer() and 0 <= i < len(items) and items[int(i)] == o["class"],
+                "Class changed",
+            )
             scale = w / 1280
             pad = (h - 720 * scale) / 2
             box = [

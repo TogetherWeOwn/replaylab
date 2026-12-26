@@ -14,8 +14,9 @@ def main():
         description="Build YOLO datasets from offline public Deadlock replays."
     )
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("local", "builds", "save-build", "classes"):
+    for name in ("local", "builds", "save-build"):
         sub.add_parser(name)
+    sub.add_parser("classes").add_argument("--build", default="installed")
     p = sub.add_parser("browse")
     p.add_argument("--limit", type=int, default=30)
     p = sub.add_parser("inspect")
@@ -59,8 +60,7 @@ def main():
         for path in args.files:
             print(path, "client", lib.header(path))
     elif action == "classes":
-        names = lib.native("roster", quiet=True)
-        roster = json.loads(names[names.index("{") :])["names"]
+        roster = lib.targets(args.build)["names"]
         for name in lib.CLASSES:
             print(name, roster.get(name, ""))
     elif action == "builds":

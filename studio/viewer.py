@@ -641,9 +641,8 @@ class Review(ttk.Frame):
             path = path / "dataset"
 
         def inspect():
-            report = dataset.verify(path)
-            with (path / "audit.jsonl").open(encoding="utf-8") as f:
-                records = [json.loads(line) for line in f]
+            records = dataset.ReviewIndex(path)
+            report = dataset.verify(path, records)
             return report, records
 
         def display(bundle):
@@ -659,10 +658,7 @@ class Review(ttk.Frame):
             for i in range(0, len(records), 500):
                 self.rows.insert(
                     "end",
-                    *[
-                        f"  {r['split']}    {r['match']}   ·   {r['tick']}"
-                        for r in records[i : i + 500]
-                    ],
+                    *[title for title, _, _ in records.entries[i : i + 500]],
                 )
             self.draw()
 

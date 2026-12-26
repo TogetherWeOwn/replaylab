@@ -1,12 +1,59 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import dataset as ds
 import library as lib
 
 
 class TestStudio(unittest.TestCase):
+    def test_seek_a_large_review_and_reject_a_changed_row(self):
+        with tempfile.TemporaryDirectory() as d:
+            index = ds.ReviewIndex(Path(d))
+            with index.path.open("wb") as stream:
+                for i in range(10003):
+                    row = {"match": 2, "split": "train", "tick": i, "objects": [i]}
+                    raw = json.dumps(row).encode() + b"\r\n"
+                    index.add(row, stream.tell(), raw)
+                    stream.write(raw)
+            self.assertEqual(len(index), 10003)
+            for i in (0, 10002, 89):
+                self.assertEqual(index[i]["objects"], [i])
+            with index.path.open("r+b") as stream:
+                stream.write(b"[")
+            with self.assertRaises(ValueError):
+                _ = index[0]
+
+    def test_require_the_selected_games_exact_target_catalogue(self):
+        roster = {"names": dict.fromkeys(lib.CLASSES, "name"), "order": lib.CLASSES}
+        with patch.object(lib, "native", return_value=json.dumps(roster)):
+            self.assertEqual(lib.targets(), roster)
+        for change in ({"order": lib.CLASSES[::-1]}, {"names": {}}):
+            with (
+                patch.object(lib, "native", return_value=json.dumps(roster | change)),
+                self.assertRaises(ValueError),
+            ):
+                lib.targets()
+
+    def test_resume_uses_the_same_renderer_even_with_a_new_build_alongside(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            original = p / "replaylab.exe"
+            fast = p / "replaylab-batch.exe"
+            original.write_bytes(b"first")
+            fast.write_bytes(b"next")
+            with patch.object(lib, "BIN", original):
+                self.assertEqual(lib.batch_program(p, []), original)
+                self.assertEqual(lib.batch_program(p, ["--share-scene"]), fast)
+                for exe in (fast, original):
+                    lib.save(p / "batch.json", {"producer_sha256": lib.sha(exe)})
+                    self.assertEqual(lib.batch_program(p, ["--resume"]), exe)
+                original.write_bytes(b"changed")
+                with self.assertRaises(ValueError):
+                    lib.batch_program(p, ["--resume"])
+
     def test_exact_native_label(self):
         self.assertEqual(
             ds.label(28, [542, 302, 587, 375], 640),

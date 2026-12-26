@@ -1,6 +1,8 @@
 # Generate a Deadlock YOLO dataset
 
-Use Windows, the matching ReplayLab build, Python 3.11 or later with Tk, Steam, and the stock game. Close Deadlock. Keep Steam available for the offline renderer. Run these commands in PowerShell from the studio folder beside replaylab.exe.
+Use Windows x64, a supported Direct3D 11 adapter, Python 3.11 or later with Tk, Steam, Source2Viewer-CLI and the stock game. Close Deadlock. Keep Steam available for the offline renderer. Run these commands in PowerShell from the studio folder beside replaylab.exe.
+
+On Zephyr the tool paths and data library are configured. On a new machine, set REPLAYLAB_HOME to the data folder and REPLAYLAB_VRF to the full path of Source2Viewer-CLI.exe. The build picker uses the game installed by Steam or a saved local copy. Check the game with the builds command before planning. A new game installation can require a lengthy first extraction.
 
 ## Open Studio
 
@@ -55,6 +57,14 @@ python check_export.py D:\GameStudio\Datasets\First
 The plan command prepares the camera study. The run command also prepares it if needed. Run the same command after an interruption. Completed exports are verified in place. Incomplete batches go through the native replay checks before reuse.
 
 3. Open dataset\data.yaml in your trainer. Images contain no HUD or boxes. The images and labels folders use matching filenames. The classes in classes.json follow data.yaml in order, starting at zero. Inspect audit.jsonl for original camera coordinates, ticks, pixel counts and boxes. Read held.jsonl for skipped frames. Keep the work folder to check against original engine masks.
+
+## Large batches
+
+Use the plan command to see how many views the profile requests before starting a large job. A count of camera attempts includes views that the engine may reject. The planner samples distinct moments first. It then groups angles at the same tick for long queues. The capture log shows progress in PowerShell and in Activity.
+
+Scene sharing is on by default. Cameras can share one game load only if the recording, build, replay tick and engine tick are identical. Each angle gets a new engine image, depth measurements and checks. A camera that needs a fresh scene is retried in isolation. Set "share_scene" to false or clear **Share scenes across cameras** to force independent loads.
+
+If interrupted, rerun with the original profile and output path. Keep both executables when upgrading an existing installation. The native batch checks the executable digest before it resumes. A damaged or incompatible capture stops the job. A held camera appears in held.jsonl and the remaining cameras can continue.
 
 ## Find more recordings
 

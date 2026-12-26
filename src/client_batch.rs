@@ -43,6 +43,10 @@ pub(super) struct Options {
     /// Disable the spectator's player and trooper highlights in the measured worker.
     #[arg(long, conflicts_with = "resume")]
     no_spectator_glow: bool,
+    /// Reuse a frozen scene for up to six measured cameras on the same tick.
+    #[arg(long, requires = "no_spectator_glow", conflicts_with = "resume")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    share_scene: bool,
 }
 
 impl ClientBatch {
@@ -224,6 +228,7 @@ impl Worker {
         &self,
         job: &Planned,
         view: u32,
+        also: &[u32],
         capture: &Path,
         no_glow: bool,
     ) -> Result<Option<Rejection>> {
@@ -244,6 +249,9 @@ impl Worker {
         if no_glow {
             cmd.arg("--no-spectator-glow");
         }
+        if !also.is_empty() {
+            cmd.arg("--also").args(also.iter().map(u32::to_string));
+        }
         let result = cmd
             .output()
             .context("Start the replay client worker with Python 3.11 or newer")?;
@@ -263,6 +271,49 @@ impl Worker {
             String::from_utf8_lossy(&result.stderr).trim()
         )
     }
+
+    fn shared_captures(&self, job: &Planned, views: &Cameras) -> Result<()> {
+        for indices in fresh_scenes(&job.root, views)?.values() {
+            for group in indices.chunks(6).filter(|group| group.len() > 1) {
+                let staging = tempfile::tempdir_in(&job.root)?;
+                let output = staging.path().join("group");
+                eprintln!("Sharing scene for cameras {group:?}");
+                if let Some(rejection) = self.draw(job, group[0], &group[1..], &output, true)? {
+                    eprintln!(
+                        "Retrying separately after a held view. {}",
+                        rejection.reason
+                    );
+                    continue;
+                }
+                for index in group {
+                    let stage = output.join(index.to_string());
+                    if stage.join("retry.json").try_exists()? {
+                        eprintln!("Using a fresh scene for view {index}");
+                        continue;
+                    }
+                    let dir = job.root.join(format!("view-{index:06}"));
+                    fs::create_dir(&dir)?;
+                    fs::rename(stage, dir.join("capture"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn fresh_scenes(root: &Path, views: &Cameras) -> Result<BTreeMap<(u32, u32), Vec<u32>>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (index, camera) in views {
+        let dir = root.join(format!("view-{index:06}"));
+        ensure!(!dir.is_symlink(), "Unexpected link in the batch");
+        if !dir.try_exists()? {
+            groups
+                .entry((camera.tick, camera.engine))
+                .or_default()
+                .push(*index);
+        }
+    }
+    Ok(groups)
 }
 
 impl Rejection {
@@ -277,6 +328,10 @@ impl Rejection {
 
 impl Options {
     fn validate(&self, plans: usize) -> Result<()> {
+        ensure!(
+            !self.share_scene || self.no_spectator_glow,
+            "Shared scenes require measured cameras without glow"
+        );
         ensure!(
             matches!(self.limit, None | Some(1..=32)),
             "Expected a camera limit from 1 to 32"
@@ -382,8 +437,15 @@ impl Options {
             }
             let job = entry.plan(home, out, input)?;
             let (play, views) = self.cameras(&job)?;
-            for (index, camera) in views {
+            for (_, camera) in &views {
                 play.check(camera.tick)?;
+            }
+            if self.share_scene
+                && let CaptureMode::Open(worker) = &mode
+            {
+                worker.shared_captures(&job, &views)?;
+            }
+            for (index, camera) in views {
                 let result = camera
                     .process(home, &job, &mode, index, self.no_spectator_glow)
                     .with_context(|| {
@@ -490,7 +552,7 @@ impl Camera {
                 "Missing previously captured view"
             );
             fs::create_dir_all(&dir)?;
-            if let Some(reason) = worker.draw(job, index, &capture, no_glow)? {
+            if let Some(reason) = worker.draw(job, index, &[], &capture, no_glow)? {
                 persist(&rejection, &reason)?;
             }
         }
@@ -563,6 +625,37 @@ fn prepare_review(home: &Path, capture: &Path, review: &Path, complete: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_only_new_views_with_both_clocks_matching() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("view-000003"))?;
+        let cam = |tick, engine| Camera {
+            tick,
+            engine,
+            pose: [2., 1., 0., 0., 5., 0.],
+            hero: [1, 70],
+            unit: [4, 14],
+        };
+        let views = vec![
+            (1, cam(40, 70)),
+            (3, cam(40, 70)),
+            (4, cam(40, 71)),
+            (5, cam(41, 70)),
+            (8, cam(40, 70)),
+        ];
+        let groups = fresh_scenes(dir.path(), &views)?;
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[&(40, 70)], [1, 8]);
+        let mut options = Options {
+            share_scene: true,
+            ..Default::default()
+        };
+        assert!(options.validate(1).is_err());
+        options.no_spectator_glow = true;
+        serde_json::from_value::<Options>(json!(options))?.validate(1)?;
+        Ok(())
+    }
 
     #[test]
     fn finished_batches_never_recreate_lost_views_but_recover_a_saved_hold() -> Result<()> {
