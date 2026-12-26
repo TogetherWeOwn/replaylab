@@ -27,6 +27,42 @@ struct Group {
 struct Inventory {
     types: Map<String, Group>,
 }
+const ENUMS_6965: &[&str] = &[
+    "CCitadel_Ability_Baba_BubblingBrew::EState",
+    "DoorState_t",
+    "EAttachState_t",
+    "EBabaBenchMeleeState",
+    "ECatStatueState_t",
+    "EClimbRopeState_t",
+    "EFencerUltState_t",
+    "EFireMode_t",
+    "EFlightState",
+    "ELashGrappleState",
+    "ELeapState_t",
+    "EMeleeHold_AttackState",
+    "EPlantLeapPhase_t",
+    "EPlayerPlayState",
+    "ERocketeerState",
+    "ESwingState_t",
+    "ETelepunchState_t",
+    "ETier3Phase_t",
+    "ETier3State_t",
+    "EUltimateState_t",
+    "EViscousBowlingBallState_t",
+    "NPC_STATE",
+    "PG_RisingRamState",
+    "PointWorldTextReorientMode_t",
+    "RenderMode_t",
+];
+
+fn state_name(name: &str) -> bool {
+    let tag = name.to_ascii_lowercase();
+    tag.contains("state")
+        || tag.ends_with("phase")
+        || tag.ends_with("stage")
+        || tag.ends_with("mode")
+        || tag.ends_with("status")
+}
 fn identifier(name: &str) -> bool {
     name.len() <= 96
         && name.starts_with("m_")
@@ -39,13 +75,7 @@ pub(crate) fn state_value(name: &str, value: &FieldValue) -> Option<i32> {
     if let FieldValue::Boolean(v) = value {
         return Some(i32::from(*v));
     }
-    let tag = name.to_ascii_lowercase();
-    if !(tag.contains("state")
-        || tag.ends_with("phase")
-        || tag.ends_with("stage")
-        || tag.ends_with("mode")
-        || tag.ends_with("status"))
-    {
+    if !state_name(name) {
         return None;
     }
     let v = match *value {
@@ -237,8 +267,7 @@ pub(crate) fn scan(home: &Path, mid: u32, path: &Path) -> Result<()> {
 pub(crate) fn compile(paths: &[std::path::PathBuf], out: &Path) -> Result<()> {
     use crate::replay_types::Types;
     let mut expected = Set::<String>::new();
-    let mut all = Types::new();
-    let mut declarations = Map::<String, Map<String, String>>::new();
+    let mut inventories = Map::<String, Group>::new();
     for path in paths {
         let file: serde_json::Value = crate::read(path)?;
         ensure!(
@@ -261,18 +290,14 @@ pub(crate) fn compile(paths: &[std::path::PathBuf], out: &Path) -> Result<()> {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
                 "Invalid class name"
             );
-            let fields = declarations.entry(class.clone()).or_default();
-            let states = all.entry(class).or_default();
+            let combined = inventories.entry(class).or_default();
             for (field, ty) in group.declared {
                 ensure!(
-                    identifier(&field)
-                        && !ty.is_empty()
-                        && (ty == "bool"
-                            || state_value(&field, &FieldValue::Signed32(0)).is_some()),
+                    identifier(&field) && !ty.is_empty() && (ty == "bool" || state_name(&field)),
                     "Unrecognized declared state"
                 );
                 ensure!(
-                    fields.entry(field).or_insert_with(|| ty.clone()) == &ty,
+                    combined.declared.entry(field).or_insert_with(|| ty.clone()) == &ty,
                     "Conflicting state declarations"
                 );
             }
@@ -281,22 +306,17 @@ pub(crate) fn compile(paths: &[std::path::PathBuf], out: &Path) -> Result<()> {
                     identifier(&field) && !values.is_empty(),
                     "Unrecognized state"
                 );
-                states.entry(field).or_default().extend(values.into_keys());
+                combined.states.entry(field).or_default().extend(values);
             }
         }
     }
+    let mut all = Types::new();
     let mut has_flags = false;
-    for (class, states) in &mut all {
-        let fields = &declarations[class];
-        for (field, ty) in fields {
-            if ty == "bool" {
-                states.entry(field.clone()).or_default().extend([0, 1]);
-                has_flags = true;
-            }
-        }
-        for (field, values) in states {
-            let ty = fields.get(field).map(String::as_str);
-            let valid = values.iter().copied().all(|v| match (ty, field.as_str()) {
+    for (class, group) in inventories {
+        let mut states = Map::new();
+        for (field, values) in group.states {
+            let ty = group.declared.get(&field).map(String::as_str);
+            let valid = values.keys().copied().all(|v| match (ty, field.as_str()) {
                 (Some("bool"), _) | (None, "m_pChoreoComponent" | "m_pModifierProp") => {
                     matches!(v, 0 | 1)
                 }
@@ -305,11 +325,20 @@ pub(crate) fn compile(paths: &[std::path::PathBuf], out: &Path) -> Result<()> {
                 (Some("uint32"), _) => v >= 0,
                 (Some("int8"), _) => i8::try_from(v).is_ok(),
                 (Some("int16"), _) => i16::try_from(v).is_ok(),
-                (Some("float32" | "GameTime_t" | "QAngle" | "VectorWS" | "CUtlString"), _) => false,
-                _ => state_value(field, &FieldValue::Signed32(v)).is_some(),
+                (Some("int32"), _) => true,
+                (Some(name), _) => v >= 0 && ENUMS_6965.contains(&name),
+                (None, _) => false,
             });
             ensure!(valid, "Invalid state values for {class}.{field}");
+            states.insert(field, values.into_keys().collect());
         }
+        for (field, ty) in group.declared {
+            if ty == "bool" {
+                states.insert(field, Set::from([0, 1]));
+                has_flags = true;
+            }
+        }
+        all.insert(class, states);
     }
     ensure!(has_flags, "The type declaration table is missing");
     let mut keys = Set::new();
@@ -354,28 +383,85 @@ pub(crate) fn compile(paths: &[std::path::PathBuf], out: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn compile_inventory(declared: serde_json::Value, states: serde_json::Value) -> Result<()> {
-        use serde_json::json;
+    use serde_json::{Value, json};
+
+    fn compile_tables(first: Value, second: Value) -> Result<Value> {
         let dir = tempfile::tempdir()?;
-        let data = dir.path().join("observed.json");
-        let schema = dir.path().join("schema.json");
+        let paths = ["first.json", "second.json"].map(|p| dir.path().join(p));
         let out = dir.path().join("catalog.json");
-        for (path, group) in [
-            (&schema, json!({"declared":declared})),
-            (&data, json!({"states":states})),
-        ] {
+        for (path, types) in paths.iter().zip([first, second]) {
             std::fs::write(
                 path,
-                json!({"schema":1,"client":6965,"types":{"Actor":group}}).to_string(),
+                json!({"schema":1,"client":6965,"types":types}).to_string(),
             )?;
         }
-        let result = compile(&[data, schema], &out);
+        let result = compile(&paths, &out);
         assert_eq!(out.exists(), result.is_ok());
-        result
+        result?;
+        crate::read(&out)
     }
+
+    fn compile_inventory(declared: Value, states: Value) -> Result<Value> {
+        compile_tables(
+            json!({"Actor":{"states":states}}),
+            json!({"Actor":{"declared":declared}}),
+        )
+    }
+
+    #[test]
+    fn numeric_states_require_a_declaration_for_the_same_class() -> Result<()> {
+        let schema = json!({
+            "Actor":{"declared":{"m_bArmed":"bool"}},
+            "Other":{"declared":{"m_lifeState":"uint8"}}
+        });
+        for field in ["m_lifeState", "m_eMissingState"] {
+            let data = json!({"Actor":{"states":{(field):{"2":7}}},"Other":{}});
+            assert!(compile_tables(data.clone(), schema.clone()).is_err());
+            assert!(compile_tables(schema.clone(), data).is_err());
+        }
+        let data = json!({
+            "Actor":{"states":{"m_pChoreoComponent":{"1":9}}},
+            "Other":{"states":{"m_lifeState":{"2":7}}}
+        });
+        let expected = json!({
+            "Actor":{"m_bArmed":[0,1],"m_pChoreoComponent":[1]},
+            "Other":{"m_lifeState":[2]}
+        });
+        assert_eq!(compile_tables(data.clone(), schema.clone())?, expected);
+        assert_eq!(compile_tables(schema, data)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn only_integer_and_enum_observations_can_form_numeric_states() {
+        let states = json!({"m_nState":{"2":7}});
+        let table = |ty: &str| json!({"m_bActive":"bool","m_nState":ty});
+        for ty in [
+            "int32",
+            "NPC_STATE",
+            "RenderMode_t",
+            "CCitadel_Ability_Baba_BubblingBrew::EState",
+        ] {
+            assert!(compile_inventory(table(ty), states.clone()).is_ok(), "{ty}");
+        }
+        for ty in [
+            "float32",
+            "Vector",
+            "CUtlString",
+            "unknown",
+            "uint64",
+            "FakeState",
+        ] {
+            assert!(
+                compile_inventory(table(ty), states.clone()).is_err(),
+                "{ty}"
+            );
+        }
+        assert!(compile_inventory(table("NPC_STATE"), json!({"m_nState":{"-1":7}})).is_err());
+    }
+
     #[test]
     fn a_boolean_state_cannot_acquire_a_third_value() {
-        use serde_json::json;
         let declared = json!({"m_bState":"bool"});
         assert!(compile_inventory(declared.clone(), json!({"m_bState":{"0":6,"1":9}})).is_ok());
         for number in ["2", "-1"] {
@@ -384,14 +470,12 @@ mod tests {
     }
     #[test]
     fn observed_health_is_not_a_selectable_state() {
-        use serde_json::json;
         let declared = json!({"m_bActive":"bool","m_eSkullState":"int32"});
         assert!(compile_inventory(declared.clone(), json!({"m_eSkullState":{"2":7}})).is_ok());
         assert!(compile_inventory(declared, json!({"m_iHealth":{"52":7}})).is_err());
     }
     #[test]
     fn observed_flags_and_unsigned_states_must_fit_their_types() {
-        use serde_json::json;
         let declared = json!({"m_bActive":"bool","m_lifeState":"uint8"});
         assert!(
             compile_inventory(
