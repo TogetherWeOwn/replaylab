@@ -113,12 +113,26 @@ struct Desktop {
 struct Clip {
     _temp: tempfile::TempDir,
     request: Player,
+    selected: Vec<String>,
     index: u32,
     texture: Option<egui::TextureHandle>,
     next: Instant,
 }
 
 impl Clip {
+    fn image(&self) -> Result<PathBuf> {
+        let image = self.request.output.join(format!("{}.png", self.tick()));
+        let receipt = read(&image.with_extension("json"))?;
+        ensure!(
+            receipt["match"] == self.request.mid
+                && receipt["hero"] == self.request.hero
+                && receipt["tick"] == self.tick()
+                && receipt["render_classes"] == json!(self.selected)
+                && receipt["png"] == sha(&image)?,
+            "Changed preview or selection"
+        );
+        Ok(image)
+    }
     fn tick(&self) -> u32 {
         self.request.tick + self.index * self.request.step
     }
@@ -156,10 +170,7 @@ impl Clip {
             ));
         });
         if self.texture.is_none() {
-            let image = self.request.output.join(format!("{}.png", self.tick()));
-            let receipt = read(&image.with_extension("json"))?;
-            ensure!(receipt["png"] == sha(&image)?, "Changed preview");
-            let rgba = image::open(image)?.to_rgba8();
+            let rgba = image::open(self.image()?)?.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
             self.texture = Some(ui.ctx().load_texture(
                 "playback",
@@ -613,6 +624,7 @@ impl Desktop {
             Ok(Finished::Playback(Clip {
                 _temp: tmp,
                 request,
+                selected,
                 index: 0,
                 texture: None,
                 next: Instant::now(),
@@ -644,11 +656,20 @@ impl Desktop {
         if ui.button("Render clip").clicked() {
             self.start_playback(&ctx)?;
         }
+        if self.clip.as_ref().is_some_and(|clip| {
+            clip.selected != self.selected
+                || clip.request.hidden != self.player.hidden
+                || clip.request.build != self.profile["build"]
+        }) {
+            self.clip = None;
+            self.message = "Selection changed. Render the clip again.".into();
+        }
         if let Some(clip) = &mut self.clip {
             clip.show(ui)?;
             if ui.button("Save clean frame and receipt").clicked()
                 && let Some(path) = FileDialog::new().pick_folder()
             {
+                clip.image()?;
                 let t = clip.tick();
                 for ext in ["png", "json"] {
                     ensure!(
@@ -926,6 +947,41 @@ mod tests {
                 sources,
             );
         }
+    }
+
+    #[test]
+    fn changing_which_heroes_are_drawn_invalidates_the_visible_preview() -> Result<()> {
+        let mut app = Desktop::load(None)?;
+        app.selected = vec!["hero_6".into()];
+        let temp = tempfile::tempdir()?;
+        let mut request = app.player.clone();
+        request.output = temp.path().to_owned();
+        request.mid = 123;
+        app.player.mid = request.mid;
+        let file = request.output.join(format!("{}.png", request.tick));
+        image::RgbImage::new(640, 360).save(&file)?;
+        let mut saved = json!({"match":request.mid,"hero":request.hero,"tick":request.tick,
+            "render_classes":app.selected,"png":sha(&file)?});
+        save(&file.with_extension("json"), &saved)?;
+        let clip = Clip {
+            _temp: temp,
+            request,
+            selected: app.selected.clone(),
+            index: 0,
+            texture: None,
+            next: Instant::now(),
+        };
+        assert_eq!(clip.image()?, file);
+        saved["render_classes"] = json!(["hero_2"]);
+        fs::write(file.with_extension("json"), serde_json::to_vec(&saved)?)?;
+        assert!(clip.image().is_err());
+        app.clip = Some(clip);
+        app.selected = vec!["hero_2".into()];
+        let _ = Context::default().run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.playback(ui).unwrap());
+        });
+        assert!(app.clip.is_none());
+        Ok(())
     }
 
     #[test]
