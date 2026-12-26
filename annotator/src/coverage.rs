@@ -587,32 +587,44 @@ impl Collect {
             state["pending"][mid.to_string()] = json!("interrupted download");
             state["fetching"] = Value::Null;
         }
-        let mut interrupted = Vec::new();
+        let mut captures = Vec::new();
         for (key, reason) in state["pending"].as_object().unwrap() {
             let mid = key.parse::<u32>()?;
             let old_failure = !state["splits"][key].is_null()
                 && reason != "confirm in Annotate"
                 && !held.contains(&mid);
-            if reason == "capture" || old_failure {
-                let recording = library
-                    .iter()
-                    .find(|r| r.match_id == mid)
-                    .with_context(|| format!("Restore recording {mid} to finish capture"))?;
-                let client = state["capture_client"]
-                    .as_u64()
-                    .unwrap_or(u64::from(recording.client));
-                ensure!(
-                    u64::from(recording.client) == client
-                        && u64::from(rt.client(home, &build)?) == client,
-                    "Recording {mid} needs its original client {client} to finish capture"
-                );
-                interrupted.push(mid);
+            if reason != "capture" && !old_failure {
+                continue;
             }
+            let recording = library.iter().find(|r| r.match_id == mid);
+            let queued =
+                ids.contains(&mid) || pool.contains(&mid) || (scan_local && recording.is_some());
+            captures.push((mid, queued));
+            if !queued {
+                continue;
+            }
+            let recording =
+                recording.with_context(|| format!("Restore recording {mid} to finish capture"))?;
+            let client = state["capture_client"]
+                .as_u64()
+                .filter(|_| reason == "capture")
+                .unwrap_or(u64::from(recording.client));
+            ensure!(
+                u64::from(recording.client) == client
+                    && u64::from(rt.client(home, &build)?) == client,
+                "Recording {mid} needs its original client {client} to finish capture"
+            );
         }
-        for mid in interrupted {
-            state["pending"][mid.to_string()] = json!("capture");
-            if !ids.contains(&mid) && !pool.contains(&mid) {
-                ids.push(mid);
+        for (mid, queued) in captures {
+            let key = mid.to_string();
+            if queued {
+                state["pending"][key] = json!("capture");
+            } else {
+                if state["pending"][&key] == "capture" {
+                    state.as_object_mut().unwrap().remove("capture_client");
+                    state.as_object_mut().unwrap().remove("capture_error");
+                }
+                state["pending"].as_object_mut().unwrap().remove(&key);
             }
         }
         let manual = selected
@@ -1844,6 +1856,37 @@ mod scheduler {
                 [22, 20]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn discovered_capture_stays_pinned_with_an_explicit_list() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let c = job(home)?;
+        let mut fake = Fake {
+            pages: [Reply::Ready(vec![22])].into(),
+            replies: [Reply::Ready(true)].into(),
+            fail_render: true,
+            ..Fake::default()
+        };
+        assert_eq!(
+            c.run_with(home, &mut fake).unwrap_err().to_string(),
+            "renderer failed"
+        );
+        let mut profile = read(&c.profile)?;
+        profile["matches"] = json!([20]);
+        ledger::replace(&c.profile, &profile)?;
+        fake.client_override = Some(6962);
+        let path = c.output.join("collection.json");
+        let before = sha(&path)?;
+        assert!(
+            c.run_with(home, &mut fake)
+                .unwrap_err()
+                .to_string()
+                .contains("original client")
+        );
+        assert_eq!(sha(&path)?, before);
         Ok(())
     }
 }
