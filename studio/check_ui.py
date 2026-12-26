@@ -10,6 +10,19 @@ import library as lib
 from gui import Studio
 
 
+def check_captions(canvas):
+    protected = [canvas.coords(i) for i in canvas.find_withtag("rect")]
+    for label in canvas.find_withtag("name"):
+        if canvas.type(label) != "rectangle":
+            continue
+        x1, y1, x2, y2 = canvas.coords(label)
+        lib.require(
+            all(x2 <= x or y2 <= y or x1 >= r or y1 >= b for x, y, r, b in protected),
+            "A caption overlaps another label or a measured target",
+        )
+        protected.append((x1, y1, x2, y2))
+
+
 def trial(app, root, job, native, public):
     yield lambda: not app.running
     lib.require(not app.last_error, app.last_error)
@@ -51,6 +64,7 @@ def trial(app, root, job, native, public):
         lib.require(
             len(canvas.find_withtag("rect")) == len(rec["objects"]), "Overlay count"
         )
+        check_captions(canvas)
         app.review.toggle.invoke()
         lib.require(not canvas.find_withtag("rect"), "Overlay still visible")
         app.review.toggle.invoke()
@@ -89,6 +103,18 @@ def trial(app, root, job, native, public):
             player.status.get(),
         )
         lib.require(3296 in [o["id"] for o in player.canvas.objects], "Missing Watcher")
+        check_captions(player.canvas)
+        ix = next(i for i, o in enumerate(player.canvas.objects) if o["id"] == 3296)
+        rect = player.canvas.find_withtag("rect")[ix]
+        left, top, right, bottom = player.canvas.coords(rect)
+        player.canvas.event_generate(
+            "<Button-1>", x=round((left + right) / 2), y=round((top + bottom) / 2)
+        )
+        lib.require(
+            player.items.curselection() == (ix,) and "#3296" in app.msg.get(),
+            "Click did not identify the Library Watcher",
+        )
+        print("PASS Watcher details", app.msg.get(), flush=True)
         player.overlay_check.invoke()
         lib.require(not player.canvas.find_withtag("rect"), "Boxes not hidden")
         player.overlay_check.invoke()

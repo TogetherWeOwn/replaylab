@@ -178,7 +178,7 @@ def short_name(key, names):
         return "Other model"
     name = names.get(key)
     if name:
-        return name
+        return name.removeprefix("Neutral ") if key.startswith("neutral_") else name
     return (
         key.removeprefix("neutral_").removeprefix("trooper_").replace("_", " ").title()
     )
@@ -190,6 +190,24 @@ def tint(key):
     return {"hero": SEA, "neutral": GOLD, "trooper": BLUE, "summon": CORAL}.get(
         key.split("_")[0], SUB
     )
+
+
+def caption_bounds(rect, size, canvas, occupied):
+    """Keep a label beside its box and out of every measured silhouette."""
+    left, top, right, bottom = rect
+    width, height = size
+    cw, ch = canvas
+    if width > cw:
+        return None
+    for y in (top - height - 3, bottom + 3):
+        for origin in ((left + right - width) / 2, left, right - width):
+            x = max(0, min(cw - width, origin))
+            if 0 <= y <= ch - height and all(
+                x + width + 2 <= l or x >= r + 2 or y + height + 2 <= t or y >= b + 2
+                for l, t, r, b in occupied
+            ):
+                return (x, y, x + width, y + height)
+    return None
 
 
 class Canvas(tk.Canvas):
@@ -211,6 +229,43 @@ class Canvas(tk.Canvas):
         self.bind("<Configure>", lambda _e: self.refresh())
         self.bind("<Button-1>", lambda _e: self.focus_set())
         self.splits = False
+
+    def link_objects(self, rows, note):
+        def highlight(index):
+            rects = self.find_withtag("rect")
+            for i, rect in enumerate(rects):
+                self.itemconfigure(rect, width=4 if i == index else 2)
+            if index is None or index >= len(self.objects):
+                return
+            item = self.objects[index]
+            name = short_name(item["class"], self.names)
+            l, t, r, b = item["bbox"]
+            native = 1280 if self.splits else self.raw.width()
+            note(
+                f"{name}  ·  #{item['id']}  ·  {item['pixels']:,} visible pixels"
+                f"  ·  X [{l}, {r})  Y [{t}, {b})  ·  {native} × {native * 9 // 16}"
+            )
+
+        def pick(event):
+            if not self.show_boxes or not self.raw:
+                return
+            hits = []
+            for i, rect in enumerate(self.find_withtag("rect")):
+                left, top, right, bottom = self.coords(rect)
+                if left <= event.x < right and top <= event.y < bottom:
+                    hits.append(((right - left) * (bottom - top), i))
+            rows.selection_clear(0, "end")
+            index = min(hits)[1] if hits else None
+            if index is not None:
+                rows.selection_set(index)
+                rows.see(index)
+            highlight(index)
+
+        rows.bind(
+            "<<ListboxSelect>>",
+            lambda _e: highlight(next(iter(rows.curselection()), None)),
+        )
+        self.bind("<Button-1>", pick, add="+")
 
     def frame(self, png, objects, *, exported=False):
         self.raw = tk.PhotoImage(master=self, data=png, format="png")
@@ -285,48 +340,25 @@ class Canvas(tk.Canvas):
         if not self.show_boxes:
             return
         scale *= w / 1280 if self.splits else 1
-        labels = []
-        for obj in self.objects:
-            l, t, r, b = obj["bbox"]
-            left, top, right, bottom = (
-                x0 + l * scale,
-                y0 + t * scale,
-                x0 + r * scale,
-                y0 + b * scale,
-            )
+        rects = [
+            (x0 + l * scale, y0 + t * scale, x0 + r * scale, y0 + b * scale)
+            for l, t, r, b in (obj["bbox"] for obj in self.objects)
+        ]
+        occupied = rects.copy()
+        ht = self.face.metrics("linespace") + 4
+        for obj, rect in zip(self.objects, rects, strict=True):
             key = obj["class"]
             color = tint(key)
-            self.create_rectangle(
-                left, top, right, bottom, outline=color, width=2, tags="rect"
-            )
+            self.create_rectangle(*rect, outline=color, width=2, tags="rect")
             caption = short_name(key, self.names)
             width = self.face.measure(caption) + 10
-            ht = self.face.metrics("linespace") + 4
-            x = max(0, min(cw - width, left - 1))
-            candidates = [
-                top - ht - 1,
-                bottom + 2,
-                top - 2 * ht - 2,
-                bottom + ht + 3,
-                top + 1,
-            ]
-            y = next(
-                (
-                    y
-                    for y in candidates
-                    if y >= 0
-                    and y + ht < ch
-                    and not any(
-                        px < x + width and px2 > x and py < y + ht and py2 > y
-                        for px, py, px2, py2 in labels
-                    )
-                ),
-                max(0, top - ht),
-            )
-            labels.append((x, y, x + width, y + ht))
-            self.create_rectangle(
-                x, y, x + width, y + ht, fill=color, outline="", tags="name"
-            )
+            bounds = caption_bounds(rect, (width, ht), (cw, ch), occupied)
+            if bounds is None:
+                # The full name, entity and pixel count remain in the object list.
+                continue
+            occupied.append(bounds)
+            x, y, _, _ = bounds
+            self.create_rectangle(*bounds, fill=color, outline="", tags="name")
             self.create_text(
                 x + 5,
                 y + ht / 2,

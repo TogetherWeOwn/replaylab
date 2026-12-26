@@ -87,7 +87,7 @@ def objects_list(box, names, items):
     for item in items:
         box.insert(
             "end",
-            f"  {short_name(item['class'], names)}   ·   #{item['id']}   ·   {item['pixels']:,} px",
+            f"  {short_name(item['class'], names)}  ·  #{item['id']}  ·  {item['pixels']:,} px",
         )
 
 
@@ -185,6 +185,7 @@ class Replay(ttk.Frame):
         frame = ttk.Frame(side)
         frame.pack(fill="both", expand=True)
         self.items = scrolled(frame, listbox(frame, width=34, height=5))
+        self.canvas.link_objects(self.items, self.app.note)
         label(
             side, "Preview only. Export uses verified\nHUD-free cameras.", GOLD, 9
         ).pack(anchor="w", pady=(8, 0))
@@ -538,6 +539,7 @@ class Replay(ttk.Frame):
     def draw_boxes(self):
         data = self.packet[0]
         if data["objects"] is None:
+            self.canvas.objects = []
             self.items.delete(0, "end")
             self.items.insert("end", "  Turn on Boxes to measure.")
         else:
@@ -753,6 +755,7 @@ class Review(ttk.Frame):
         self.canvas.bind("<Left>", lambda _e: self.step(-1))
         self.canvas.bind("<Right>", lambda _e: self.step(1))
         self.canvas.bind("<Key-b>", lambda _e: self.toggle.invoke())
+        self.canvas.link_objects(self.objects, self.app.note)
 
     def choose(self):
         path = filedialog.askdirectory(

@@ -83,6 +83,54 @@ class PreviewTests(unittest.TestCase):
         self.assertFalse(p.playing)
         self.assertTrue(self.reader.queue.empty())
 
+    def test_caption_never_hides_a_neighbor(self):
+        from display import caption_bounds
+
+        obj = (8, 36, 24, 55)
+        above = (0, 0, 75, 30)
+        below = (6, 60, 35, 90)
+        size = (64, 18)
+        canvas = (240, 100)
+        label = caption_bounds(obj, size, canvas, [obj, above])
+        self.assertGreater(label[1], obj[3])
+        self.assertGreaterEqual(label[0], 0)
+        self.assertIsNone(caption_bounds(obj, size, canvas, [obj, above, below]))
+
+    def test_click_small_target_inside_larger_one(self):
+        import tkinter as tk
+
+        p = self.player
+        self.app.names.update({"neutral_library_watcher": "Neutral Library Watcher"})
+        p.pack()
+        root = p.winfo_toplevel()
+        root.attributes("-alpha", 0.0)
+        root.deiconify()
+        root.update()
+        self.assertTrue(p.canvas.winfo_ismapped())
+        image = tk.PhotoImage(master=root, width=640, height=360)
+        p.canvas.raw = image
+        p.canvas.objects = [
+            {"id": 3, "class": "hero_15", "bbox": [100, 100, 230, 230], "pixels": 800},
+            {
+                "id": 3296,
+                "class": "neutral_library_watcher",
+                "bbox": [110, 110, 130, 130],
+                "pixels": 200,
+            },
+        ]
+        from viewer import objects_list
+
+        objects_list(p.items, self.app.names, p.canvas.objects)
+        p.canvas.refresh()
+        rect = p.canvas.find_withtag("rect")[1]
+        l, t, r, b = p.canvas.coords(rect)
+        p.canvas.event_generate("<Button-1>", x=int((l + r) / 2), y=int((t + b) / 2))
+        self.assertEqual(p.items.curselection(), (1,))
+        self.assertIn("Library Watcher", p.items.get(1))
+        self.assertEqual(float(p.canvas.itemcget(rect, "width")), 4)
+        p.canvas.event_generate("<Button-1>", x=2, y=2)
+        self.assertEqual(p.items.curselection(), ())
+
     def test_hero_switch_reroutes_after_pending_draw(self):
         p = self.player
         p.play_button.invoke()
