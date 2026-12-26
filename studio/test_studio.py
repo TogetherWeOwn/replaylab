@@ -9,6 +9,31 @@ import library as lib
 
 
 class TestStudio(unittest.TestCase):
+    def test_build_list_survives_an_unavailable_install_and_a_damaged_snapshot(self):
+        source = {"build": 27678042, "client": 6965}
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.object(lib, "BUILDS", Path(d)),
+            patch.object(lib, "doctor", side_effect=RuntimeError("Updating")),
+        ):
+            lib.save(Path(d) / "27678042/manifest.json", {"source": source})
+            lib.save(Path(d) / "11/manifest.json", {"source": source})
+            lib.save(Path(d) / "9/manifest.json", {})
+            saved, problems = lib.builds()
+            self.assertEqual(saved, {"27678042": source})
+            self.assertEqual(len(problems), 3)
+            self.assertIn("Updating", problems[0])
+
+    def test_known_client_does_not_make_another_steam_build_compatible(self):
+        self.assertEqual(lib.capture_profiles()[27678042], 6965)
+        with (
+            patch.object(
+                ds, "doctor", return_value=(None, {"build": 1, "client": 6965})
+            ),
+            self.assertRaisesRegex(ValueError, "No renderer profile"),
+        ):
+            ds.resolve(ds.check({"matches": [123]}))
+
     def test_seek_a_large_review_and_reject_a_changed_row(self):
         with tempfile.TemporaryDirectory() as d:
             index = ds.ReviewIndex(Path(d))

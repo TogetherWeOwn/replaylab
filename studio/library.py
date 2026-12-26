@@ -158,12 +158,43 @@ def build_dir(build):
     return root
 
 
-def saved():
-    return [
-        read(f)["source"]
-        for f in BUILDS.glob("[0-9]*/manifest.json")
-        if f.parent.name.isdigit()
+def capture_profiles():
+    modules = read(HERE.parent / "native_replay" / "client_modules.json")
+    return {
+        pair["build"]: pair["version"]
+        for variant in modules["variants"]
+        if (pair := variant.get("extended_build"))
+    }
+
+
+def builds():
+    """Keep the saved inventory available during a Steam update."""
+    versions = {}
+    errors = []
+    try:
+        versions["installed"] = doctor()[1]
+    except (OSError, ValueError, RuntimeError) as error:
+        errors.append(f"Installed game unavailable. {error}")
+    paths = [
+        path
+        for path in BUILDS.glob("[0-9]*/manifest.json")
+        if path.parent.name.isdigit()
     ]
+    for path in sorted(paths, key=lambda p: int(p.parent.name), reverse=True):
+        key = path.parent.name
+        try:
+            info = read(path)["source"]
+            require(
+                type(info["build"]) is int
+                and str(info["build"]) == key
+                and type(info["client"]) is int
+                and info["client"] > 0,
+                "The saved manifest has the wrong identity",
+            )
+            versions[key] = info
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            errors.append(f"Saved build {key} unavailable. {error}")
+    return versions, errors
 
 
 def stock_files(game):

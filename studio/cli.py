@@ -57,17 +57,33 @@ def main():
                 r.get("hero_ids", []),
             )
     elif action == "inspect":
+        profiles = lib.capture_profiles()
         for path in args.files:
-            print(path, "client", lib.header(path))
+            client = lib.header(path)
+            builds = [str(n) for n, v in profiles.items() if v == client]
+            hint = ", ".join(builds) if builds else "none"
+            print(path, "client", client, "known Steam build profiles", hint)
     elif action == "classes":
         roster = lib.targets(args.build)["names"]
         for name in lib.CLASSES:
             print(name, roster.get(name, ""))
     elif action == "builds":
-        for origin, info in [("Installed", lib.doctor()[1])] + [
-            ("Saved", r) for r in lib.saved()
-        ]:
-            print(origin, "Steam build", info["build"], "client", info["client"])
+        versions, errors = lib.builds()
+        profiles = lib.capture_profiles()
+        for error in errors:
+            print(error, file=sys.stderr)
+        lib.require(versions, "No installed or saved game found")
+        for key, info in versions.items():
+            origin = "Installed" if key == "installed" else "Saved"
+            supported = profiles.get(info["build"]) == info["client"]
+            print(
+                origin,
+                "Steam build",
+                info["build"],
+                "client",
+                info["client"],
+                "capture profile available" if supported else "no capture profile",
+            )
     elif action == "save-build":
         print("Verified saved bytes", lib.archive())
     elif action == "browse":

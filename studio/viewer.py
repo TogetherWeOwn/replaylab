@@ -239,6 +239,19 @@ class Replay(ttk.Frame):
         if ids and self.match.get() not in ids:
             self.select(int(ids[0]))
 
+    def change_game(self):
+        if self.busy or self.shown:
+            self.close()
+        self.cache.clear()
+        self.shown = self.packet = None
+        self.items.delete(0, "end")
+        self.canvas.raw = self.canvas.photo = None
+        self.canvas.objects = []
+        self.canvas.empty = "Build changed. Select Show frame to reload this view."
+        self.canvas.refresh()
+        self.status.set(self.canvas.empty)
+        self.detail.set("64 ticks per second")
+
     def select(self, mid, hero=None, tick=None):
         self.pause()
         self.match.set(str(mid))
@@ -250,17 +263,25 @@ class Replay(ttk.Frame):
         if tick is not None:
             self.tick.set(str(tick))
 
-    def update_heroes(self):
-        self.pause()
-        self.desired = self.waiting = None
-        mid = int(self.match.get())
+    def hero_choices(self, mid, selected=None):
         self.heroes = {
             f"{short_name('hero_' + str(i), self.app.names)}  ·  {i}": i
             for i in self.app.records[mid].get("hero_ids", [])
             or [int(k[5:]) for k in lib.CLASSES if k.startswith("hero_")]
         }
         self.choose_hero.configure(values=sorted(self.heroes))
-        self.hero.set(sorted(self.heroes)[0] if self.heroes else "")
+        self.hero.set(
+            next(
+                (name for name, hero in self.heroes.items() if hero == selected),
+                min(self.heroes, default=""),
+            )
+        )
+
+    def update_heroes(self):
+        self.pause()
+        self.desired = self.waiting = None
+        mid = int(self.match.get())
+        self.hero_choices(mid)
         self.free.set(False)
         self.pose = None
         self.hidden.set(False)
@@ -505,7 +526,7 @@ class Replay(ttk.Frame):
                         )
                     continue
                 self.busy = False
-                if packet:
+                if packet and subject.build == self.app.build.get():
                     self.cache[subject] = packet
                     while len(self.cache) > 150:
                         self.cache.popitem(last=False)

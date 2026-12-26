@@ -15,6 +15,7 @@ from library import (
     LIB,
     STORE,
     atomic,
+    capture_profiles,
     doctor,
     fetch,
     ingest,
@@ -252,6 +253,11 @@ def lock(path):
 
 def resolve(c):
     _, source = doctor(c["build"])
+    require(
+        capture_profiles().get(source["build"]) == source["client"],
+        f"No renderer profile for Steam build {source['build']} and client {source['client']}. "
+        "Use builds to find a supported game copy.",
+    )
     roster = targets(c["build"])
     require(
         (roster["client"], roster["build"]) == (source["client"], source["build"]),
