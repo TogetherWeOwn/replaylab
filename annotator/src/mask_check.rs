@@ -467,6 +467,104 @@ impl Checked {
     }
 }
 
+// A selected slide trap needs a human rectangle if it was in the scene.
+// Neither a missing manual row nor an empty legacy inventory proves absence.
+fn no_trap(capture: &Path, classes: &Value, expected: &Value) -> Result<bool> {
+    let file = capture.join("visibility.json");
+    let bytes = fs::read(file)?;
+    if *expected != data::hash(&bytes) {
+        return Ok(false);
+    }
+    let proof: Value = serde_json::from_slice(&bytes)?;
+    let draw = &proof["selection"];
+    let Ok(items) = serde_json::from_value::<Vec<crate::replay_types::Item>>(draw["items"].clone())
+    else {
+        return Ok(false);
+    };
+    let Some(actors) = proof["actors"].as_array() else {
+        return Ok(false);
+    };
+    let ids: BTreeSet<_> = actors.iter().filter_map(|a| a["entity"].as_u64()).collect();
+    Ok(draw["classes"] == *classes
+        && ids.len() == actors.len()
+        && actors
+            .iter()
+            .all(|a| a["kind"] != "CCitadel_Priest_SlideTrap")
+        && draw["states"] == json!({})
+        && !items.is_empty()
+        && items.windows(2).all(|pair| pair[0].entity < pair[1].entity)
+        && items.iter().all(|item| {
+            (1..16384).contains(&item.entity)
+                && !ids.contains(&u64::from(item.entity))
+                && item.serial < 131072
+                && item.drawable == item.excluded
+                && item.kind != "CCitadel_Priest_SlideTrap"
+                && crate::replay_types::item_kind(&item.kind)
+        }))
+}
+
+pub(crate) fn trap_absent(root: &Path, report: &Value) -> Result<bool> {
+    let job = root.parent().context("Missing recording job")?;
+    let classes = &report["render_classes"];
+    if report["source"]["client"] != 6965
+        || report["source"]["build"] != 27678042
+        || !classes.is_array()
+        || !job.join("job.json").is_file()
+    {
+        return Ok(false);
+    }
+    let keys: Vec<String> = serde_json::from_value(read(&root.join("classes.json"))?)?;
+    let mut checked = Checked::default();
+    for line in BufReader::new(fs::File::open(root.join("audit.jsonl"))?).lines() {
+        let row: Value = serde_json::from_str(&line?)?;
+        if row.get("manual").is_some() || !row["review"].is_string() {
+            return Ok(false);
+        }
+        let mid = serde_json::from_value(row["match"].clone())?;
+        let view = row["view"].as_u64().context("Missing original view")?;
+        let (source, selection) = receipt_path(job, mid, view)?;
+        if selection.as_ref() != Some(classes) {
+            return Ok(false);
+        }
+        let cap = source.join("capture");
+        let frame = read(&cap.join("frame.json"))?;
+        if frame["source"]["version"] != 6965
+            || frame["source"]["build"] != 27678042
+            || !no_trap(&cap, classes, &frame["visibility_sha256"])?
+        {
+            return Ok(false);
+        }
+        checked.frame(job, root, &keys, &row, None, true)?;
+    }
+    let Some(events) = crate::events::inventory(root, report)? else {
+        return Ok(false);
+    };
+    for event in &events {
+        let mid: u32 = serde_json::from_value(event["match"].clone())?;
+        let view = event["view"].as_u64().context("Missing event index")?;
+        if event["class"] != "deadhead" {
+            return Ok(false);
+        }
+        let dir = job.join(format!("work/{mid}-deadhead/view-{view:06}"));
+        let receipt = &read(&dir.join("result.json"))?["receipt"];
+        let shot = root
+            .join("events")
+            .join(event["split"].as_str().context("Missing event split")?)
+            .join(format!("m{mid}-deadhead-{view}.json"));
+        if *receipt != read(&shot)?
+            || sha(&shot)? != event["receipt"]
+            || !no_trap(
+                &dir.join("capture"),
+                classes,
+                &receipt["measurement"]["visibility_sha256"],
+            )?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(checked.depth_frames > 0 || !events.is_empty())
+}
+
 pub fn verify(job: &Path, required: Option<&str>) -> Result<Value> {
     let root = data::dataset(job);
     let base = if job == root && (job.ends_with("dataset") || job.ends_with("for-review")) {
@@ -530,8 +628,8 @@ mod tests {
         }
         let write =
             |path: PathBuf, value: &Value| fs::write(path, serde_json::to_vec(value).unwrap());
-        let keys = json!(["hero_1"]);
-        write(data.join("classes.json"), &keys)?;
+        let keys = json!(["hero_1", "net_ccitadel_priest_slidetrap"]);
+        write(data.join("classes.json"), &json!(["hero_1"]))?;
         let draw = json!({"ids":[36],"render_classes":keys});
         write(work.join("cameras-123.json"), &draw)?;
         let settings = json!({"client":{"views":[36],"render_classes":keys}});
@@ -572,36 +670,88 @@ mod tests {
             fs::write(depth.join(format!("{i}.z")), &z)?;
             passes.push(json!({"step":72+8*i,"removed":removed,"z_sha256":data::hash(&z),"d24s8_sha256":data::hash(pixels)}));
         }
-        let proof = json!({"schema":9,"passes":passes,"color_patches":[],"actors":[
-            {"entity":14,"hero":1,"drawable":true},{"entity":95,"hero":6,"drawable":true}],
-            "selection":{"classes":keys,"excluded":[95]}});
+        let mut proof = json!({"schema":9,"passes":passes,"color_patches":[],"actors":[
+        {"entity":14,"hero":1,"drawable":true},{"entity":95,"hero":6,"drawable":true}],
+        "selection":{"classes":keys,"excluded":[95],"states":{},"items":[
+            {"entity":54,"serial":7,"team":0,"kind":"CPhysicsProp","drawable":true,"excluded":true}
+        ]}});
         write(cap.join("visibility.json"), &proof)?;
         let training = images.join("m123-t40-v36.png");
         image::RgbaImage::new(1280, 720).save(&training)?;
         fs::copy(&training, cap.join("frame.png"))?;
         let camera = json!([0, 0, 0, 0, 0, 0, 100]);
-        let frame = json!({"source":{"match":123,"view":36,"tick":40,"recording":"sample"},
+        let recording = "a".repeat(64);
+        let mut frame = json!({"source":{"match":123,"view":36,"tick":40,"recording":recording,"version":6965,"build":27678042},
             "frame":{"camera":camera},"png_sha256":sha(&training)?,
             "visibility_sha256":sha(&cap.join("visibility.json"))?,"endpoint_checks":262});
         write(cap.join("frame.json"), &frame)?;
         mask.save(review.join("ids.png"))?;
         let objects = json!([{"id":14,"class":"hero_1","pixels":480,"bbox":[630,348,650,372]}]);
-        let doc = json!({"mask":sha(&review.join("ids.png"))?,"study":{"source":[1280,720],
-            "recording":"sample","tick":40,"camera":camera,"group":"match-123","color_patches":[],"exclusions":[],
+        let mut doc = json!({"mask":sha(&review.join("ids.png"))?,"study":{"source":[1280,720],
+            "recording":recording,"tick":40,"camera":camera,"group":"match-123","color_patches":[],"exclusions":[],
             "capture":{"sha256":sha(&cap.join("frame.json"))?},"image":sha(&training)?,"objects":objects}});
         write(review.join("client.json"), &doc)?;
-        let row = json!({"id":"m123-t40-v36","match":123,"view":36,"tick":40,"recording":"sample","camera":camera,
+        let mut row = json!({"id":"m123-t40-v36","match":123,"view":36,"tick":40,"recording":recording,"camera":camera,
             "patches":[],"objects":objects,"review":sha(&review.join("client.json"))?,"mask":doc["mask"],
             "image":sha(&training)?,"split":"train"});
-        write(data.join("audit.jsonl"), &row)?;
+        let label = labels.join("m123-t40-v36.txt");
         fs::write(
-            labels.join("m123-t40-v36.txt"),
-            "0 0.5 0.5 0.015625 0.033333333\n",
+            &label,
+            "0 0.500000000 0.500000000 0.015625000 0.033333333\n",
         )?;
+        row["labels"] = json!(sha(&label)?);
+        write(data.join("audit.jsonl"), &row)?;
         let checked = verify(root, Some("hero_6"))?;
         assert_eq!(checked["depth_frames"], 1);
         assert_eq!(checked["hidden_heroes"], json!(["hero_6"]));
         assert!(verify(root, Some("hero_1")).is_err());
+        let measured = vec!["hero_1".to_string()];
+        crate::ledger::write(&data, &measured, false, None)?;
+        fs::write(
+            data.join("data.yaml"),
+            data::source_yaml(&measured, &BTreeSet::from(["train"])),
+        )?;
+        write(root.join("job.json"), &json!({"classes":keys}))?;
+        write(data.join("review-classes.json"), &keys)?;
+        write(data.join("events.json"), &json!([]))?;
+        write(
+            data.join("report.json"),
+            &json!({"source":{"build":27678042,"client":6965},"mode":"automatic_free_camera","size":1280,
+            "images":{"train":1},"boxes":{"hero_1":1},"render_classes":keys,"event_schema":2,"proposals":0,"reviewed_by_person":false}),
+        )?;
+        let out = root.join("accepted");
+        assert_eq!(
+            data::Project::collect_wave(&data, &out)?,
+            data::Decision::Confirmed
+        );
+        assert_eq!(
+            fs::read(out.join("labels/train/m123-t40-v36.txt"))?,
+            fs::read(&label)?
+        );
+        for inventory in [
+            Value::Null,
+            json!([]),
+            json!([{"entity":54,"serial":7,"team":2,"kind":"CCitadel_Priest_SlideTrap","drawable":false,"excluded":false}]),
+            json!([{"entity":54,"serial":7,"team":2,"kind":"CCitadel_Priest_SlideTrap","drawable":true,"excluded":false}]),
+            json!([{"entity":54,"serial":7,"team":2,"kind":"Unknown","drawable":false,"excluded":false}]),
+        ] {
+            proof["selection"]["items"] = inventory;
+            write(cap.join("visibility.json"), &proof)?;
+            frame["visibility_sha256"] = json!(sha(&cap.join("visibility.json"))?);
+            write(cap.join("frame.json"), &frame)?;
+            doc["study"]["capture"]["sha256"] = json!(sha(&cap.join("frame.json"))?);
+            write(review.join("client.json"), &doc)?;
+            row["review"] = json!(sha(&review.join("client.json"))?);
+            write(data.join("audit.jsonl"), &row)?;
+            assert!(crate::ledger::check(&data, &measured).is_err());
+            fs::remove_file(data.join("id-map.json"))?;
+            crate::ledger::write(&data, &measured, false, None)?;
+            assert_eq!(
+                data::Project::collect_wave(&data, &root.join("held"))?,
+                data::Decision::Pending
+            );
+            assert!(!root.join("held").exists());
+        }
         fs::write(depth.join("7.z"), b"corrupt")?;
         assert!(verify(root, None).is_err());
         Ok(())
