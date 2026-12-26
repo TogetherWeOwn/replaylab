@@ -2,7 +2,7 @@ use super::{Recording, flag, integer, origin, time, uint};
 use crate::{client_receipt::Actor, install::sha};
 use anyhow::{Context as _, Result, ensure};
 use source2_demo::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -87,25 +87,36 @@ fn same_actor(a: &Actor, x: &Entity) -> bool {
         }
 }
 
-fn check_cast(c: &Context, actors: &[Actor]) -> Result<()> {
+fn check_cast(c: &Context, actors: &[Actor]) -> Result<BTreeSet<u16>> {
+    let mut living = BTreeSet::new();
     let mut recorded = c.entities().iter().filter(|x| {
         let name = x.class().name();
         !x.left_stream() && (name == "CCitadelPlayerPawn" || name.starts_with("CNPC_"))
     });
     for a in actors {
+        let x = recorded.next().context("Missing recorded actor")?;
         ensure!(
-            recorded.next().is_some_and(|x| same_actor(a, x)),
+            same_actor(a, x),
             "Actor {} differs from recording at tick {}",
             a.entity,
             c.tick()
         );
+        if matches!(
+            a.kind.as_str(),
+            "CNPC_TrooperBoss" | "CNPC_BarrackBoss" | "CNPC_Boss_Tier2" | "CNPC_Boss_Tier3"
+        ) && integer(x, "m_iHealth").is_some_and(|hp| hp > 0)
+            && matches!(x.get_property("m_lifeState"), Ok(FieldValue::Unsigned8(0)))
+            && (a.kind != "CNPC_Boss_Tier3" || uint(x, "m_ePhase") == Some(0))
+        {
+            living.insert(a.entity);
+        }
     }
     ensure!(
         recorded.next().is_none(),
         "Missing recorded actor at tick {}",
         c.tick()
     );
-    Ok(())
+    Ok(living)
 }
 
 impl Camp {
@@ -155,6 +166,7 @@ impl Camp {
 struct History {
     actors: Vec<Actor>,
     camps: Vec<Camp>,
+    living: BTreeSet<u16>,
     lead: u32,
     tick: u32,
     net: u32,
@@ -175,7 +187,7 @@ impl Observer for History {
             c.tick()
         );
         if delta == 0 {
-            check_cast(c, &self.actors)?;
+            self.living = check_cast(c, &self.actors)?;
         }
         for camp in &self.camps {
             let id = camp.actor.entity;
@@ -206,7 +218,7 @@ pub(crate) fn verify(
     camera: [f64; 7],
     tick: u32,
     net: u32,
-) -> Result<()> {
+) -> Result<BTreeSet<u16>> {
     let camps = actors
         .iter()
         .filter(|a| !a.drawable && a.model.is_some())
@@ -225,6 +237,7 @@ pub(crate) fn verify(
         tick,
         net,
         checked: 0,
+        living: BTreeSet::new(),
     });
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         parser.run_to_tick(tick.saturating_add(1))
@@ -235,15 +248,13 @@ pub(crate) fn verify(
         "Incomplete recorded actor history"
     );
     match demo {
-        Demo::Public(rec) => rec.check(),
-        Demo::Practice { path, digest } => {
-            ensure!(
-                sha(&path)? == digest,
-                "Practice recording changed during replay study"
-            );
-            Ok(())
-        }
+        Demo::Public(rec) => rec.check()?,
+        Demo::Practice { path, digest } => ensure!(
+            sha(&path)? == digest,
+            "Practice recording changed during replay study"
+        ),
     }
+    Ok(std::mem::take(&mut history.borrow_mut().living))
 }
 
 #[test]

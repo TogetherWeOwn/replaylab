@@ -6,7 +6,7 @@ On Zephyr the tool paths and data library are configured. On a new machine, set 
 
 ## Open Studio
 
-Keep the four executables beside the studio and native_replay directories. The replaylab-previews.exe helper draws saved labels without launching the game. New batches use replaylab-studio.exe. Keep replaylab.exe and replaylab-batch.exe so existing batches can resume with their original renderer. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
+Keep the executables beside the studio and native_replay directories. The replaylab-previews.exe helper draws saved labels without launching the game. New batches use replaylab-studio.exe or, when you select an objective, replaylab-entities.exe. Keep replaylab.exe and replaylab-batch.exe so existing batches can resume with their original renderer. Double-click studio\studio.cmd. The program uses standard Python libraries and Tk. The Windows installation needs the Python and pythonw commands on PATH.
 
 1. In **Replays**, select local recordings with Ctrl or Shift. **Browse public replays** lists recently completed matches. Select one or more and download them. For unavailable recordings try **collect** or import local .dem files. Check the client column and the build picker at the top.
 2. Select **Use in dataset**. The last of multiple selected matches defaults to validation. Adjust the training and holdout sets before starting. The class list controls every visible training label, including bystanders. Start with **None** to pick individual classes. Find class scrolls to the first match.
@@ -99,7 +99,11 @@ Browse shows recent completed public matches. The API can list a match before Va
 
 ## Select the data
 
-Edit custom.json. Use classes from the classes command. For example, set "classes" to ["neutral_bookmoth", "neutral_library_watcher"]. Use ["*"] for all supported classes. To filter an existing dataset, choose another output folder.
+Edit custom.json. Use keys from the entities command. For example, set "classes" to ["neutral_bookmoth", "neutral_library_watcher"]. The default ["*"] keeps the original 63 classes and their numbering. Choose **Auto** or ["all"] for those classes plus seven objectives. To filter an existing dataset, choose another output folder. Filtering can only keep classes present in the export.
+
+On client 6965, Steam build 27678042, **Objectives** selects guardian_amber, guardian_sapphire, base_guardian_amber, base_guardian_sapphire, walker, patron_amber and patron_sapphire. Choose **None** and select individual entries to mix roles. For example, use ["walker", "summon_skeleton"] for Walkers and Graves's skeletons.
+
+The five recorded matches contain bullet health losses for each of those objective classes. Automatic labels require a known unit, team and model, a living actor, a verified visible mask and, for Patrons, the original form. The label describes a visible unit of a damageable class. It does not certify vulnerability to a particular player's shot at that instant. The planner still samples existing fights. A selected objective may never appear. Shrines use a separate building stream outside these actor masks.
 
 ~~~powershell
 .\replaylab.cmd filter D:\GameStudio\Datasets\First\dataset D:\GameStudio\Datasets\Subset hero_52 neutral_underground
@@ -133,3 +137,29 @@ When Steam is updating or the installed version is unsupported, the desktop star
 ## Check the limits
 
 The automatic export keeps the native measured free-camera checks. A person has not reviewed each automatic image. The original client-pairs command remains available for manual review. Uncertain Ivy forms, unstable views, exterior effects and unresolved color-only evidence can exclude a whole view. Missing classes produce no empty negatives. Check samples before large training runs. An exact rendering mask does not establish accuracy on live gameplay.
+
+## Select individual targets and export for Ultralytics Platform
+
+In **Dataset**, choose **None** and select the classes for this run. Use Ctrl to combine selections. Search by name or key. **Auto** selects measured classes. **All** includes review classes and fine-grained variants. The list includes internal definitions that may have no visible body. Pick one level of detail for a target to avoid labeling it twice. **Annotate** also allows a custom key when a build introduces something new.
+
+Automatic runs save a finished dataset. If any selection says **[review]**, Studio opens Annotate after capture. These jobs store camera candidates in **for-review**. Their measured boxes are filtered to your choices. The camera planner samples fights and may miss short-lived entities. To review a different source, open a folder of clean screenshots or saved event captures in Annotate.
+
+- Draw around visible body pixels only. Select the entity name before dragging. Leave out glow, trails, effects, and fully hidden bodies. Check every selected target before confirming. Exclude uncertain frames. Changing the selection clears confirmations.
+- Choose **soul_ready** for a visible open shell. Only matching clean event captures with verified timing and a visible turquoise shell can suggest a box. A regular batch image needs manual review. Leave dark launches out.
+- Choose **deadhead** for Graves's visible, damageable skulls. Check the replay evidence and draw the box. A damage event by itself cannot establish the outline.
+- Keep a recording in one split. For loose screenshots, put each match in the correct train, val or test folder before opening it. Use a separate match for validation. The editor saves review progress next to the files. Keep them together in the same location.
+- Use **Export YOLO** to save confirmed images, labels and marked previews in a new folder. Use **Ultralytics ZIP** inside Annotate to package confirmed frames directly. In the Dataset tab the same button packages an already exported dataset, without pending edits.
+
+From the studio folder in PowerShell, use these commands with your own paths.
+
+```powershell
+.\replaylab.cmd entities
+.\replaylab.cmd annotate D:\GameStudio\Datasets\First
+.\replaylab.cmd platform D:\GameStudio\Datasets\First D:\GameStudio\Datasets\Training.zip
+```
+
+For a mixed profile, use `"classes": ["walker", "soul_ready", "deadhead"]`. For the complete list use `["everything"]`. The CLI prints the command to continue in Annotate.
+
+Upload the ZIP in the Datasets section of Ultralytics Platform. Check the detection classes and image counts there before starting training. The root data.yaml references only clean images and their matching YOLO labels. The ZIP excludes previews, replay files, review notes and paths on your computer. ReplayLab itself does not upload data or start training.
+
+To build the Rust editor, run `cargo build --manifest-path annotator/Cargo.toml --release --locked` from the project root. Copy annotator/target/release/replaylab-annotate.exe beside replaylab.exe. The editor and ZIP writer run independently of Python.

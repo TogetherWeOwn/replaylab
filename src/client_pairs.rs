@@ -245,14 +245,20 @@ pub(crate) struct BatchReview<'a> {
     home: &'a Path,
     source: &'a install::Source,
     assets: Option<Assets<'a>>,
+    extra_targets: &'a [String],
 }
 
 impl<'a> BatchReview<'a> {
-    pub(crate) fn new(home: &'a Path, source: &'a install::Source) -> Self {
+    pub(crate) fn new(
+        home: &'a Path,
+        source: &'a install::Source,
+        extra_targets: &'a [String],
+    ) -> Self {
         Self {
             home,
             source,
             assets: None,
+            extra_targets,
         }
     }
 
@@ -272,7 +278,7 @@ impl<'a> BatchReview<'a> {
                 slot.insert(assets)
             }
         };
-        let staged = match stage_review(assets, capture, out, None) {
+        let staged = match stage_review(assets, capture, out, None, self.extra_targets) {
             Err(err) if !err.is::<UnusableView>() => return Err(err),
             result => result,
         };
@@ -308,7 +314,12 @@ impl Checked<'_> {
     }
 }
 
-fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> Result<Scene> {
+fn reconstruct(
+    assets: &Assets<'_>,
+    receipt: &Path,
+    practice: Option<&Path>,
+    extra_targets: &[String],
+) -> Result<Scene> {
     let capture = SourceRef::from_file(receipt)?;
     let dir = capture.file.parent().context("No client capture folder")?;
     let practice = practice.map(Path::canonicalize).transpose()?;
@@ -321,7 +332,7 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
     let proof: Proof = read(&proof_file)?;
     let units = &assets.units;
     r.check(&proof, &units.source)?;
-    r.recording_check(
+    let living_objectives = r.recording_check(
         assets.home,
         &units.source,
         practice.as_deref(),
@@ -389,6 +400,7 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
                     a.team,
                     &a.kind,
                     model,
+                    extra_targets,
                 )
                 .with_context(|| format!("Unresolved visible entity {}", a.entity))?;
             let Some(name) = role else {
@@ -399,10 +411,17 @@ fn reconstruct(assets: &Assets<'_>, receipt: &Path, practice: Option<&Path>) -> 
             name
         };
         ensure!(
-            npc::target(&class)
+            (npc::target(&class) || extra_targets.contains(&class))
                 && npc::validate_team(&class, team)
                 && !r.missing_resources.contains(&format!("{model}_c")),
             "Missing target resource or invalid team"
+        );
+        ensure!(
+            !extra_targets.contains(&class) || living_objectives.contains(&a.entity),
+            UnusableView(format!(
+                "Objective {} has unverified health or form",
+                a.entity
+            ))
         );
         let [l, t, x, y] = bounds;
         ensure!(
@@ -487,7 +506,7 @@ pub fn prepare(
         "Choose an unused review folder"
     );
     let assets = Assets::open(home, labels)?;
-    let (stage, summary) = stage_review(&assets, source, out, practice)?;
+    let (stage, summary) = stage_review(&assets, source, out, practice, &[])?;
     assets.check()?;
     fs::rename(stage.path(), out)?;
     Ok(summary)
@@ -498,8 +517,9 @@ fn stage_review(
     source: &Path,
     out: &Path,
     practice: Option<&Path>,
+    extra_targets: &[String],
 ) -> Result<(tempfile::TempDir, Value)> {
-    let scene = reconstruct(assets, &source.join("frame.json"), practice)?;
+    let scene = reconstruct(assets, &source.join("frame.json"), practice, extra_targets)?;
     let parent = out
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -645,7 +665,7 @@ fn approved(assets: &Assets<'_>, path: &Path, only: Option<&str>) -> Result<Appr
         if only.is_some_and(|hash| hash != study.image) {
             continue;
         }
-        let scene = reconstruct(assets, &study.capture.file, study.practice.as_deref())?;
+        let scene = reconstruct(assets, &study.capture.file, study.practice.as_deref(), &[])?;
         ensure!(
             serde_json::to_value(&study)? == serde_json::to_value(&scene.study)?,
             "Review does not match the recorded frame"
@@ -803,7 +823,7 @@ fn batch_reviews_match_individual_reviews() -> Result<()> {
     let home = crate::home()?;
     let fixtures = std::env::var_os("REPLAYLAB_REVIEW_FIXTURES").context("Missing captures")?;
     let (_, source) = install::identity()?;
-    let mut batch = BatchReview::new(&home, &source);
+    let mut batch = BatchReview::new(&home, &source, &[]);
     let (mut single_time, mut batch_time) = (Duration::ZERO, Duration::ZERO);
     let (mut accepted, mut held) = (0, 0);
     for capture in std::env::split_paths(&fixtures) {

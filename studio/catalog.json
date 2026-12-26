@@ -1,0 +1,867 @@
+[
+  {
+    "key": "soul_ready",
+    "name": "Soul orb \u00b7 open shell",
+    "group": "Events"
+  },
+  {
+    "key": "deadhead",
+    "name": "Deadhead \u00b7 Graves",
+    "group": "Events"
+  },
+  {
+    "key": "guardian_amber",
+    "name": "Amber Guardian",
+    "group": "Objectives"
+  },
+  {
+    "key": "guardian_sapphire",
+    "name": "Sapphire Guardian",
+    "group": "Objectives"
+  },
+  {
+    "key": "base_guardian_amber",
+    "name": "Amber Base Guardian",
+    "group": "Objectives"
+  },
+  {
+    "key": "base_guardian_sapphire",
+    "name": "Sapphire Base Guardian",
+    "group": "Objectives"
+  },
+  {
+    "key": "walker",
+    "name": "Walker",
+    "group": "Objectives"
+  },
+  {
+    "key": "patron_amber",
+    "name": "Amber Patron",
+    "group": "Objectives"
+  },
+  {
+    "key": "patron_sapphire",
+    "name": "Sapphire Patron",
+    "group": "Objectives"
+  },
+  {
+    "key": "base_sentry",
+    "name": "Base Sentry",
+    "group": "Other roles"
+  },
+  {
+    "key": "neutral_bug",
+    "name": "Neutral Bug",
+    "group": "Other roles"
+  },
+  {
+    "key": "neutral_dock_creature",
+    "name": "Neutral Dock Creature",
+    "group": "Other roles"
+  },
+  {
+    "key": "neutral_midboss",
+    "name": "Neutral Midboss",
+    "group": "Other roles"
+  },
+  {
+    "key": "neutral_park_watcher",
+    "name": "Neutral Park Watcher",
+    "group": "Other roles"
+  },
+  {
+    "key": "rat",
+    "name": "Rat",
+    "group": "Other roles"
+  },
+  {
+    "key": "neutral_rooftop_pigeon",
+    "name": "Neutral Rooftop Pigeon",
+    "group": "Other roles"
+  },
+  {
+    "key": "neutral_sinners_sacrifice",
+    "name": "Neutral Sinners Sacrifice",
+    "group": "Other roles"
+  },
+  {
+    "key": "neutral_street_trash",
+    "name": "Neutral Street Trash",
+    "group": "Other roles"
+  },
+  {
+    "key": "shrine_amber",
+    "name": "Shrine Amber",
+    "group": "Other roles"
+  },
+  {
+    "key": "shrine_sapphire",
+    "name": "Shrine Sapphire",
+    "group": "Other roles"
+  },
+  {
+    "key": "summon_bishop",
+    "name": "Summon Bishop",
+    "group": "Other roles"
+  },
+  {
+    "key": "summon_familiar",
+    "name": "Summon Familiar",
+    "group": "Other roles"
+  },
+  {
+    "key": "summon_leech",
+    "name": "Summon Leech",
+    "group": "Other roles"
+  },
+  {
+    "key": "summon_queen",
+    "name": "Summon Queen",
+    "group": "Other roles"
+  },
+  {
+    "key": "pickup_artist_drawing",
+    "name": "Pickup Artist Drawing",
+    "group": "Pickups"
+  },
+  {
+    "key": "pickup_assigned_currencies",
+    "name": "Pickup Assigned Currencies",
+    "group": "Pickups"
+  },
+  {
+    "key": "pickup_gold",
+    "name": "Pickup Gold",
+    "group": "Pickups"
+  },
+  {
+    "key": "pickup_health",
+    "name": "Pickup Health",
+    "group": "Pickups"
+  },
+  {
+    "key": "pickup_modifier",
+    "name": "Pickup Modifier",
+    "group": "Pickups"
+  },
+  {
+    "key": "pickup_necro_death",
+    "name": "Pickup Necro Death",
+    "group": "Pickups"
+  },
+  {
+    "key": "pickup_soul_bag",
+    "name": "Pickup Soul Bag",
+    "group": "Pickups"
+  },
+  {
+    "key": "breakable_prop",
+    "name": "Breakable Prop",
+    "group": "Props"
+  },
+  {
+    "key": "patron_core",
+    "name": "Patron Core",
+    "group": "Props"
+  },
+  {
+    "key": "trooper_zipline_container",
+    "name": "Trooper Zipline Container",
+    "group": "Game objects"
+  },
+  {
+    "key": "citadel_cat_animating",
+    "name": "Citadel Cat Animating",
+    "group": "Game objects"
+  },
+  {
+    "key": "npc_neutral_sinners_sacrifice_hideout",
+    "name": "Npc Neutral Sinners Sacrifice Hideout",
+    "group": "Game objects"
+  },
+  {
+    "key": "npc_yakuza_gangster",
+    "name": "Npc Yakuza Gangster",
+    "group": "Game objects"
+  },
+  {
+    "key": "citadel_bounce_pad",
+    "name": "Citadel Bounce Pad",
+    "group": "Game objects"
+  },
+  {
+    "key": "citadel_viscous_ball",
+    "name": "Citadel Viscous Ball",
+    "group": "Game objects"
+  },
+  {
+    "key": "npc_player_bot_brain",
+    "name": "Npc Player Bot Brain",
+    "group": "Game objects"
+  },
+  {
+    "key": "bullet_time_warp",
+    "name": "Bullet Time Warp",
+    "group": "Game objects"
+  },
+  {
+    "key": "bullet_redirect_volume",
+    "name": "Bullet Redirect Volume",
+    "group": "Game objects"
+  },
+  {
+    "key": "bullet_redirect_volume_forward",
+    "name": "Bullet Redirect Volume Forward",
+    "group": "Game objects"
+  },
+  {
+    "key": "projectile_touch_volume",
+    "name": "Projectile Touch Volume",
+    "group": "Game objects"
+  },
+  {
+    "key": "citadel_spider_animating",
+    "name": "Citadel Spider Animating",
+    "group": "Game objects"
+  },
+  {
+    "key": "shield_escort",
+    "name": "Shield Escort",
+    "group": "Game objects"
+  },
+  {
+    "key": "citadel_hideout_shootable_target_spawner",
+    "name": "Citadel Hideout Shootable Target Spawner",
+    "group": "Game objects"
+  },
+  {
+    "key": "npc_neutral_flying_pigeon",
+    "name": "Npc Neutral Flying Pigeon",
+    "group": "Game objects"
+  },
+  {
+    "key": "npc_neutral_hideout_cat",
+    "name": "Npc Neutral Hideout Cat",
+    "group": "Game objects"
+  },
+  {
+    "key": "npc_neutral_hideout_rabbit",
+    "name": "Npc Neutral Hideout Rabbit",
+    "group": "Game objects"
+  },
+  {
+    "key": "citadel_hideout_clock",
+    "name": "Citadel Hideout Clock",
+    "group": "Game objects"
+  },
+  {
+    "key": "citadel_hideout_ball",
+    "name": "Citadel Hideout Ball",
+    "group": "Game objects"
+  },
+  {
+    "key": "citadel_basketball",
+    "name": "Citadel Basketball",
+    "group": "Game objects"
+  },
+  {
+    "key": "citadel_fissure_wall",
+    "name": "Citadel Fissure Wall",
+    "group": "Game objects"
+  },
+  {
+    "key": "citadel_artist_strokeblocker",
+    "name": "Citadel Artist Strokeblocker",
+    "group": "Game objects"
+  },
+  {
+    "key": "base_sentry_amber",
+    "name": "Base Sentry Amber",
+    "group": "Specific roles"
+  },
+  {
+    "key": "base_sentry_sapphire",
+    "name": "Base Sentry Sapphire",
+    "group": "Specific roles"
+  },
+  {
+    "key": "neutral_rat",
+    "name": "Neutral Rat",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_bishop_amber",
+    "name": "Summon Bishop Amber",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_bishop_sapphire",
+    "name": "Summon Bishop Sapphire",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_familiar_amber",
+    "name": "Summon Familiar Amber",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_familiar_sapphire",
+    "name": "Summon Familiar Sapphire",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_leech_amber",
+    "name": "Summon Leech Amber",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_leech_sapphire",
+    "name": "Summon Leech Sapphire",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_queen_amber",
+    "name": "Summon Queen Amber",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_queen_sapphire",
+    "name": "Summon Queen Sapphire",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_rat_amber",
+    "name": "Summon Rat Amber",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_rat_sapphire",
+    "name": "Summon Rat Sapphire",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_skeleton_amber",
+    "name": "Summon Skeleton Amber",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_skeleton_sapphire",
+    "name": "Summon Skeleton Sapphire",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_turret_amber",
+    "name": "Summon Turret Amber",
+    "group": "Specific roles"
+  },
+  {
+    "key": "summon_turret_sapphire",
+    "name": "Summon Turret Sapphire",
+    "group": "Specific roles"
+  },
+  {
+    "key": "walker_amber",
+    "name": "Walker Amber",
+    "group": "Specific roles"
+  },
+  {
+    "key": "walker_sapphire",
+    "name": "Walker Sapphire",
+    "group": "Specific roles"
+  },
+  {
+    "key": "weapon_base",
+    "name": "Weapon Base",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "trooper_base",
+    "name": "Trooper Base",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "trooper_normal",
+    "name": "Trooper Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "trooper_medic",
+    "name": "Trooper Medic",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "trooper_melee",
+    "name": "Trooper Melee",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_boss_tier1",
+    "name": "NPC Boss Tier1",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_barrack_boss",
+    "name": "NPC Barrack Boss",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_barrack_boss_amber",
+    "name": "NPC Barrack Boss Amber",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_barrack_boss_sapphire",
+    "name": "NPC Barrack Boss Sapphire",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "destroyable_building",
+    "name": "Destroyable Building",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "alt_npc_boss_tier1",
+    "name": "Alt NPC Boss Tier1",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_super_neutral",
+    "name": "NPC Super Neutral",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_base",
+    "name": "Neutral Base",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_trooper_weak",
+    "name": "Neutral Trooper Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_trooper_normal",
+    "name": "Neutral Trooper Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_trooper_strong",
+    "name": "Neutral Trooper Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_drain_creature_weak",
+    "name": "Neutral Drain Creature Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_drain_creature_normal",
+    "name": "Neutral Drain Creature Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_drain_creature_strong",
+    "name": "Neutral Drain Creature Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_neutral_bug",
+    "name": "NPC Neutral Bug",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_neutral_bug_rat",
+    "name": "NPC Neutral Bug Rat",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_neutral_bug_rat_swarm",
+    "name": "NPC Neutral Bug Rat Swarm",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_boss_tier2",
+    "name": "NPC Boss Tier2",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "alt_npc_boss_tier2",
+    "name": "Alt NPC Boss Tier2",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_boss_tier2_weak",
+    "name": "NPC Boss Tier2 Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "alt_npc_boss_tier2_weak",
+    "name": "Alt NPC Boss Tier2 Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_boss_tier3",
+    "name": "NPC Boss Tier3",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "alt_npc_boss_tier3",
+    "name": "Alt NPC Boss Tier3",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_shielded_sentry",
+    "name": "NPC Shielded Sentry",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_base_defense_sentry",
+    "name": "NPC Base Defense Sentry",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_nurse_leech",
+    "name": "NPC Nurse Leech",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_necro_skele",
+    "name": "NPC Necro Skele",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_familiar_helper",
+    "name": "NPC Familiar Helper",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "citadel_chesspiece_bishop",
+    "name": "Citadel Chesspiece Bishop",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "citadel_chesspiece_queen",
+    "name": "Citadel Chesspiece Queen",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_dock_creature_strong",
+    "name": "Neutral Dock Creature Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_rooftop_pigeon_weak",
+    "name": "Neutral Rooftop Pigeon Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_rooftop_pigeon_normal",
+    "name": "Neutral Rooftop Pigeon Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_rooftop_pigeon_strong",
+    "name": "Neutral Rooftop Pigeon Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_underground_weak",
+    "name": "Neutral Underground Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_underground_normal",
+    "name": "Neutral Underground Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_underground_strong",
+    "name": "Neutral Underground Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_park_watcher_weak",
+    "name": "Neutral Park Watcher Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_park_watcher_normal",
+    "name": "Neutral Park Watcher Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_park_watcher_strong",
+    "name": "Neutral Park Watcher Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_dock_creature_weak",
+    "name": "Neutral Dock Creature Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_dock_creature_normal",
+    "name": "Neutral Dock Creature Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_plant_weak",
+    "name": "Neutral Plant Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_plant_normal",
+    "name": "Neutral Plant Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_plant_strong",
+    "name": "Neutral Plant Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_lantern_weak",
+    "name": "Neutral Lantern Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_lantern_normal",
+    "name": "Neutral Lantern Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_lantern_strong",
+    "name": "Neutral Lantern Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_specimen_normal",
+    "name": "Neutral Specimen Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_specimen_strong",
+    "name": "Neutral Specimen Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_specimen_weak",
+    "name": "Neutral Specimen Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_theater_normal",
+    "name": "Neutral Theater Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_theater_strong",
+    "name": "Neutral Theater Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_theater_weak",
+    "name": "Neutral Theater Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_street_trash_weak",
+    "name": "Neutral Street Trash Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_street_trash_normal",
+    "name": "Neutral Street Trash Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_street_trash_strong",
+    "name": "Neutral Street Trash Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_library_weak",
+    "name": "Neutral Library Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_library_normal",
+    "name": "Neutral Library Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_library_strong",
+    "name": "Neutral Library Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_mushroom_normal",
+    "name": "Neutral Mushroom Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_mushroom_strong",
+    "name": "Neutral Mushroom Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_mushroom_weak",
+    "name": "Neutral Mushroom Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_barrel_01_normal",
+    "name": "Neutral Barrel 01 Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_barrel_01_strong",
+    "name": "Neutral Barrel 01 Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_barrel_01_weak",
+    "name": "Neutral Barrel 01 Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "npc_ratking_rat",
+    "name": "NPC Ratking Rat",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_barrel_02_normal",
+    "name": "Neutral Barrel 02 Normal",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_barrel_02_strong",
+    "name": "Neutral Barrel 02 Strong",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "neutral_barrel_02_weak",
+    "name": "Neutral Barrel 02 Weak",
+    "group": "Unit definitions"
+  },
+  {
+    "key": "hero_0",
+    "name": "Base (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_21",
+    "name": "Kali (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_38",
+    "name": "Gunslinger (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_39",
+    "name": "Yakuza (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_46",
+    "name": "Genericperson (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_48",
+    "name": "Wrecker (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_49",
+    "name": "Rutger (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_51",
+    "name": "Thumper (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_53",
+    "name": "Slork (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_54",
+    "name": "Cadence (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_55",
+    "name": "Targetdummy (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_56",
+    "name": "Bomber (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_57",
+    "name": "Shieldguy (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_59",
+    "name": "Vandal (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_61",
+    "name": "Trapper (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_62",
+    "name": "Operative (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_68",
+    "name": "Boho (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_70",
+    "name": "Skyrunner (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_71",
+    "name": "Swan (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_73",
+    "name": "Druid (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_74",
+    "name": "Graf (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_75",
+    "name": "Fortuna (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_82",
+    "name": "Opera (internal)",
+    "group": "Other hero definitions"
+  },
+  {
+    "key": "hero_83",
+    "name": "Testhero (internal)",
+    "group": "Other hero definitions"
+  }
+]

@@ -3,6 +3,7 @@
 import datetime
 import json
 import re
+import subprocess
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
@@ -292,6 +293,8 @@ class Jobs(ttk.Frame):
         title.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 9))
         label(title, "Batch export", INK, 14, True).pack(side="left")
         for text, action in [
+            ("Ultralytics ZIP…", self.platform),
+            ("Annotate…", self.annotate),
             ("Save profile…", self.save),
             ("Load profile…", self.load),
             ("Advanced", self.edit),
@@ -355,9 +358,11 @@ class Jobs(ttk.Frame):
         keys.pack(fill="x", pady=6)
         for text, k in [
             ("All", ""),
+            ("Auto", "auto"),
             ("None", None),
             ("Heroes", "hero_"),
             ("NPCs", "npc"),
+            ("Objectives", "objectives"),
         ]:
             btn(keys, text, lambda prefix=k: self.group(prefix)).pack(
                 side="left", padx=(0, 4)
@@ -399,7 +404,7 @@ class Jobs(ttk.Frame):
 
     def find_class(self, *_args):
         query = self.query.get().strip().casefold()
-        for i, k in enumerate(lib.CLASSES):
+        for i, k in enumerate(lib.ENTITIES):
             if query in k or query in short_name(k, self.app.names).casefold():
                 self.classbox.yview(i)
                 self.classbox.activate(i)
@@ -429,27 +434,35 @@ class Jobs(ttk.Frame):
     def populate_classes(self):
         current = self.selected() if self.classbox.size() else lib.CLASSES
         self.classbox.delete(0, "end")
-        for i, k in enumerate(lib.CLASSES):
-            self.classbox.insert("end", f"  {short_name(k, self.app.names)}   ·   {k}")
+        for i, k in enumerate(lib.ENTITIES):
+            suffix = "  [review]" if k in lib.REVIEW else ""
+            self.classbox.insert(
+                "end", f"  {short_name(k, self.app.names)}{suffix}   ·   {k}"
+            )
             if k in current:
                 self.classbox.selection_set(i)
         self.selection_info()
 
     def group(self, prefix):
         self.classbox.selection_clear(0, "end")
-        for i, k in enumerate(lib.CLASSES):
+        for i, k in enumerate(lib.ENTITIES):
             if prefix is not None and (
-                k.startswith(prefix) or (prefix == "npc" and not k.startswith("hero_"))
+                prefix == ""
+                or (prefix == "hero_" and k in lib.CLASSES and k.startswith(prefix))
+                or (prefix == "auto" and k in lib.SELECTABLE)
+                or (prefix == "npc" and k in lib.CLASSES and not k.startswith("hero_"))
+                or (prefix == "objectives" and k in lib.EXTRA_CLASSES)
             ):
                 self.classbox.selection_set(i)
         self.selection_info()
 
     def selected(self):
-        return [lib.CLASSES[i] for i in self.classbox.curselection()]
+        return [lib.ENTITIES[i] for i in self.classbox.curselection()]
 
     def selection_info(self):
         self.detail.set(
-            f"{len(self.selected())} of {len(lib.CLASSES)} classes selected"
+            f"{len(self.selected())} of {len(lib.ENTITIES)} selected  ·  "
+            f"{sum(k in lib.REVIEW for k in self.selected())} need review"
         )
 
     def new(self, ids=()):
@@ -478,9 +491,10 @@ class Jobs(ttk.Frame):
         self.app.build.set(c["build"])
         self.download.set(c["download"])
         self.shared.set(c["share_scene"])
-        names = dataset.selected(c["classes"])
+        self.profile_keys = list(c["classes"])
+        names = dataset.requested(self.profile_keys)
         self.classbox.selection_clear(0, "end")
-        for i, name in enumerate(lib.CLASSES):
+        for i, name in enumerate(lib.ENTITIES):
             if name in names:
                 self.classbox.selection_set(i)
         self.selection_info()
@@ -504,8 +518,14 @@ class Jobs(ttk.Frame):
                 result[name] = int(raw)
             else:
                 result[name] = raw
-        if result["classes"] == lib.CLASSES:
+        if result["classes"] == dataset.requested(self.profile_keys):
+            result["classes"] = self.profile_keys
+        elif result["classes"] == lib.CLASSES:
             result["classes"] = ["*"]
+        elif result["classes"] == lib.SELECTABLE:
+            result["classes"] = ["all"]
+        elif result["classes"] == lib.ENTITIES:
+            result["classes"] = ["everything"]
         return dataset.check(result)
 
     def load(self):
@@ -592,6 +612,35 @@ class Jobs(ttk.Frame):
         )
         return Path(value)
 
+    def annotate(self, path=None):
+        lib.require(
+            lib.EDITOR.is_file(), "Install replaylab-annotate.exe beside replaylab.exe"
+        )
+        if not path:
+            path = filedialog.askdirectory(
+                parent=self, title="Open a job, dataset or image folder"
+            )
+        if path:
+            subprocess.Popen(
+                [lib.EDITOR, Path(path).resolve()],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+
+    def platform(self):
+        path = filedialog.askdirectory(
+            parent=self, title="Choose a completed job or dataset"
+        )
+        if path:
+            output = filedialog.asksaveasfilename(
+                parent=self,
+                title="Choose a new Ultralytics ZIP",
+                defaultextension=".zip",
+                filetypes=[("Training dataset", "*.zip")],
+                initialfile=Path(path).name + ".zip",
+            )
+            if output:
+                self.app.command(["platform", path, output])
+
     def run(self, plan=False):
         profile = self.profile()
         root = self.destination()
@@ -606,7 +655,9 @@ class Jobs(ttk.Frame):
         else:
             self.app.command(
                 ["run", incoming, root],
-                lambda: self.app.review.open(root / "dataset"),
+                (lambda: self.annotate(root))
+                if dataset.needs_review(profile)
+                else (lambda: self.app.review.open(root / "dataset")),
                 job=root,
             )
 

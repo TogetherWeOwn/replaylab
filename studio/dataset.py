@@ -12,7 +12,11 @@ from pathlib import Path
 
 from library import (
     CLASSES,
+    ENTITIES,
+    EXTRA_CLASSES,
     LIB,
+    REVIEW,
+    SELECTABLE,
     STORE,
     atomic,
     capture_profiles,
@@ -54,14 +58,36 @@ DEFAULT = {
 def selected(names):
     if names == ["*"]:
         return list(CLASSES)
+    if names == ["all"]:
+        return list(SELECTABLE)
     require(
         isinstance(names, list)
         and names
         and len(names) == len(set(names))
-        and set(names) <= set(CLASSES),
-        "Select distinct names from classes.json",
+        and set(names) <= set(SELECTABLE),
+        "Select distinct keys from the classes command",
     )
-    return [name for name in CLASSES if name in names]
+    return [name for name in SELECTABLE if name in names]
+
+
+def requested(names):
+    if names == ["everything"]:
+        return list(ENTITIES)
+    if isinstance(names, list) and any(k in REVIEW for k in names):
+        require(
+            len(names) == len(set(names)) and set(names) <= set(ENTITIES),
+            "Select distinct keys from the entities command",
+        )
+        return [name for name in ENTITIES if name in names]
+    return selected(names)
+
+
+def needs_review(config):
+    return any(k in REVIEW for k in requested(config["classes"]))
+
+
+def capture_config(config):
+    return config | {"classes": ["all"]} if needs_review(config) else config
 
 
 def check(cfg):
@@ -102,7 +128,7 @@ def check(cfg):
     c["plans"] = {
         mid: str(Path(folder).resolve()) for mid, folder in c["plans"].items()
     }
-    selected(c["classes"])
+    requested(c["classes"])
     return c
 
 
@@ -171,7 +197,7 @@ def sample(batch, row, source, recording, size):
     )
     require(
         s["objects"]
-        and all(o["class"] in CLASSES and o["pixels"] > 0 for o in s["objects"]),
+        and all(o["class"] in SELECTABLE and o["pixels"] > 0 for o in s["objects"]),
         "Unexpected visible class or empty scene",
     )
     reason = hold(s)
@@ -258,6 +284,11 @@ def resolve(c):
         f"No renderer profile for Steam build {source['build']} and client {source['client']}. "
         "Use builds to find a supported game copy.",
     )
+    if any(key in EXTRA_CLASSES for key in selected(c["classes"])):
+        require(
+            (source["build"], source["client"]) == (27678042, 6965),
+            "Additional objectives need the verified 6965 build",
+        )
     roster = targets(c["build"])
     require(
         (roster["client"], roster["build"]) == (source["client"], source["build"]),
@@ -330,6 +361,7 @@ def plan_for(mid, c, source, digest):
 
 
 def batches(c, source, records, work):
+    extras = [k for k in selected(c["classes"]) if k in EXTRA_CLASSES]
     for mid, digest in records.items():
         plan, ids = plan_for(mid, c, source, digest)
         planned = read(plan / "views.json")
@@ -368,14 +400,18 @@ def batches(c, source, records, work):
                 ",".join(map(str, views)),
                 "--no-spectator-glow",
             ]
+            if extras:
+                args.extend(["--extra-targets", ",".join(extras)])
             if c["share_scene"] and len({planned[i]["tick"] for i in views}) < len(
                 views
             ):
                 args.append("--share-scene")
             if (folder / "batch.json").exists():
+                client = read(folder / "batch.json")["client"]
                 require(
-                    read(folder / "batch.json")["client"]["views"] == views,
-                    "Changed view order",
+                    client["views"] == views
+                    and client.get("extra_targets", []) == extras,
+                    "Changed view order or objective selection",
                 )
                 args = ["--resume"]
             elif folder.exists() and any(folder.iterdir()):
@@ -385,7 +421,8 @@ def batches(c, source, records, work):
                 native("client-batch", folder, *args, build=c["build"], quiet=True)
             doc = read(folder / "summary.json")
             require(
-                doc["matches"] == [mid]
+                read(folder / "batch.json")["client"].get("extra_targets", []) == extras
+                and doc["matches"] == [mid]
                 and doc["source"] == source
                 and [v["view"] for v in doc["views"]] == views,
                 "Incomplete batch",
@@ -509,7 +546,9 @@ class ReviewIndex:
         self.entries = []
 
     def add(self, row, offset, raw):
-        title = f"  #{row['view']}  ·  {row['match']}  ·  {row['tick']}  ·  {row['split']}"
+        title = (
+            f"  #{row['view']}  ·  {row['match']}  ·  {row['tick']}  ·  {row['split']}"
+        )
         self.entries.append((title, offset, hashlib.sha256(raw).digest()))
 
     def __len__(self):
@@ -591,20 +630,27 @@ def verify(out, index=None):
 
 def generate(config, root):
     started = time.perf_counter()
-    c = check(config)
+    job = check(config)
+    review = needs_review(job)
+    c = capture_config(job)
     root = Path(root).resolve()
     work = root / "work"
-    dest = root / "dataset"
+    dest = root / ("for-review" if review else "dataset")
     with lock(root):
         if (root / "job.json").exists():
             require(
-                check(read(root / "job.json")) == c,
+                check(read(root / "job.json")) == job,
                 "Options changed. Choose a new output folder.",
             )
         else:
             require(not work.exists() and not dest.exists(), "Choose a new folder")
-            save(root / "job.json", c)
+            save(root / "job.json", job)
         if dest.exists():
+            if review:
+                require(
+                    read(dest / "review-classes.json") == requested(job["classes"]),
+                    "Review selection changed",
+                )
             report = verify(dest)
             require(
                 report["size"] == c["size"]
@@ -640,6 +686,8 @@ def generate(config, root):
                 save(root / "no-frames.json", report)
                 atomic(root / "held.jsonl", (stage / "held.jsonl").read_bytes())
                 raise ValueError(f"No training images. See {root / 'held.jsonl'}")
+            if review:
+                save(stage / "review-classes.json", requested(job["classes"]))
             stage.rename(dest)
         print(
             f"Completed in {time.perf_counter() - started:.1f} s including native capture and verification."
@@ -652,6 +700,10 @@ def refilter(root, output, names):
     require(
         not output.exists() and not output.is_relative_to(root),
         "Select a new output outside the original dataset",
+    )
+    require(
+        not (root / "review-classes.json").exists(),
+        "Cannot filter an unresolved review. Open the job in Annotate and export confirmed frames.",
     )
     report = verify(root)
     available = read(root / "classes.json")
