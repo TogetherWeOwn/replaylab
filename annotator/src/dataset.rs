@@ -260,6 +260,16 @@ impl<'a> Export<'a> {
         writeln!(self.audit, "{item}")?;
         Ok(())
     }
+    pub fn retain_empty_holds(&self, out: &Path) -> Result<()> {
+        if self.images.is_empty() && self.events.is_empty() {
+            let path = out.join("held.jsonl");
+            let mut file = tempfile::NamedTempFile::new_in(out)?;
+            std::io::copy(&mut fs::File::open(self.root.join("held.jsonl"))?, &mut file)?;
+            file.persist(&path)?;
+            anyhow::bail!("No eligible frames. Inspect {}", path.display());
+        }
+        Ok(())
+    }
     pub fn finish(self, source: &Value, review: Option<&[String]>) -> Result<Value> {
         ensure!(
             !self.images.is_empty() || !self.events.is_empty(),

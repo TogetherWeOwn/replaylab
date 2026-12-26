@@ -133,6 +133,10 @@ def renderer():
             "class": "soul_ready",
             "receipt": receipt,
         }
+        if "all-held" in folder.parts or ("part-held" in folder.parts and mid == 10):
+            shutil.rmtree(capture)
+            del row["receipt"]
+            row.update(status="held", reason="Unknown NPC #3267 serial 13")
         save(view / "result.json", row)
         save(
             folder / "summary.json",
@@ -297,6 +301,20 @@ def check():
         run("run", profile, dest, valid=False)
         save(profile, job | {"classes": ["soul_ready"]})
         run("run", profile, root / "orbs")
+        blocked = root / "all-held"
+        for _ in range(2):
+            run("run", profile, blocked, valid=False)
+            holds = [
+                json.loads(line)
+                for line in (blocked / "held.jsonl").read_text().splitlines()
+            ]
+            assert [r["match"] for r in holds] == [10, 20, 30]
+            assert all("#3267 serial 13" in r["reason"] for r in holds)
+            assert not (blocked / "for-review").exists()
+        run("run", profile, root / "part-held")
+        partial = root / "part-held/for-review"
+        assert dataset.verify(partial)["proposals"] == 2
+        assert read(partial / "held.jsonl")["match"] == 10
         review = root / "orbs/for-review"
         assert dataset.verify(review)["proposals"] == 3
         assert not list((root / "orbs/work").glob("cameras-*"))

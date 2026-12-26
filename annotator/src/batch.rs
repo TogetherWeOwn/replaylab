@@ -628,6 +628,7 @@ pub fn execute(profile: &Path, dest: Option<&Path>, draw: bool) -> Result<PathBu
             archive::doctor(&root, &job.build)?.1 == source,
             "Game updated during capture"
         );
+        export.retain_empty_holds(out)?;
         export.finish(&source, keys.review.then_some(&keys.requested))?;
         dataset::verify(stage.path(), draw && !keys.review)?;
         fs::rename(stage.path(), &result)?;
