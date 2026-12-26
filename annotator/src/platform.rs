@@ -8,6 +8,9 @@ use std::{
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+#[path = "volumes.rs"]
+pub mod volumes;
+
 fn checked(root: &Path, rel: &str, expected: &str) -> Result<Vec<u8>> {
     let path = root.join(rel);
     ensure!(
@@ -48,11 +51,15 @@ pub fn archive(folder: &Path, output: &Path) -> Result<Manifest> {
     let tmp = tempfile::NamedTempFile::new_in(parent)?;
     let mut zip = ZipWriter::new(tmp);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let manifest = validate(folder, |name, bytes| {
-        zip.start_file(name, options)?;
-        zip.write_all(bytes)?;
-        Ok(())
-    })?;
+    let manifest = validate(
+        folder,
+        |name, bytes| {
+            zip.start_file(name, options)?;
+            zip.write_all(bytes)?;
+            Ok(())
+        },
+        |_, _, _| Ok(()),
+    )?;
     let tmp = zip.finish()?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(output)?;
@@ -60,10 +67,14 @@ pub fn archive(folder: &Path, output: &Path) -> Result<Manifest> {
 }
 
 pub fn inspect(folder: &Path) -> Result<Manifest> {
-    validate(folder, |_, _| Ok(()))
+    validate(folder, |_, _| Ok(()), |_, _, _| Ok(()))
 }
 
-fn validate(folder: &Path, mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Manifest> {
+fn validate(
+    folder: &Path,
+    mut emit: impl FnMut(&str, &[u8]) -> Result<()>,
+    mut pair: impl FnMut(&data::AuditRow, u64, usize) -> Result<()>,
+) -> Result<Manifest> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     let mut counts = [0; 3];
@@ -177,6 +188,11 @@ fn validate(folder: &Path, mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> R
         digest.update(serde_json::to_vec(&(&path, &row.image, &row.labels))?);
         emit(&path, &bytes)?;
         emit(&txt, &annotation)?;
+        pair(
+            &row,
+            bytes.len() as u64 + annotation.len() as u64,
+            boxes.len(),
+        )?;
         splits.insert(s.to_owned());
     }
     data::resolve_replays(&mut identities)?;

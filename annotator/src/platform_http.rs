@@ -21,6 +21,7 @@ impl std::error::Error for NotFound {}
 
 pub trait Transport {
     fn api(&self, path: &str, body: Option<Value>) -> Result<Value>;
+    fn wait_for_ingest(&self, attempt: u32) -> bool;
     fn put(
         &self,
         url: &str,
@@ -106,6 +107,17 @@ pub fn storage_headers(url: &str, headers: &Value) -> Result<HeaderMap> {
 }
 
 impl Transport for Http {
+    fn wait_for_ingest(&self, attempt: u32) -> bool {
+        if attempt >= 120 {
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(match attempt {
+            0..=4 => 5,
+            _ => 15,
+        }));
+        true
+    }
+
     fn api(&self, path: &str, body: Option<Value>) -> Result<Value> {
         let url = format!("https://api.ultralytics.com/v1/{path}");
         let req = match body {

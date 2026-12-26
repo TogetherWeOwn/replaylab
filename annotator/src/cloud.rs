@@ -1,7 +1,10 @@
 //! User-driven Platform operations. No connection or polling at application startup.
 use crate::{
     data, library,
-    platform::{self, Manifest},
+    platform::{
+        self, Manifest,
+        volumes::{self, Plan, Totals},
+    },
     platform_http::{NotFound, Transport, storage_headers},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -229,15 +232,138 @@ impl Session<'_> {
             data::hash(self.dataset_path().as_bytes())
         ))
     }
-    fn upload(&self) -> Result<Outcome> {
-        let f = self.form;
+    fn upload(&self, limit: u64) -> Result<Outcome> {
+        let binding = self.binding();
+        let existing = binding
+            .try_exists()?
+            .then(|| library::read(&binding))
+            .transpose()?;
         ensure!(
-            !self.binding().try_exists()?,
+            existing
+                .as_ref()
+                .is_none_or(|b| b.get("transfer").is_some()),
             "Already linked. Check the existing dataset or choose another slug"
         );
-        let tmp = tempfile::tempdir()?;
-        let zip = tmp.path().join("dataset.zip");
-        let m = platform::archive(&f.folder, &zip)?;
+        let f = self.form;
+        let plan = Plan::read(&f.folder, limit)?;
+        let m = &plan.manifest;
+        let checkpoints = plan.checkpoints();
+        let mut next = 0;
+        let mut awaiting = false;
+        if let Some(b) = &existing {
+            self.bound_id(b, m)?;
+            let t = &b["transfer"];
+            next = serde_json::from_value(t["next"].clone())?;
+            awaiting = serde_json::from_value(t["awaiting"].clone())?;
+            ensure!(
+                t["counts"] == json!(checkpoints) && next < checkpoints.len(),
+                "The local upload plan changed"
+            );
+        }
+        if checkpoints.len() > 1 {
+            let storage = self.api.api("storage", None)?;
+            let stats = &storage["usage"]["storage"];
+            let used = stats["current"]
+                .as_u64()
+                .context("Missing Platform storage usage")?;
+            let limit = stats["limit"]
+                .as_i64()
+                .context("Missing Platform storage limit")?;
+            let remaining = plan.remaining_bytes(next + usize::from(awaiting));
+            ensure!(
+                limit == -1 || (limit >= 0 && (limit as u64).saturating_sub(used) >= remaining),
+                "Insufficient Platform storage for the remaining {remaining} bytes"
+            );
+        }
+
+        let mut saved = match existing {
+            Some(b) => b,
+            None => {
+                let id = self.create_dataset(m)?;
+                let b = json!({"owner":f.owner, "dataset":f.dataset, "id":id, "fingerprint":m.fingerprint,
+                    "transfer":{"counts":checkpoints,"next":0,"awaiting":false}});
+                library::save(&binding, &b)?;
+                b
+            }
+        };
+        let id = self.bound_id(&saved, m)?;
+        let ingest = format!("{}/ingest", self.dataset_path());
+        while next < checkpoints.len() {
+            let mut verified = None;
+            if awaiting || next > 0 {
+                let last = if awaiting { next } else { next - 1 };
+                let mut attempt = 0;
+                loop {
+                    if let Some(stamp) = self.progress(m, &id, checkpoints[last])? {
+                        verified = Some(stamp);
+                        break;
+                    }
+                    ensure!(
+                        self.api.wait_for_ingest(attempt),
+                        "Part {} is still processing. Resume the same upload later",
+                        last + 1
+                    );
+                    attempt += 1;
+                }
+            }
+            if !awaiting {
+                let tmp = tempfile::tempdir()?;
+                let zip = tmp.path().join("dataset.zip");
+                eprintln!("Preparing archive {} of {}", next + 1, checkpoints.len());
+                plan.write(next, &zip)?;
+                let current = self.api.api(&self.dataset_path(), None)?;
+                self.verify_private(&current["dataset"], m, &id)?;
+                ensure!(
+                    verified.is_none_or(|stamp| current["dataset"]["updatedAt"] == stamp),
+                    "Remote revision changed while preparing this archive"
+                );
+                let mut body = send_file(self.api, &zip, &id)?;
+                if let Some(split) = plan.only_split(next) {
+                    body["targetSplit"] = json!(split);
+                }
+                saved["transfer"]["awaiting"] = json!(true);
+                crate::ledger::replace(&binding, &saved)?;
+                let job = self.api.api(&ingest, Some(body)).context(
+                    "Ingest response uncertain. Check the current import before resuming",
+                )?;
+                ensure!(
+                    matches!(
+                        job["status"].as_str(),
+                        Some("queued" | "processing" | "ready")
+                    ) && field(&job, "jobId").is_ok(),
+                    "Ingest not acknowledged"
+                );
+            }
+            next += 1;
+            awaiting = false;
+            if next == checkpoints.len() {
+                saved.as_object_mut().unwrap().remove("transfer");
+            } else {
+                saved["transfer"]["next"] = json!(next);
+                saved["transfer"]["awaiting"] = json!(false);
+            }
+            crate::ledger::replace(&binding, &saved)?;
+        }
+        self.check(m)
+    }
+    fn verify_private(&self, d: &Value, m: &Manifest, id: &str) -> Result<()> {
+        let f = self.form;
+        ensure!(
+            d["id"] == id
+                && d["owner"] == f.owner
+                && d["dataset"] == f.dataset
+                && d["visibility"] == "private"
+                && d["task"] == "detect"
+                && d["classNames"] == json!(m.classes)
+                && d["metadata"]["replaylabFingerprint"] == m.fingerprint
+                && d.get("format").is_none_or(|v| v == "yolo")
+                && d.get("name").is_none_or(|v| v == &f.dataset),
+            "Private detection dataset and evidence could not be verified"
+        );
+        Ok(())
+    }
+    fn create_dataset(&self, m: &Manifest) -> Result<String> {
+        let f = self.form;
         let created = self.api.api(
             "datasets",
             Some(json!({
@@ -253,22 +379,6 @@ impl Session<'_> {
         );
         // A compact 201 is only an identifier. Read back the workspace resource
         // before asking storage for any capability. Reject contradictory echoes.
-        let expected = json!({"id":id,"owner":f.owner,"dataset":f.dataset,
-            "task":"detect","visibility":"private","classNames":m.classes});
-        let verify = |d: &Value| -> Result<()> {
-            ensure!(
-                expected
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .all(|(k, v)| d[k] == *v)
-                    && d["metadata"]["replaylabFingerprint"] == m.fingerprint
-                    && d.get("format").is_none_or(|v| v == "yolo")
-                    && d.get("name").is_none_or(|v| v == &f.dataset),
-                "Private detection dataset and evidence could not be verified"
-            );
-            Ok(())
-        };
         if [
             "visibility",
             "task",
@@ -280,38 +390,24 @@ impl Session<'_> {
         .iter()
         .any(|k| created.get(*k).is_some())
         {
-            verify(&created)?;
+            self.verify_private(&created, m, id)?;
         }
         let current = self.api.api(&self.dataset_path(), None)?;
-        verify(&current["dataset"])?;
-        let body = send_file(self.api, &zip, id)?;
-        let ingest = self
-            .api
-            .api(&format!("{}/ingest", self.dataset_path()), Some(body))?;
-        ensure!(
-            matches!(
-                ingest["status"].as_str(),
-                Some("queued" | "processing" | "ready")
-            ) && field(&ingest, "jobId").is_ok(),
-            "Ingest not acknowledged"
-        );
-        library::save(
-            &self.binding(),
-            &json!({"owner":f.owner,"dataset":f.dataset,"id":id,"fingerprint":m.fingerprint}),
-        )?;
-        self.check(&m)
+        self.verify_private(&current["dataset"], m, id)?;
+        Ok(id.to_owned())
     }
-    fn remote(&self, m: &Manifest) -> Result<Option<Value>> {
+    fn bound_id(&self, binding: &Value, m: &Manifest) -> Result<String> {
         let f = self.form;
-        let binding = library::read(&self.binding())
-            .context("No local upload binding for this workspace and dataset")?;
-        let id = field(&binding, "id")?;
         ensure!(
             binding["owner"] == f.owner
                 && binding["dataset"] == f.dataset
                 && binding["fingerprint"] == m.fingerprint,
             "Local dataset or workspace changed"
         );
+        Ok(field(binding, "id")?.to_owned())
+    }
+    fn progress(&self, m: &Manifest, id: &str, expected: Totals) -> Result<Option<String>> {
+        let f = self.form;
         let response = self.api.api(&self.dataset_path(), None)?;
         let d = &response["dataset"];
         ensure!(
@@ -331,12 +427,12 @@ impl Session<'_> {
         ensure!(
             d["metadata"]["replaylabFingerprint"] == m.fingerprint
                 && d["classNames"] == json!(m.classes)
-                && d["imageCount"] == m.counts.iter().sum::<usize>()
-                && d["annotationCount"] == m.annotations
-                && splits["labeled"] == m.labeled
+                && d["imageCount"] == expected.counts.iter().sum::<usize>()
+                && d["annotationCount"] == expected.annotations
+                && splits["labeled"] == expected.labeled
                 && ["train", "val", "test"]
                     .iter()
-                    .zip(m.counts)
+                    .zip(expected.counts)
                     .all(|(s, n)| splits[*s] == n)
                 && splits.as_object().is_some_and(|o| o
                     .keys()
@@ -347,6 +443,19 @@ impl Session<'_> {
             .as_str()
             .filter(|s| !s.is_empty())
             .context("Missing dataset revision")?;
+        Ok(Some(stamp.to_owned()))
+    }
+    fn remote(&self, m: &Manifest) -> Result<Option<Value>> {
+        let binding = library::read(&self.binding())
+            .context("No local upload binding for this workspace and dataset")?;
+        let id = self.bound_id(&binding, m)?;
+        ensure!(
+            binding.get("transfer").is_none(),
+            "Finish the interrupted upload before continuing"
+        );
+        let Some(stamp) = self.progress(m, &id, Totals::from(m))? else {
+            return Ok(None);
+        };
         let revision = self.state.join(format!(
             "{}.revision",
             data::hash(self.dataset_path().as_bytes())
@@ -554,7 +663,7 @@ impl Session<'_> {
         fs2::FileExt::try_lock_exclusive(&lock).context("Another Platform operation is running")?;
         match action {
             Action::Prepare => self.prepare(),
-            Action::Upload => self.upload(),
+            Action::Upload => self.upload(volumes::PAYLOAD),
             Action::Check => self.check(&platform::inspect(&self.form.folder)?),
             Action::Estimate => self.train(None),
             Action::Start(q) => self.train(Some(q)),
