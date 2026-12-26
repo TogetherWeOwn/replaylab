@@ -777,6 +777,9 @@ mod tests {
             json!({"match_mode":1,"game_mode":1,"duration_s":600,"start_time":10,"match_id":12});
         let mut late = row.clone();
         late["start_time"] = json!(11);
+        late["match_id"] = json!(13);
+        assert!(candidates(std::slice::from_ref(&late), 1510, 2).is_empty());
+        assert_eq!(candidates(std::slice::from_ref(&late), 1511, 2), vec![13]);
         let mut invalid = row.clone();
         invalid["match_id"] = json!(0);
         assert_eq!(
