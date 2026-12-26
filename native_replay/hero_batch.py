@@ -25,14 +25,10 @@ from client_plan import (
 )
 from engine_host import require, sha
 from hero_plan import Sampling, chunks, header, rows, selected
-from hero_worker import installation, shots
+from hero_worker import installation, modes, shots
 from play import game_closed, publish, write_json
 
 HERE = Path(__file__).resolve().parent
-
-
-def modes(visibility):
-    return ("hidden", "visible") if visibility == "both" else (visibility,)
 
 
 def validate(result, mode, game, job):
@@ -115,7 +111,10 @@ def capture(root, game, demo, job):
     request = root / "request.json"
     write_json(request, job)
     results = {}
-    for mode in modes(job["visibility"]):
+    visibility = job["visibility"]
+    # A visible draw can leave a silhouette in the next hidden image.
+    passes = (visibility,) if len(job["events"]) == 1 else modes(visibility)
+    for mode in passes:
         args = [
             sys.executable,
             "-I",
@@ -126,13 +125,27 @@ def capture(root, game, demo, job):
             request,
             mode,
         ]
-        results[mode] = publish(
-            root / mode,
-            game,
-            args,
-            lambda folder, mode=mode: validate(folder, mode, game, job),
-            timeout=180 + len(job["events"]) * 30,
+        stage = root / ("worker-" + mode)
+
+        def verify(folder, task=mode):
+            expected = modes(task)
+            require(
+                {p.name for p in folder.iterdir()} == set(expected),
+                "Wrong worker outputs",
+            )
+            return {k: validate(folder / k, k, game, job) for k in expected}
+
+        results.update(
+            publish(
+                stage,
+                game,
+                args,
+                verify,
+                timeout=180 + len(job["events"]) * 30,
+            )
         )
+        for k in modes(mode):
+            (stage / k).rename(root / k)
     paired = measure_pair(root, results, job) if len(results) == 2 else None
     return results, paired
 
@@ -221,17 +234,21 @@ def render(out, game, demo, job):
                 if len(events) == 1:
                     commit(folder, root, job, reason=str(exc))
                 else:
-                    write_json(root / "split", {"digest": digest(job)})
+                    write_json(
+                        root / "split", {"digest": digest(job), "reason": str(exc)}
+                    )
                     (root / "split").rename(split)
             else:
                 commit(folder, root, job, results, paired)
         if folder.exists():
             yield folder, inspect(folder, job)
             return
+    failure = read_document(split)
     require(
-        len(events) > 1 and read_document(split) == {"digest": digest(job)},
+        len(events) > 1 and failure["digest"] == digest(job) and failure["reason"],
         "Changed split",
     )
+    print(folder.name, "retrying individually", failure["reason"], flush=True)
     for event in events:
         yield from render(out, game, demo, job | {"events": [event]})
 

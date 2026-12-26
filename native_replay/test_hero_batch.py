@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from client_plan import ViewRejected
 from hero_batch import compare_depth, render
-from hero_worker import shots
+from hero_worker import FollowProbe, shots
 from test_hero_plan import header, hero
 
 
@@ -20,6 +20,44 @@ def job():
 
 
 class CaptureTests(unittest.TestCase):
+    def test_isolated_pair_starts_hidden_and_rechecks_both_draws(self):
+        from types import SimpleNamespace
+
+        actor = next(shots(job()))
+        seen = []
+        p = SimpleNamespace(runtime=None)
+        probe = FollowProbe(actor, 8, None, "both", lambda: None)
+        states = [{"tick": 12}] * 4
+        depths = [b"a", b"a", b"b", b"b"]
+        with (
+            patch("hero_worker.read_depth", side_effect=depths),
+            patch("hero_worker.show"),
+        ):
+            for step in probe.steps():
+                probe.begin(p, step)
+                hidden = bool(probe.hidden)
+                probe.restore(p)
+                if probe.sampled(step):
+                    seen.append(hidden)
+                    probe.measure(p, step, states[len(seen) - 1], bytes([step]))
+        self.assertEqual(seen, [True, True, False, False])
+        self.assertEqual(
+            probe.captures,
+            {"hidden": (bytes([16]), b"a"), "visible": (bytes([32]), b"b")},
+        )
+
+    def test_isolated_pair_rejects_camera_drift_and_unstable_depth(self):
+        from types import SimpleNamespace
+
+        p = SimpleNamespace(runtime=None)
+        for last, depth in ((13, b"b"), (12, b"c")):
+            probe = FollowProbe(next(shots(job())), 8, None, "both", lambda: None)
+            with patch("hero_worker.read_depth", side_effect=[b"a", b"a", b"b", depth]):
+                for step in (16, 24, 32):
+                    probe.measure(p, step, {"tick": 12}, b"frame")
+                with self.assertRaises(ViewRejected):
+                    probe.measure(p, 40, {"tick": last}, b"frame")
+
     def test_one_worker_keeps_one_player(self):
         spec = job()
         self.assertEqual([x.hero_id for x in shots(spec)], [52, 52])

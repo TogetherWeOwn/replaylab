@@ -1,4 +1,4 @@
-"""One offline playback, one hero, one visibility setting. Frames are review inputs."""
+"""Follow one hero through a local replay. Only a frozen final view can change visibility."""
 
 import hashlib
 import shutil
@@ -88,28 +88,39 @@ def shots(job):
         )
 
 
-class FollowProbe:
-    """Hide the subject from the first draw. Verify a second draw at the same clock."""
+def modes(mode):
+    return ("hidden", "visible") if mode == "both" else (mode,)
 
-    def __init__(self, shot, lead, layout, hide, display):
+
+class FollowProbe:
+    """Start hidden for a pair. The replay clock stays fixed until both draws repeat."""
+
+    def __init__(self, shot, lead, layout, mode, display):
         self.subject = shot.hero
         self.lead = lead
-        self.hide = hide
+        self.modes = modes(mode)
         self.layout = layout
         self.check = display
         self.hidden = []
         self.primary = None
+        self.captures = {}
 
     def steps(self):
-        return range(self.lead + 17)
+        return range(self.lead + 16 * len(self.modes) + 1)
 
     def sampled(self, step):
-        return step in (self.lead + 8, self.lead + 16)
+        return (
+            self.lead < step <= self.lead + 16 * len(self.modes)
+            and (step - self.lead) % 8 == 0
+        )
+
+    def phase(self, step):
+        return self.modes[0 if step <= self.lead + 16 else 1]
 
     def begin(self, p, step):
         if step >= max(1, self.lead - 2):
             self.check()
-            if self.hide:
+            if self.phase(step) == "hidden":
                 self.hidden = [self.subject]
                 show(p, self.hidden, self.layout, False)
 
@@ -124,11 +135,15 @@ class FollowProbe:
         depth = read_depth(p.runtime)
         if self.primary is None:
             self.primary = state
-            self.depth = depth
+        require_view(
+            self.primary == state, "Camera or subject changed during the repeat"
+        )
+        mode = self.phase(step)
+        if mode not in self.captures:
+            self.captures[mode] = (rgba, depth)
         else:
             require_view(
-                self.primary == state and self.depth == depth,
-                "Camera, subject or depth changed during the repeat",
+                self.captures[mode][1] == depth, "Depth changed during the repeat"
             )
 
 
@@ -138,7 +153,12 @@ def worker(game, demo_path, job, mode):
         result.is_dir() and not any(result.iterdir()),
         "Missing empty worker destination",
     )
-    require(mode in ("visible", "hidden"), "Unknown hero visibility")
+    require(
+        mode in ("visible", "hidden", "both")
+        and mode in (job["visibility"], *modes(job["visibility"]))
+        and (mode != "both" or len(job["events"]) == 1),
+        "Unsupported visibility sequence",
+    )
     game_closed()
     endpoints = Endpoints(Path.cwd() / "offline-stop")
     endpoints.check()
@@ -155,7 +175,9 @@ def worker(game, demo_path, job, mode):
     width = job["width"]
     height = width * 9 // 16
     layout = measurement_layout(game)
-    records = []
+    records = {k: [] for k in modes(mode)}
+    for k in records:
+        (result / k).mkdir()
     held = None
     with (
         open_client(game, width, height) as rt,
@@ -169,23 +191,25 @@ def worker(game, demo_path, job, mode):
             require(
                 1 <= lead <= 128 and (held or lead == WARMUP), "Invalid follow clock"
             )
-            probe = FollowProbe(shot, lead, layout, mode == "hidden", display)
-            image, state, held = capture(world, shot, critical, endpoints, probe, held)
+            probe = FollowProbe(shot, lead, layout, mode, display)
+            _, state, held = capture(world, shot, critical, endpoints, probe, held)
             require(
                 not critical and probe.primary == state, "Failed to settle the replay"
             )
             name = str(shot.tick)
-            file = result / (name + ".png")
-            write_capture(file, width, height, image)
-            if job["visibility"] == "both":
-                (result / (name + ".z")).write_bytes(zlib.compress(probe.depth, 1))
-            records.append(
-                dict(
-                    frame=state,
-                    png=sha(file),
-                    depth=hashlib.sha256(probe.depth).hexdigest(),
+            for k, entries in records.items():
+                image, depth = probe.captures[k]
+                file = result / k / (name + ".png")
+                write_capture(file, width, height, image)
+                if job["visibility"] == "both":
+                    (result / k / (name + ".z")).write_bytes(zlib.compress(depth, 1))
+                entries.append(
+                    dict(
+                        frame=state,
+                        png=sha(file),
+                        depth=hashlib.sha256(depth).hexdigest(),
+                    )
                 )
-            )
         loaded = loaded_modules(game, rt.modules)
         endpoints.check()
     endpoints.check()
@@ -194,19 +218,20 @@ def worker(game, demo_path, job, mode):
         not critical and installation(game, job["header"]) == job["installation"],
         "Installation or renderer changed",
     )
-    write_json(
-        result / "capture.json",
-        dict(
-            mode=mode,
-            records=records,
-            modules=loaded,
-            endpoint_checks=endpoints.checks,
-            groups=world.groups,
-            warnings=dict(warnings),
-            missing=sorted(missing),
-            glow=False,
-        ),
-    )
+    for k, entries in records.items():
+        write_json(
+            result / k / "capture.json",
+            dict(
+                mode=k,
+                records=entries,
+                modules=loaded,
+                endpoint_checks=endpoints.checks,
+                groups=world.groups,
+                warnings=dict(warnings),
+                missing=sorted(missing),
+                glow=False,
+            ),
+        )
 
 
 def main():
