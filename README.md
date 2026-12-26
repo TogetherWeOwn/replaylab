@@ -37,7 +37,7 @@ For training images drawn by the installed replay client, start with a [local pr
 
 The [native still renderer](docs/native-replay.md) uses the local Source 2 world, mesh, material and graphics components. It operates on completed recordings with Deadlock closed. It does not use a game window, console commands or simulated input. Keep the optional window workflow below for older capture studies.
 
-Use Python 3.11 or newer for Windows x64, a supported Direct3D 11 adapter and a compatible engine profile. Start with one verified recording. Only the download option contacts the public replay service.
+Use Windows x64, a supported Direct3D 11 adapter and a compatible engine profile. Start with one verified recording. Only the download option contacts the public replay service.
 
     .\target\release\replaylab.exe doctor --engine
     .\target\release\replaylab.exe engine-batch D:\ReplayLabReview\first --download 1

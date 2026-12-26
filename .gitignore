@@ -9,6 +9,8 @@
 !/src/*.rs
 !/src/offline/
 !/src/offline/*.rs
+!/src/offline/scene/
+!/src/offline/scene/*.rs
 !/src/targets.txt
 !/src/target_order_v1.json
 !/src/bin/

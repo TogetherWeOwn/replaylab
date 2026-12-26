@@ -14,7 +14,7 @@ use std::process::Command;
 #[path = "engine_batch.rs"]
 pub(crate) mod batch;
 #[path = "engine_display.rs"]
-mod display;
+pub(crate) mod display;
 #[path = "engine_visibility.rs"]
 pub(crate) mod visibility;
 
@@ -449,29 +449,6 @@ fn request<'a>(
     })
 }
 
-const CHILD: &[(&str, &str)] = &[
-    (
-        "profile.json",
-        include_str!("../native_replay/profile.json"),
-    ),
-    (
-        "engine_host.py",
-        include_str!("../native_replay/engine_host.py"),
-    ),
-    ("actors.py", include_str!("../native_replay/actors.py")),
-    (
-        "environment.py",
-        include_str!("../native_replay/environment.py"),
-    ),
-    (
-        "perspective.py",
-        include_str!("../native_replay/perspective.py"),
-    ),
-    ("layers.py", include_str!("../native_replay/layers.py")),
-    ("scene.py", include_str!("../native_replay/scene.py")),
-    ("render.py", include_str!("../native_replay/render.py")),
-];
-
 pub(crate) fn profile_digest() -> String {
     use sha2::{Digest, Sha256};
     format!(
@@ -534,27 +511,13 @@ fn compatible(game: &Path) -> Result<Compatibility> {
 
 pub(crate) fn doctor(citadel: &Path, source: &install::Source) -> Result<()> {
     let check = compatible(citadel.parent().context("Game root")?)?;
-    const PROBE: &str = concat!(
-        "import struct,sys; print(sys.version.split()[0]); ",
-        "sys.exit(not (sys.version_info >= (3,11) and struct.calcsize('P')==8))"
-    );
-    let result = Command::new("python")
-        .args(["-I", "-B", "-c", PROBE])
-        .output();
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({"source":source,"native":check,
-        "components_match":check.changed.is_empty(),
-        "python":result.as_ref().ok().map(|r|String::from_utf8_lossy(&r.stdout).trim().to_owned()),
-        "python_compatible":result.as_ref().is_ok_and(|r|r.status.success()),
-        "scope":"File identity and Python only. Render one still to test the adapter and GPU."}))?
+        "components_match":check.changed.is_empty(),"scene_worker":"Rust",
+        "scope":"File identity only. Render one still to test the adapter and GPU."}))?
     );
-    check.check()?;
-    ensure!(
-        result.is_ok_and(|r| r.status.success()),
-        "Requires Python 3.11+ x64 on PATH"
-    );
-    Ok(())
+    check.check()
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -586,9 +549,6 @@ impl Mount {
 }
 
 fn prepare_child(work: &Path, game: &Path) -> Result<()> {
-    for (name, data) in CHILD {
-        fs::write(work.join(name), data)?;
-    }
     let result = Command::new(install::vrf()?)
         .arg("-i")
         .arg(game.join("citadel/maps/dl_midtown.vpk"))
@@ -633,26 +593,34 @@ fn segments(costs: impl IntoIterator<Item = usize>) -> Vec<Range<usize>> {
 }
 
 fn invoke(work: &Path, rows: &Range<usize>) -> Result<(tempfile::TempDir, Render)> {
+    let exe = std::env::current_exe()?;
+    render_segment(work, rows, |folder, span| {
+        Command::new(&exe)
+            .arg("scene-worker")
+            .arg(folder)
+            .arg(span.start.to_string())
+            .arg(span.end.to_string())
+            .current_dir(work)
+            .output()
+            .context("Start the offline scene renderer")
+    })
+}
+
+fn render_segment(
+    work: &Path,
+    rows: &Range<usize>,
+    mut render: impl FnMut(&std::ffi::OsStr, &Range<usize>) -> Result<std::process::Output>,
+) -> Result<(tempfile::TempDir, Render)> {
     let mut retried = false;
     let (dir, result) = loop {
         let target = tempfile::tempdir_in(work)?;
-        const BOOT: &str = concat!(
-            "import sys, pathlib; root=pathlib.Path.cwd(); sys.path.insert(0,str(root)); ",
-            "from render import main; main(root, sys.argv[1:])"
-        );
-        let result = Command::new("python")
-            .args(["-I", "-B", "-c", BOOT])
-            .arg(
-                target
-                    .path()
-                    .file_name()
-                    .context("Missing segment folder")?,
-            )
-            .arg(rows.start.to_string())
-            .arg(rows.end.to_string())
-            .current_dir(work)
-            .output()
-            .context("Start Python 3.11+ x64 for Source 2")?;
+        let result = render(
+            target
+                .path()
+                .file_name()
+                .context("Missing segment folder")?,
+            rows,
+        )?;
         if result.status.code() != Some(74) || retried {
             break (target, result);
         }
@@ -1093,7 +1061,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires Python 3.11+ on PATH"]
     fn only_gpu_readback_retries_once_and_discards_partial_output() -> Result<()> {
         for (error, expected, succeeds) in [(74, 2, true), (74, 2, false), (1, 1, false)] {
             let scratch = tempfile::tempdir()?;
@@ -1103,31 +1070,28 @@ mod tests {
                 "mounted":{"midtown":{"files":0,"bytes":0,"sha256":""},"additional":{"files":0,"bytes":0,"sha256":""}},
                 "requested_textures":0,"world_material_gaps":{},"world_unresolved":0,"unresolved":[],"profile":profile_digest()
             });
-            write(&root.join("complete.json"), &fixture)?;
-            fs::write(
-                root.join("render.py"),
-                format!(
-                    r#"
-def main(root, argv):
-    target, begin, end = argv
-    assert (begin, end) == ("8", "11")
-    seen = root / "folders"
-    with seen.open("a") as out:
-        print(target, file=out)
-    path = root / target / "result.json"
-    assert not path.exists()
-    if len(seen.read_text().splitlines()) == 1 or {fail}:
-        path.write_text("partial")
-        raise SystemExit({error})
-    path.write_bytes((root / "complete.json").read_bytes())
-"#,
-                    fail = usize::from(!succeeds)
-                ),
-            )?;
-            let result = invoke(root, &(8..11));
-            let folders = fs::read_to_string(root.join("folders"))?;
-            assert_eq!(folders.lines().count(), expected);
-            assert_eq!(folders.lines().collect::<BTreeSet<_>>().len(), expected);
+            use std::os::windows::process::ExitStatusExt;
+            let mut folders = BTreeSet::new();
+            let result = render_segment(root, &(8..11), |folder, range| {
+                assert_eq!(range, &(8..11));
+                assert!(folders.insert(folder.to_owned()));
+                let path = root.join(folder).join("result.json");
+                assert!(!path.exists());
+                let code = if folders.len() == 1 || !succeeds {
+                    fs::write(&path, "partial")?;
+                    error
+                } else {
+                    write(&path, &fixture)?;
+                    0
+                };
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(code),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            });
+            assert_eq!(folders.len(), expected);
+            assert_eq!(fs::read_dir(root)?.count(), usize::from(succeeds));
             assert_eq!(result.is_ok(), succeeds);
         }
         Ok(())

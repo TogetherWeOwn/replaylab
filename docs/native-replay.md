@@ -1,10 +1,10 @@
 # Render a recorded encounter with the installed engine
 
-Use `engine-batch` to prepare a small dataset review from completed matches. Use `engine-render` to make individual stills from a [verified plan for the installed version](offline-plan.md). The renderer starts an isolated Python process and loads the locally installed Source 2 rendering components. It never starts the game executable, opens a Steam replay, sends input or runs console commands. No game code or assets ship in this repository.
+Use `engine-batch` to prepare a small dataset review from completed matches. Use `engine-render` to make individual stills from a [verified plan for the installed version](offline-plan.md). The renderer starts an isolated Rust worker from the same executable and loads the locally installed Source 2 rendering components. It never starts the game executable, opens a Steam replay, sends input or runs console commands. No game code or assets ship in this repository.
 
 ## Requirements
 
-* Windows x64, Python 3.11 or later on PATH, and a Direct3D 11 adapter with 32-bit floating depth and stencil. The host prefers an NVIDIA adapter when the engine lists one. The installed library enumerates only adapters with a connected output. The selected adapter appears in `render.json`.
+* Windows x64 and a Direct3D 11 adapter with 32-bit floating depth and stencil. The host prefers an NVIDIA adapter when the engine lists one. The installed library enumerates only adapters with a connected output. The selected adapter appears in `render.json`.
 * An unmodified local Deadlock installation, the configured Source 2 Viewer extractor and a verified recording of the same build.
 * A recognized set of engine library fingerprints. The renderer was checked on clients 6954, 6956 and 6957. The current profile covers the same 12 installed library digests on all three clients. Asset changes can be handled without a new profile when the libraries are unchanged. A different binary layout stops the host. Do not copy a new file hash into a profile as a substitute for checking its interfaces and layouts.
 
@@ -17,7 +17,7 @@ $lab = 'D:\GameStudio\replaylab\target\release\replaylab.exe'
 $env:REPLAYLAB_HOME = 'D:\GameStudio\ReplayLabData'
 $batch = Join-Path $env:REPLAYLAB_HOME 'review-01'
 & $lab doctor --engine
-if ($LASTEXITCODE) { throw 'Check the Steam installation, component profile and Python' }
+if ($LASTEXITCODE) { throw 'Check the Steam installation and component profile' }
 & $lab engine-batch $batch --download 1 --max-lookups 12 --budget-gib 12
 if ($LASTEXITCODE) { throw 'Check the failed stage before retrying' }
 Get-Content "$batch\summary.json" -Raw
@@ -156,4 +156,4 @@ Some Midtown arches use a core black material that compares depth in the opposit
 
 This is an experimental replay renderer for stills. The camera, layer sequence and presentation belong to ReplayLab. The game's render device, world, skinned model materials and lighting shaders do the drawing. The full game client does considerably more. The host reconstructs the static map, selected actors, active standard breakables and recorded vaults. Other subclasses of breakables, temporary props, nearby players and gameplay effects can be missing. Dynamic illumination, fog, translucency and final grading can differ from actual play. Warnings about missing assets need review. The mask describes depth-writing pixels and may miss transparent or emissive effects. Keep visibly different frames out of the training set.
 
-The child includes only standard-library Python and a data profile. The profile stores module digests and fingerprints of the interface slots the host expects. Embedded code and profile are extracted to a private temporary directory on each run. Application callbacks and graphics calls are in the child process. The renderer does not attach to any running game.
+The child runs the same Rust binary with the embedded profile. It checks component digests and the interface slots before use. The Python comparison scripts above are optional development checks. Application callbacks and graphics calls are in the child process. The renderer does not attach to any running game.

@@ -64,7 +64,7 @@ pub(super) struct Host {
     pub adapter: OnceLock<(I, String)>,
 }
 
-fn instance() -> &'static Host {
+pub(super) fn instance() -> &'static Host {
     INSTANCE.get().unwrap_or_else(|| std::process::exit(35))
 }
 
@@ -250,7 +250,10 @@ impl Host {
         Ok(loaded)
     }
     pub fn checked(&self, key: &str, n: usize) -> Result<(P, P)> {
-        let obj = self.get(key)?;
+        self.checked_for(self.get(key)?, key, n)
+    }
+    pub fn checked_for(&self, obj: P, key: &str, n: usize) -> Result<(P, P)> {
+        ensure!(obj != 0, "Missing renderer object {key}");
         let (module, methods, expected) = self
             .profile
             .layouts

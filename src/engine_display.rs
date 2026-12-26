@@ -12,8 +12,8 @@ use std::{
     process::Command,
 };
 
-#[derive(Serialize)]
-pub(super) struct Receipt {
+#[derive(Serialize, serde::Deserialize)]
+pub(crate) struct Receipt {
     pub asset: String,
     pub asset_sha256: String,
     pub display_sha256: String,
@@ -38,7 +38,7 @@ struct Vignette {
     strength: f64,
 }
 
-pub(super) struct Display {
+pub(crate) struct Display {
     cuts: [f64; 255],
     linear: Vec<f64>,
     exposure: Vec<f64>,
@@ -260,6 +260,47 @@ impl Vignette {
 }
 
 impl Display {
+    pub(crate) fn restore(bytes: &[u8], pixels: usize) -> Result<Self> {
+        ensure!(
+            bytes.len() == (255 + 65536 + pixels) * 8,
+            "Missing presentation data"
+        );
+        let mut words = bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(f64::from_le_bytes);
+        let cuts = std::array::from_fn(|_| words.next().unwrap());
+        let linear: Vec<_> = words.by_ref().take(65536).collect();
+        let exposure: Vec<_> = words.collect();
+        ensure!(
+            cuts.is_sorted()
+                && cuts.iter().all(|v| !v.is_nan())
+                && linear.iter().all(|v| v.is_finite())
+                && exposure.iter().all(|&v| v.is_finite() && v >= 0.),
+            "Invalid presentation data"
+        );
+        Ok(Self {
+            cuts,
+            linear,
+            exposure,
+        })
+    }
+    pub(crate) fn pixels(&self) -> usize {
+        self.exposure.len()
+    }
+    pub(crate) fn rgb(&self, pixel: &[u8], i: usize) -> [u16; 3] {
+        std::array::from_fn(|c| {
+            let v = self.linear[u16::from_le_bytes([pixel[c * 2], pixel[c * 2 + 1]]) as usize];
+            if v < 0. {
+                256
+            } else {
+                self.cuts.partition_point(|t| *t <= v * self.exposure[i]) as u16
+            }
+        })
+    }
+
     fn new(tone: Tone, vignette: Option<Vignette>, w: u32, h: u32) -> Result<Self> {
         let cuts = tone.thresholds()?;
         let linear = (0..=u16::MAX).map(half).collect();
@@ -336,17 +377,12 @@ impl Display {
         );
         let mut image = image::RgbImage::new(w, h);
         let mut invalid = 0;
-        for ((rgb, pixel), gain) in image
-            .pixels_mut()
-            .zip(hdr.chunks_exact(8))
-            .zip(&self.exposure)
-        {
-            for (c, bits) in rgb.0.iter_mut().zip(pixel.chunks_exact(2)) {
-                let v = self.linear[u16::from_le_bytes([bits[0], bits[1]]) as usize];
-                if v < 0. {
-                    invalid += 1;
+        for (i, (rgb, pixel)) in image.pixels_mut().zip(hdr.as_chunks::<8>().0).enumerate() {
+            for (out, value) in rgb.0.iter_mut().zip(self.rgb(pixel, i)) {
+                if let Ok(v) = u8::try_from(value) {
+                    *out = v;
                 } else {
-                    *c = self.cuts.partition_point(|t| *t <= v * gain) as u8;
+                    invalid += 1;
                 }
             }
         }
