@@ -371,6 +371,7 @@ fn checkpoint(path: &Path, state: &mut Value, reason: &str) -> Result<()> {
 }
 // Production and synthetic runs share the scheduler, checkpoints and evidence checks.
 trait Runtime {
+    fn client(&self, home: &Path, build: &str) -> Result<u32>;
     fn time(&self) -> Result<u64>;
     fn wait(&mut self) -> Result<()>;
     fn discover(&mut self) -> Result<Reply<Vec<u32>>>;
@@ -387,6 +388,18 @@ fn cooldown(home: &Path) -> Result<u64> {
     }
 }
 impl Runtime for Offline {
+    fn client(&self, home: &Path, build: &str) -> Result<u32> {
+        let (_, source) = crate::archive::doctor(home, build)?;
+        let client: u32 = serde_json::from_value(source["client"].clone())?;
+        ensure!(
+            profiles()?
+                .iter()
+                .any(|&(b, v)| source["build"] == b && u64::from(client) == v),
+            "Unsupported renderer profile"
+        );
+        Ok(client)
+    }
+
     fn time(&self) -> Result<u64> {
         now()
     }
@@ -523,9 +536,8 @@ impl Collect {
         let mut done: Vec<u32> = serde_json::from_value(state["done"].clone())?;
         let mut attempted: Vec<u32> = serde_json::from_value(state["downloads"].clone())?;
         let mut pool: Vec<u32> = serde_json::from_value(state["discovered"].clone())?;
-        if ids.is_empty() && self.discover == 0 {
-            ids.extend(library.iter().map(|r| r.match_id));
-        }
+        let mut scan_local = ids.is_empty() && (self.discover == 0 || self.until_covered);
+        let mut incompatible = BTreeSet::new();
         let mut waves = 0;
         let mut pages: usize = if self.continuous {
             serde_json::from_value(state.get("pages").cloned().unwrap_or(json!(0)))?
@@ -658,12 +670,33 @@ impl Collect {
             if job.join("pause.request").try_exists()? {
                 break "paused";
             }
+            if scan_local && !library.is_empty() {
+                let client = rt.client(home, &build)?;
+                for replay in &library {
+                    if replay.client == client {
+                        if !pool.contains(&replay.match_id) {
+                            ids.push(replay.match_id);
+                        }
+                    } else {
+                        ensure!(
+                            state["pending"][replay.match_id.to_string()] != "capture",
+                            "Recording {} needs its original client {} to finish capture",
+                            replay.match_id,
+                            replay.client
+                        );
+                        incompatible.insert(replay.match_id);
+                    }
+                }
+                state["incompatible_local"] = json!(incompatible);
+            }
+            scan_local = false;
             let mut queue = ids
                 .iter()
                 .chain(&pool)
                 .copied()
                 .filter(|id| {
                     !done.contains(id)
+                        && !incompatible.contains(id)
                         && !skipped.contains(id)
                         && !held.contains(id)
                         && !waiting.contains(id)
@@ -798,6 +831,7 @@ impl Collect {
                             let start = pool.len();
                             for id in rows {
                                 if id > 0
+                                    && !incompatible.contains(&id)
                                     && !ids.contains(&id)
                                     && !pool.contains(&id)
                                     && !done.contains(&id)
@@ -972,6 +1006,10 @@ mod scheduler {
         approve: Option<PathBuf>,
     }
     impl Runtime for Fake {
+        fn client(&self, _: &Path, _: &str) -> Result<u32> {
+            Ok(6965)
+        }
+
         fn time(&self) -> Result<u64> {
             Ok(self.time)
         }
@@ -1088,6 +1126,70 @@ mod scheduler {
             until_covered: false,
             max_pages: 8,
         })
+    }
+
+    #[test]
+    fn existing_compatible_replays_count_before_discovery_or_disk_limits() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let mut c = job(home)?;
+        c.until_covered = true;
+        c.max_downloads = 0;
+        let mut fake = Fake {
+            pages: [Reply::Ready(vec![99, 41])].into(),
+            replies: [Reply::Ready(true), Reply::Ready(true), Reply::Ready(true)].into(),
+            ..Default::default()
+        };
+        for id in [99, 20] {
+            fake.fetch(home, "installed", id, 48)?;
+        }
+        let prior = home.join("library/99");
+        let demo = prior.join("99.dem");
+        let mut bytes = fs::read(&demo)?;
+        let n = bytes.windows(4).position(|w| w == b"6965").unwrap();
+        bytes[n + 3] = b'2';
+        fs::write(&demo, bytes)?;
+        let info = prior.join("verified.json");
+        let mut v = read(&info)?;
+        v["client"] = json!(6962);
+        v["sha256"] = json!(sha(&demo)?);
+        ledger::replace(&info, &v)?;
+        fake.requests.clear();
+        for _ in 0..2 {
+            let s = c.run_with(home, &mut fake)?;
+            assert_eq!(s["reason"], "complete");
+            assert_eq!(s["done"], json!([20]));
+            assert_eq!(s["incompatible_local"], json!([99]));
+            assert!(fake.requests.is_empty());
+        }
+        c.goals.instances = 2;
+        let s = c.run_with(home, &mut fake)?;
+        assert_eq!(s["reason"], "complete");
+        assert_eq!(s["done"], json!([20, 41]));
+        assert_eq!(fake.requests, [(0, 0), (5, 41)]);
+        assert_eq!(s["splits"], json!({"20":"train","41":"train"}));
+        let queue = c.output.join("collection.json");
+        let mut interrupted = read(&queue)?;
+        interrupted["pending"]["99"] = json!("capture");
+        ledger::replace(&queue, &interrupted)?;
+        assert!(
+            c.run_with(home, &mut fake)
+                .unwrap_err()
+                .to_string()
+                .contains("original client")
+        );
+        assert_eq!(read(&queue)?, interrupted);
+        assert_eq!(fake.requests, [(0, 0), (5, 41)]);
+
+        c.output = home.join("offline");
+        c.discover = 0;
+        c.until_covered = false;
+        let s = c.run_with(home, &mut fake)?;
+        assert_eq!(s["reason"], "complete");
+        assert_eq!(s["incompatible_local"], json!([99]));
+        assert_eq!(fake.requests, [(0, 0), (5, 41)]);
+        assert_eq!(sha(&demo)?, v["sha256"]);
+        Ok(())
     }
 
     #[test]
