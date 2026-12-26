@@ -234,30 +234,40 @@ pub fn expand(profile: &Path, job: &Path) -> Result<PathBuf> {
     let dir = data::dataset(job);
     let current = verify(&dir)?;
     let checkpoint = job.join("collection.json");
-    let mut keys = if checkpoint.try_exists()? {
-        reservations(&current, &read(&checkpoint)?)?
+    let state = if checkpoint.try_exists()? {
+        read(&checkpoint)?
     } else {
-        current.clone()
+        Value::Null
     };
+    let mut keys = reservations(&current, &state)?;
     append(&mut keys, selected.clone());
     if let Some(matches) = raw["matches"].as_array() {
         for line in fs::read_to_string(dir.join("audit.jsonl"))?.lines() {
             let row: Value = serde_json::from_str(line)?;
             if matches.contains(&row["match"]) {
-                let contains = |key: &str| {
-                    raw[key]
+                let contains = |profile: &Value, key: &str| {
+                    profile[key]
                         .as_array()
                         .is_some_and(|ids| ids.contains(&row["match"]))
                 };
-                let split = if contains("validation") {
-                    "val"
-                } else if contains("test") {
-                    "test"
-                } else {
-                    "train"
+                let saved = &state["splits"][row["match"].to_string()];
+                let explicit = |profile: &Value| -> Result<Option<&'static str>> {
+                    match (contains(profile, "validation"), contains(profile, "test")) {
+                        (true, true) => anyhow::bail!("Overlapping holdouts"),
+                        (true, false) => Ok(Some("val")),
+                        (false, true) => Ok(Some("test")),
+                        _ => Ok(None),
+                    }
                 };
+                let requested = explicit(&raw)?;
+                let original = explicit(&state["config"])?;
                 ensure!(
-                    row["split"] == split,
+                    original.is_none() || original == requested,
+                    "Expansion cannot move an existing match"
+                );
+                let split = requested.or_else(|| saved.as_str()).unwrap_or("train");
+                ensure!(
+                    row["split"] == split && (saved.is_null() || saved == split),
                     "Expansion cannot move an existing match"
                 );
             }
