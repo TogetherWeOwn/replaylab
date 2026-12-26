@@ -20,6 +20,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    Player(crate::player::Player),
+    Gui {
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        #[arg(long)]
+        dataset: Option<PathBuf>,
+    },
     Plan {
         profile: PathBuf,
     },
@@ -200,6 +207,8 @@ pub fn run(args: &[OsString]) -> Result<()> {
     let cli =
         Cli::parse_from(std::iter::once(OsString::from("studio")).chain(args.iter().cloned()));
     match cli.action {
+        Action::Player(request) => request.render()?,
+        Action::Gui { profile, dataset } => crate::desktop::open(profile, dataset)?,
         Action::Plan { profile } => {
             crate::batch::execute(&profile, None, false)?;
         }

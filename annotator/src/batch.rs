@@ -41,7 +41,7 @@ struct Job {
 pub struct Selection {
     pub measured: Vec<String>,
     pub review: bool,
-    requested: Vec<String>,
+    pub requested: Vec<String>,
     extras: Vec<String>,
 }
 
@@ -88,7 +88,7 @@ pub fn selection(names: &[String]) -> Result<Selection> {
     })
 }
 
-fn lock(dir: &Path) -> Result<fs::File> {
+pub(crate) fn lock(dir: &Path) -> Result<fs::File> {
     fs::create_dir_all(dir)?;
     let file = fs::OpenOptions::new()
         .create(true)
@@ -112,7 +112,7 @@ fn pin(file: &Path, value: &Value) -> Result<()> {
     }
 }
 
-fn run(cmd: &mut Command) -> Result<()> {
+pub(crate) fn run(cmd: &mut Command) -> Result<()> {
     let status = cmd.status()?;
     ensure!(
         status.success(),
