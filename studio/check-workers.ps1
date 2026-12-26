@@ -1,0 +1,88 @@
+param(
+    [string]$Package = (Split-Path -Parent $PSScriptRoot)
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$engine = (Get-Item -LiteralPath (Join-Path $Package 'replaylab.exe')).FullName
+$studio = (Get-Item -LiteralPath (Join-Path $Package 'replaylab-annotate.exe')).FullName
+$root = Join-Path ([IO.Path]::GetTempPath()) ('ReplayLab commands ' + [guid]::NewGuid().ToString('N'))
+
+function Test-ReplayLabCommand {
+    param([string]$Arguments, [string]$Expected, [int]$ExitCode = 1)
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $engine
+    $start.Arguments = $Arguments
+    $start.WorkingDirectory = $root
+    $start.EnvironmentVariables['REPLAYLAB_HOME'] = $root
+    $start.EnvironmentVariables['STEAM_ROOT'] = $root
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardError = $true
+    $start.RedirectStandardOutput = $true
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $child.StandardOutput.ReadToEndAsync()
+        $stderr = $child.StandardError.ReadToEndAsync()
+        if (!$child.WaitForExit(30000)) {
+            $child.Kill()
+            throw "Timed out checking $Arguments"
+        }
+        if ($child.ExitCode -ne $ExitCode -or !$stderr.Result.Contains($Expected) -or $stdout.Result.Trim()) {
+            throw "$Arguments returned $($child.ExitCode). Expected '$Expected'. $($stderr.Result) $($stdout.Result)"
+        }
+    } finally {
+        $child.Dispose()
+    }
+}
+
+$client = 'client-batch batch --plan plan --views 36 --no-spectator-glow'
+$event = 'event-batch index events --match-id 160831926 --start 1 --stop 50000 --limit 8'
+$orb = "$event --kind orb"
+$head = "$event --kind deadhead"
+$troopers = '--render-classes trooper_medic_sapphire,trooper_ranged_sapphire'
+$pair = '--render-classes soul_ready,deadhead'
+$catalog = '--render-class-file "all choices.json"'
+$emptyLibrary = 'Deadlock not installed in a registered Steam library'
+$missing = 'Event target is missing from render selection'
+$invalid = 'Unknown or repeated render class'
+
+$null = New-Item -ItemType Directory -Path $root
+try {
+    Test-ReplayLabCommand "$client $troopers" $emptyLibrary
+    Test-ReplayLabCommand "$head $pair" $emptyLibrary
+    Test-ReplayLabCommand "$orb $pair" $emptyLibrary
+    Test-ReplayLabCommand "$orb --before --render-classes soul_closed" $emptyLibrary
+    Test-ReplayLabCommand "$orb --subclass 494398941 --plan-only $pair" $emptyLibrary
+    Test-ReplayLabCommand "$orb --before $pair" $missing
+    Test-ReplayLabCommand "$orb --render-classes soul_closed" $missing
+    Test-ReplayLabCommand "$head --render-classes soul_ready" $missing
+    Test-ReplayLabCommand "$head --before $pair" 'Use --before and --subclass only for an orb capture'
+    Test-ReplayLabCommand "$client --render-classes hero_6,hero_6" $invalid
+    Test-ReplayLabCommand "$head --render-classes deadhead,unknown_actor" $invalid
+    Test-ReplayLabCommand 'client-batch batch --resume --render-classes hero_6' '--render-classes' 2
+    Test-ReplayLabCommand "client-batch batch --plan plan --views 36 $troopers" '--no-spectator-glow' 2
+
+    $all = & $studio studio states --preset everything | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $all.classes.Count -le 1 -or
+        $all.classes -notcontains 'deadhead' -or $all.classes -notcontains 'soul_closed') {
+        throw 'Cannot read the packaged catalog.'
+    }
+    $json = ConvertTo-Json -InputObject $all.classes -Compress
+    $file = Join-Path $root 'all choices.json'
+    [IO.File]::WriteAllText($file, $json, [Text.UTF8Encoding]::new($false))
+    Test-ReplayLabCommand "$client $catalog" $emptyLibrary
+    Test-ReplayLabCommand "$head $catalog" $emptyLibrary
+    Test-ReplayLabCommand "$orb --before $catalog" $emptyLibrary
+    Test-ReplayLabCommand "$client $catalog $troopers" '--render-class-file' 2
+    Test-ReplayLabCommand "$head $catalog $pair" '--render-class-file' 2
+    [IO.File]::WriteAllText($file, '[]')
+    Test-ReplayLabCommand "$client $catalog" 'Empty render selection'
+    Test-ReplayLabCommand "$head $catalog" 'Empty render selection'
+    if ((Test-Path -LiteralPath (Join-Path $root 'batch')) -or (Test-Path -LiteralPath (Join-Path $root 'events'))) {
+        throw 'A command created a capture folder.'
+    }
+    Write-Host "Both packaged commands passed. Checked inline classes, orb phases and all $($all.classes.Count) keys by file."
+} finally {
+    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+}

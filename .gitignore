@@ -61,6 +61,7 @@
 !/studio/*.py
 !/studio/*.pyw
 !/studio/*.cmd
+!/studio/check-workers.ps1
 !/studio/*.md
 !/studio/*.json
 
