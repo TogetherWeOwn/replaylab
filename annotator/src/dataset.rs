@@ -171,12 +171,18 @@ fn selected_states_require_the_same_drawn_slot_and_a_visible_mask_for_boxes() ->
     assert_eq!(project.frames[0].boxes[0].source, "suggested");
     assert!(!project.frames[0].confirmed);
     let target = tmp.path().join("released");
-    assert!(!data::Project::collect_wave(&root, &target)?);
+    assert_eq!(
+        data::Project::collect_wave(&root, &target)?,
+        data::Decision::Pending
+    );
     assert!(!target.exists());
     assert!(crate::platform::inspect(&root).is_err());
     project.frames[0].confirmed = true;
     project.save()?;
-    assert!(data::Project::collect_wave(&root, &target)?);
+    assert_eq!(
+        data::Project::collect_wave(&root, &target)?,
+        data::Decision::Confirmed
+    );
     assert_eq!(crate::ledger::keys(&target)?, names);
     assert_eq!(data::Project::open(&target)?.frames[0].boxes.len(), 1);
     Ok(())
