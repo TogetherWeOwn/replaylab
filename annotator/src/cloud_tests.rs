@@ -9,6 +9,7 @@ struct Fake {
     remote: RefCell<Value>,
     multipart: Cell<bool>,
     compact: Cell<bool>,
+    replaced_model: Cell<bool>,
     change: RefCell<Option<(&'static str, Value)>>,
     puts: Cell<usize>,
     uploaded: RefCell<Vec<u8>>,
@@ -81,7 +82,12 @@ impl Transport for Fake {
             }
             "datasets/lab/demo" => json!({"dataset":*self.remote.borrow()}),
             "models/lab/project/model" => {
-                json!({"model":{"id":"m1","task":"detect","owner":"lab","project":"project","model":"model"}})
+                let id = if self.replaced_model.get() {
+                    "m2"
+                } else {
+                    "m1"
+                };
+                json!({"model":{"id":id,"task":"detect","owner":"lab","project":"project","model":"model"}})
             }
             "training/start/estimate" => {
                 json!({"payer":"lab","gpuType":"rtx-4090","estimatedCost":{"pricePerHour":0.89},"billing":{"estimatedCostCents":self.cents.get()},"replacesResults":true})
@@ -353,7 +359,15 @@ fn retraining_revalidates_current_content_and_remote_identity() -> Result<()> {
 
 #[test]
 fn proposals_and_wrong_replay_claims_block_upload_and_reuse() -> Result<()> {
-    for mutate in ["manifest", "audit", "sidecar", "recording", "classes"] {
+    for mutate in [
+        "manifest",
+        "stripped",
+        "missing-depth",
+        "audit",
+        "sidecar",
+        "recording",
+        "classes",
+    ] {
         let f = Fixture::new()?;
         f.ready()?;
         let quote = f.quote()?;
@@ -364,6 +378,14 @@ fn proposals_and_wrong_replay_claims_block_upload_and_reuse() -> Result<()> {
             .map(serde_json::from_str)
             .collect::<serde_json::Result<Vec<Value>>>()?;
         match mutate {
+            "stripped" => library::save(&root.join("report.json"), &json!({"event_schema":2}))?,
+            "missing-depth" => {
+                rows[0].as_object_mut().unwrap().remove("objects");
+                rows[0]["boxes"] = json!([{"key":"walker","source":"depth","bbox":[14,14,18,18]}]);
+                rows[0]["evidence"] = json!({"kind":"measured","mask":"a".repeat(64)});
+                rows[0]["event_original"] =
+                    json!({"folder":root.join("for-review"),"measurement":{"pixels":16}});
+            }
             "manifest" => library::save(&root.join("events.json"), &json!([{"id":"a0"}]))?,
             "audit" => {
                 rows[0]["evidence"] =
@@ -390,6 +412,9 @@ fn proposals_and_wrong_replay_claims_block_upload_and_reuse() -> Result<()> {
         assert!(fresh.run(Action::Upload).is_err(), "{mutate}");
         assert_eq!(f.api.count("datasets"), 1);
         assert_eq!(f.api.count("upload/signed-url"), 1);
+        assert_eq!(f.api.puts.get(), 1);
+        assert_eq!(f.api.count("upload/complete"), 1);
+        assert_eq!(f.api.count("datasets/lab/demo/ingest"), 1);
         assert_eq!(f.api.count("training/start"), 0);
     }
     Ok(())
@@ -442,5 +467,27 @@ fn private_detection_evidence_precedes_every_transfer() -> Result<()> {
     f.api.compact.set(true);
     f.run(Action::Upload)?;
     assert_eq!(f.api.puts.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn approval_rechecks_the_model_and_fails_closed_on_transport_errors() -> Result<()> {
+    let f = Fixture::new()?;
+    f.ready()?;
+    let q = f.quote()?;
+    f.api.replaced_model.set(true);
+    assert!(f.run(Action::Start(q)).is_err());
+    f.api.replaced_model.set(false);
+    for failure in [
+        "datasets/lab/demo",
+        "models/lab/project/model",
+        "training/start/estimate",
+    ] {
+        let q = f.quote()?;
+        f.api.fail.set(failure);
+        assert!(f.run(Action::Start(q)).is_err(), "{failure}");
+        f.api.fail.set("");
+    }
+    assert_eq!(f.api.count("training/start"), 0);
     Ok(())
 }
