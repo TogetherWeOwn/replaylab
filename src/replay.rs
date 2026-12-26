@@ -6,6 +6,8 @@ pub(crate) mod breakables;
 pub(crate) mod combat;
 #[path = "event_evidence.rs"]
 pub(crate) mod evidence;
+#[path = "hero_tracks.rs"]
+pub(crate) mod hero_tracks;
 #[path = "motion.rs"]
 pub(crate) mod motion;
 #[path = "play.rs"]

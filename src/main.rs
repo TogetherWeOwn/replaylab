@@ -67,6 +67,18 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Trace active heroes and recorded aim from a verified local match.
+    HeroTrack {
+        match_id: u32,
+        /// New JSON Lines file. Includes match boundaries and the recording digest.
+        out: PathBuf,
+        /// Sample every N replay ticks. One includes every eligible tick.
+        #[arg(long, default_value_t = std::num::NonZeroU32::MIN)]
+        stride: std::num::NonZeroU32,
+        /// First tick in each stride, from zero to stride minus one.
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+    },
     /// Plan verified recordings, render HUD-free encounters and prepare an empty review.
     EngineBatch(engine::batch::Batch),
     /// Capture verified public recordings in the installed replay client for visual review.
@@ -738,6 +750,14 @@ fn main() -> Result<()> {
             budget_gib,
             prepared,
         } => fetch::import_replay(&dir, &file, budget_gib, prepared)?,
+        Action::HeroTrack {
+            match_id,
+            out,
+            stride,
+            offset,
+        } => {
+            replay::hero_tracks::write(&dir, match_id, &out, stride, offset)?;
+        }
         Action::Index {
             input,
             out,
