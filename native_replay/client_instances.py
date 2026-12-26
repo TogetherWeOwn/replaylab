@@ -49,6 +49,10 @@ def actor_kind(name, label, slot=None, serial=None):
     require(player == (label == b"player"), "Changed player class")
     if player:
         return "CCitadelPlayerPawn"
+    skull = name in ("CNecro_HauntingSkullEntity@@", "C_Necro_HauntingSkullEntity@@")
+    require(skull == (label == b"npc_necro_hauntingskull"), "Changed Deadhead class")
+    if skull:
+        return "CNecro_HauntingSkullEntity"
     if name in SUMMONS:
         require(label == SUMMONS[name], "Changed summon label for " + name)
         return name[:-2]
@@ -65,6 +69,14 @@ def actor_kind(name, label, slot=None, serial=None):
             f"Unrecognized NPC class #{slot} serial {serial} class={ascii(name)[:72]} label={ascii(label)[:84]}",
         )
     return None
+
+
+def included(actor, selection):
+    if actor.hero is not None:
+        return f"hero_{actor.hero}" in selection["classes"]
+    if actor.kind == "CNecro_HauntingSkullEntity":
+        return "deadhead" in selection["classes"]
+    return actor.team in selection["units"].get(str(actor.token), ())
 
 
 def rear_camp(kind, token, team, model, pos, camera):
@@ -86,7 +98,7 @@ def rear_camp(kind, token, team, model, pos, camera):
     return forward * math.cos(pitch) - dz * math.sin(pitch) < -2048
 
 
-def cast(p, public_camera=None):
+def cast(p, public_camera=None, *, settled=True):
     members = current_members(p)
     result = []
     for i in range(members.bit_length()):
@@ -106,11 +118,13 @@ def cast(p, public_camera=None):
         pos = struct.unpack("<fff", C.string_at(node + 0xC8, 12))
         require(all(math.isfinite(x) for x in pos), "Invalid actor position")
         enabled = bool(B.from_address(rc + 0x58).value)
+        if not settled and not B.from_address(rc + 0xA8).value:
+            enabled = False
         suppressed = bool(integer(obj + 0x528) & 0x20)
         team = C.c_ubyte.from_address(obj + 0x3EF).value
         token = None if player else C.c_uint32.from_address(obj + 0x388).value
         model = None
-        if enabled or not suppressed:
+        if settled and (enabled or not suppressed):
             require_view(
                 enabled
                 or (
@@ -173,7 +187,7 @@ def render_component(p, member, layout, enabled):
         and ptr(rc + 8) == obj
         and B.from_address(rc + 0x58).value == enabled
         and B.from_address(rc + 0xA8).value,
-        "Render component changed",
+        f"Render component changed for actor {member.entity}",
     )
     children = integer(rc + 0x38)
     require(

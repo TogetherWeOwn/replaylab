@@ -57,6 +57,15 @@ pub(super) struct Options {
     )]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     extra_targets: Vec<String>,
+    /// Only draw actors in these resolved Studio classes, including on depth passes.
+    #[arg(
+        long,
+        requires = "no_spectator_glow",
+        conflicts_with = "resume",
+        value_delimiter = ','
+    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    render_classes: Vec<String>,
 }
 
 impl ClientBatch {
@@ -87,6 +96,7 @@ struct Rejection {
 struct Worker {
     scripts: tempfile::TempDir,
     game: PathBuf,
+    selection: Option<PathBuf>,
 }
 
 enum CaptureMode {
@@ -95,7 +105,7 @@ enum CaptureMode {
 }
 
 impl CaptureMode {
-    fn open(out: &Path, game: &Path) -> Result<Self> {
+    fn open(out: &Path, game: &Path, home: &Path, classes: &[String]) -> Result<Self> {
         for marker in ["summary.json", "review-template.json"] {
             let path = out.join(marker);
             ensure!(!path.is_symlink(), "Unexpected link in the batch");
@@ -103,8 +113,42 @@ impl CaptureMode {
                 return Ok(Self::Finished);
             }
         }
-        Ok(Self::Open(Worker::new(game)?))
+        Ok(Self::Open(Worker::new(game, home, classes)?))
     }
+}
+
+fn check_render_keys(keys: &[String]) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut known: BTreeSet<String> = serde_json::from_str(include_str!("../studio/classes.json"))?;
+    let catalog: Vec<Value> = serde_json::from_str(include_str!("../studio/catalog.json"))?;
+    for row in catalog {
+        known.insert(
+            row["key"]
+                .as_str()
+                .context("Missing entity key")?
+                .to_owned(),
+        );
+    }
+    ensure!(
+        keys.iter().all(|k| known.remove(k)),
+        "Unknown or repeated render class"
+    );
+    Ok(())
+}
+
+fn check_render_selection(proof: &Value, keys: &[String]) -> Result<()> {
+    ensure!(
+        if keys.is_empty() {
+            proof.get("selection").is_none()
+        } else {
+            proof["selection"]["classes"] == json!(keys)
+                && proof["selection"]["excluded"].is_array()
+        },
+        "Frame belongs to a different render selection"
+    );
+    Ok(())
 }
 
 macro_rules! scripts {
@@ -223,14 +267,23 @@ impl HeroArgs {
 }
 
 impl Worker {
-    fn new(game: &Path) -> Result<Self> {
+    fn new(game: &Path, home: &Path, classes: &[String]) -> Result<Self> {
         let scripts = tempfile::tempdir()?;
         for (name, data) in FILES {
             fs::write(scripts.path().join(name), data)?;
         }
+        let selection = if classes.is_empty() {
+            None
+        } else {
+            let file = scripts.path().join("render-set.json");
+            let units = crate::npc::Catalog::current(home)?.render_units(classes);
+            crate::write(&file, &json!({"classes": classes, "units": units}))?;
+            Some(file)
+        };
         Ok(Self {
             scripts,
             game: game.to_owned(),
+            selection,
         })
     }
 
@@ -259,6 +312,9 @@ impl Worker {
             .stdin(Stdio::null());
         if no_glow {
             cmd.arg("--no-spectator-glow");
+        }
+        if let Some(path) = &self.selection {
+            cmd.arg("--render-set").arg(path);
         }
         if !also.is_empty() {
             cmd.arg("--also").args(also.iter().map(u32::to_string));
@@ -346,6 +402,16 @@ impl Rejection {
 
 impl Options {
     fn validate(&self, plans: usize) -> Result<()> {
+        check_render_keys(&self.render_classes)?;
+        ensure!(
+            self.render_classes.is_empty()
+                || self.no_spectator_glow
+                    && self
+                        .extra_targets
+                        .iter()
+                        .all(|k| self.render_classes.contains(k)),
+            "Render selection needs measured display controls and all requested objectives"
+        );
         ensure!(
             !self.share_scene || self.no_spectator_glow,
             "Shared scenes require measured cameras without glow"
@@ -446,7 +512,7 @@ impl Options {
         );
         let game = citadel.parent().context("Game root")?;
         super::check_client_output(out, game)?;
-        let mode = CaptureMode::open(out, game)?;
+        let mode = CaptureMode::open(out, game, home, &self.render_classes)?;
         ensure!(
             self.extra_targets.is_empty()
                 || (input.source.client == 6965 && input.source.build == 27678042),
@@ -482,7 +548,7 @@ impl Options {
             }
             for (index, camera) in views {
                 let result = camera
-                    .process(&mut reviews, &job, &mode, index, self.no_spectator_glow)
+                    .process(&mut reviews, &job, &mode, index, self)
                     .with_context(|| {
                         format!(
                             "Match {mid}, study view {index}. Resolve the error and use --resume"
@@ -565,8 +631,9 @@ impl Camera {
         job: &Planned,
         mode: &CaptureMode,
         index: u32,
-        no_glow: bool,
+        options: &Options,
     ) -> Result<Value> {
+        let no_glow = options.no_spectator_glow;
         let mid = job.demo.match_id();
         let name = format!("view-{index:06}");
         let dir = job.root.join(&name);
@@ -607,6 +674,7 @@ impl Camera {
             let frame: Value = serde_json::from_slice(&original)?;
             let visibility = fs::read(capture.join("visibility.json"))?;
             let proof: Value = serde_json::from_slice(&visibility)?;
+            check_render_selection(&proof, &options.render_classes)?;
             let proof_digest = format!("{:x}", Sha256::digest(&visibility));
             ensure!(
                 frame["visibility_sha256"] == proof_digest,
@@ -684,6 +752,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selection_is_part_of_capture_identity() -> Result<()> {
+        let keys = vec![
+            "trooper_medic_sapphire".to_owned(),
+            "trooper_ranged_sapphire".to_owned(),
+        ];
+        let mut options = Options {
+            render_classes: keys.clone(),
+            ..Default::default()
+        };
+        assert!(options.validate(1).is_err());
+        options.no_spectator_glow = true;
+        serde_json::from_value::<Options>(json!(options))?.validate(1)?;
+        let proof = json!({"selection":{"classes":keys,"excluded":[95]}});
+        check_render_selection(&proof, &keys)?;
+        assert!(check_render_selection(&proof, &[]).is_err());
+        assert!(check_render_selection(&json!({}), &keys).is_err());
+        options.render_classes.push("hero_6".into());
+        options.validate(1)?;
+        assert!(check_render_selection(&proof, &options.render_classes).is_err());
+        options.render_classes.push("hero_6".into());
+        assert!(options.validate(1).is_err());
+        options.render_classes = vec!["not_a_class".into()];
+        assert!(options.validate(1).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn share_only_new_views_with_both_clocks_matching() -> Result<()> {
         let dir = tempfile::tempdir()?;
         fs::create_dir(dir.path().join("view-000003"))?;
@@ -745,7 +840,7 @@ mod tests {
                 queue_hash: String::new(),
             };
             fs::create_dir_all(&job.plan)?;
-            let mode = CaptureMode::open(out, &game)?;
+            let mode = CaptureMode::open(out, &game, home.path(), &[])?;
             let source = install::Source {
                 build: 1,
                 client: 6959,
@@ -753,7 +848,7 @@ mod tests {
                 hashes: BTreeMap::new(),
             };
             let mut reviews = BatchReview::new(home.path(), &source, &[]);
-            let mut run = || camera.process(&mut reviews, &job, &mode, 2, false);
+            let mut run = || camera.process(&mut reviews, &job, &mode, 2, &Options::default());
             let dir = job.root.join("view-000002");
             let err = run().unwrap_err();
             assert!(!dir.exists(), "{marker}: {err:#}");
@@ -881,6 +976,15 @@ mod tests {
 
 #[derive(Args)]
 pub(crate) struct EventBatch {
+    /// Sample the intact soul shell before it can be shot.
+    #[arg(long)]
+    before: bool,
+    /// Limit an orb capture to one launch subclass.
+    #[arg(long)]
+    subclass: Option<u32>,
+    /// Draw only these resolved Studio classes.
+    #[arg(long, value_delimiter = ',')]
+    render_classes: Vec<String>,
     #[arg(long)]
     plan_only: bool,
     index: PathBuf,
@@ -900,6 +1004,19 @@ pub(crate) struct EventBatch {
 impl EventBatch {
     pub(crate) fn run(self, home: &Path) -> Result<()> {
         use crate::plan::events::{self, Kind};
+        use crate::transient::Target;
+        let expected = match (self.kind, self.before, self.subclass) {
+            (Kind::Orb, true, _) => Target::OrbClosed,
+            (Kind::Orb, false, _) => Target::OrbWindow,
+            (Kind::Deadhead, false, None) => Target::Deadhead,
+            _ => bail!("Use --before and --subclass only for an orb capture"),
+        };
+        check_render_keys(&self.render_classes)?;
+        ensure!(
+            self.render_classes.is_empty()
+                || self.render_classes.iter().any(|k| k == expected.key()),
+            "Event target is missing from render selection"
+        );
         ensure!(
             self.kind != Kind::Pickup && self.start < self.stop,
             "Expected an orb or Deadhead interval"
@@ -918,10 +1035,10 @@ impl EventBatch {
             kind: self.kind,
             isolated: true,
             limit: self.limit,
-            before: false,
+            before: self.before,
             paired: false,
             from_study: false,
-            subclass: None,
+            subclass: self.subclass,
             state: None,
             tick: None,
             actor: None,
@@ -936,6 +1053,9 @@ impl EventBatch {
         plan["status"] = json!("studio_event_review");
         plan["interval"] = json!([self.start, self.stop]);
         plan["producer_sha256"] = json!(sha(&std::env::current_exe()?)?);
+        if !self.render_classes.is_empty() {
+            plan["render_classes"] = json!(self.render_classes);
+        }
         fs::create_dir_all(&self.out)?;
         let file = self.out.join("event-plan.json");
         persist(&file, &plan)?;
@@ -943,7 +1063,10 @@ impl EventBatch {
             return Ok(());
         }
         let queue = sha(&file)?;
-        let mode = CaptureMode::open(&self.out, game)?;
+        let mode = CaptureMode::open(&self.out, game, home, &self.render_classes)?;
+        let skull_units = (self.kind == Kind::Deadhead)
+            .then(|| crate::npc::Catalog::current(home))
+            .transpose()?;
         let mut results = Vec::new();
         for (i, row) in plan["rows"]
             .as_array()
@@ -984,14 +1107,16 @@ impl EventBatch {
             } else {
                 let frame: Value = read(&capture.join("frame.json"))?;
                 let proof: Value = read(&capture.join("visibility.json"))?;
+                check_render_selection(&proof, &self.render_classes)?;
                 let image = sha(&capture.join("frame.png"))?;
                 let data = &frame["source"];
                 let target: crate::transient::Target =
                     serde_json::from_value(row["identity"].clone())?;
+                ensure!(target == expected, "Captured the wrong event state");
                 let runtime = &frame["frame"]["subjects"][1];
                 let expected_class = match target {
-                    crate::transient::Target::OrbWindow => ["CItemXP@@", "C_ItemXP@@"],
-                    crate::transient::Target::Deadhead => [
+                    Target::OrbWindow | Target::OrbClosed => ["CItemXP@@", "C_ItemXP@@"],
+                    Target::Deadhead => [
                         "CNecro_HauntingSkullEntity@@",
                         "C_Necro_HauntingSkullEntity@@",
                     ],
@@ -1043,6 +1168,19 @@ impl EventBatch {
                 item["receipt"] = json!({"requested":row,"runtime":frame["frame"]["subjects"][1],"png_hash":image,"match_id":self.match_id,"demo_sha256":digest,
                     "reported_demo_tick":camera.tick,"reported_engine_tick":camera.engine,"dimensions":[1280,720],"view":"clean",
                     "evidence":crate::transient::Evidence::Proposal{queue:queue.clone(),capture:sha(&capture.join("frame.json"))?}});
+                if let Some(units) = &skull_units {
+                    let proof = serde_json::from_value(proof)?;
+                    if let Some(measured) =
+                        crate::event_mask::deadhead(&capture, &frame, &proof, row, units)?
+                    {
+                        item["receipt"]["measurement"] = measured;
+                    } else {
+                        item["status"] = json!("held");
+                        item["reason"] =
+                            json!("No isolated, measurable Deadhead body at this tick");
+                        item.as_object_mut().unwrap().remove("receipt");
+                    }
+                }
             }
             persist(&result, &item)?;
             results.push(item);

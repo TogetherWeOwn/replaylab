@@ -79,9 +79,11 @@ def actor(p, subject, ready=True):
     require(all(math.isfinite(v) for v in xyz), "Invalid scene coordinates")
     if transient:
         runtime = class_id(p.runtime.modules, obj)
-        expected = {"orb_window": "CItemXP", "deadhead": "CNecro_HauntingSkullEntity"}[
-            subject.identity
-        ]
+        expected = {
+            "orb_window": "CItemXP",
+            "orb_closed": "CItemXP",
+            "deadhead": "CNecro_HauntingSkullEntity",
+        }[subject.identity]
         observed = "unresolved" if " 0x" in runtime else runtime
         require_view(
             runtime in (expected + "@@", "C_" + expected[1:] + "@@"),

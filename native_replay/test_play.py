@@ -269,7 +269,7 @@ class PlaybackTests(unittest.TestCase):
         plan = self.options.plan
         (plan / "motion.json").unlink()
         (plan / "views.json").unlink()
-        for kind in ("orb_window", "deadhead"):
+        for kind in ("orb_window", "orb_closed", "deadhead"):
             row = {
                 "tick": 12,
                 "engine": 112,

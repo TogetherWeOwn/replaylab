@@ -25,6 +25,45 @@ pub(crate) struct Actor {
     pub drawable: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rendered {
+    pub classes: Vec<String>,
+    pub excluded: Vec<u16>,
+}
+
+impl Rendered {
+    pub fn check(&self, actors: &[Actor], units: &crate::npc::Catalog) -> Result<()> {
+        let allowed = units.render_units(&self.classes);
+        let classes: BTreeSet<_> = self.classes.iter().map(String::as_str).collect();
+        ensure!(
+            !classes.is_empty() && classes.len() == self.classes.len(),
+            "Invalid render selection"
+        );
+        let omitted = actors
+            .iter()
+            .filter(|a| a.drawable)
+            .filter(|a| {
+                let included = if let Some(hero) = a.hero {
+                    classes.contains(format!("hero_{hero}").as_str())
+                } else if a.kind == "CNecro_HauntingSkullEntity" {
+                    classes.contains("deadhead")
+                } else {
+                    a.token
+                        .and_then(|k| allowed.get(&k))
+                        .is_some_and(|teams| teams.contains(&a.team))
+                };
+                !included
+            })
+            .map(|a| a.entity);
+        ensure!(
+            omitted.eq(self.excluded.iter().copied()),
+            "Recorded omissions differ from the selected classes"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ColorPatch {
@@ -51,6 +90,8 @@ struct Display {
 pub(crate) struct Proof {
     pub schema: u32,
     pub actors: Vec<Actor>,
+    #[serde(default, deserialize_with = "present")]
+    pub selection: Option<Rendered>,
     pub passes: Vec<Pass>,
     #[serde(default, deserialize_with = "present")]
     pub color_patches: Option<Vec<ColorPatch>>,
@@ -61,7 +102,7 @@ pub(crate) struct Proof {
 }
 
 impl Proof {
-    fn check_color_patches(&self, width: u32, height: u32) -> Result<()> {
+    pub(crate) fn check_color_patches(&self, width: u32, height: u32) -> Result<()> {
         ensure!(
             match &self.glass {
                 Some(clips) => matches!(self.schema, 6..=9) && !clips.is_empty(),
@@ -433,6 +474,13 @@ impl Receipt {
                         a.hero.is_some_and(|id| id > 0)
                             && a.token.is_none()
                             && matches!(a.team, 2 | 3)
+                    } else if a.kind == "CNecro_HauntingSkullEntity" {
+                        a.hero.is_none()
+                            && a.token == Some(0)
+                            && matches!(a.team, 2 | 3)
+                            && a.model
+                                .as_deref()
+                                .is_none_or(|m| m == "models/particle/blend/necro_skull.vmdl")
                     } else {
                         a.kind.starts_with("CNPC_") && a.hero.is_none() && a.token.is_some()
                     },

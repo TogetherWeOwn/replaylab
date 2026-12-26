@@ -474,7 +474,7 @@ def capture(
                     invoke(rend, 37, B) and not shown(hwnd),
                     "Hidden frame request failed",
                 )
-            if probes:
+            if probes and draw:
                 probes.begin(p, step)
             if step >= 3 or continuing:
                 pre_output(offset + step)

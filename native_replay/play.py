@@ -241,6 +241,9 @@ def capture_worker(options, practice=None):
                         check_display,
                         public_camera=view.pose if public else None,
                         practice=practice is not None,
+                        selection=read_document(options.render_set)
+                        if getattr(options, "render_set", None)
+                        else None,
                     )
                 start = endpoints.checks
                 pixels, frame, held = capture(
@@ -398,6 +401,14 @@ def verify_result(output, options, practice=None, requested=None):
         from client_probes import verify_probe
 
         proof = verify_probe(output, receipt, no_glow=options.no_spectator_glow)
+        if getattr(options, "render_set", None):
+            require(
+                proof["selection"]["classes"]
+                == read_document(options.render_set)["classes"],
+                "Capture selection changed",
+            )
+        else:
+            require("selection" not in proof, "Unexpected capture selection")
         receipt["color_patches"] = proof["color_patches"]
         expected.update(f"glass-{row['entity']}.rgba" for row in proof.get("glass", []))
         expected.update({"visibility.json", "depth"})
@@ -488,6 +499,11 @@ def run(options):
         args.append("--no-spectator-glow")
     if options.rewrite:
         args += ["--rewrite", options.rewrite]
+    if getattr(options, "render_set", None):
+        require(
+            options.no_spectator_glow, "Selection requires measured display controls"
+        )
+        args += ["--render-set", options.render_set]
     indices = camera_indices(options)
     if len(indices) > 1:
         args += ["--also", *map(str, indices[1:])]
@@ -577,13 +593,14 @@ def main():
         help="Disable replay player and trooper highlights for a measured original recording on a verified build",
     )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--render-set", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
     require(
         os.name == "nt" and sys.version_info >= (3, 11),
         "Windows x64 and Python 3.11+ required",
     )
     require(not options.output.is_symlink(), "Output cannot be a symbolic link")
-    for key in ("game", "demo", "plan", "output", "rewrite"):
+    for key in ("game", "demo", "plan", "output", "rewrite", "render_set"):
         path = getattr(options, key)
         if path is not None:
             setattr(options, key, path.resolve())

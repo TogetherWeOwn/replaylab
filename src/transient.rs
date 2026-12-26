@@ -5,6 +5,7 @@ use serde_json::Value;
 #[serde(rename_all = "snake_case")]
 pub enum Target {
     OrbWindow,
+    OrbClosed,
     Deadhead,
 }
 
@@ -12,6 +13,7 @@ impl Target {
     pub fn key(self) -> &'static str {
         match self {
             Self::OrbWindow => "soul_ready",
+            Self::OrbClosed => "soul_closed",
             Self::Deadhead => "deadhead",
         }
     }

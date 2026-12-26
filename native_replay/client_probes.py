@@ -6,7 +6,7 @@ import client_glass
 from client_color import color_patches
 from client_demo import WARMUP
 from client_depth import read_depth
-from client_instances import cast, measurement_layout, rear_camp, show
+from client_instances import cast, included, measurement_layout, rear_camp, show
 from client_plan import extended_builds, read_document, require_view, supports_extended
 from engine_host import require, sha
 from practice_config import GLOW_SETTINGS
@@ -49,7 +49,9 @@ class Measurements:
         *,
         public_camera=None,
         practice=False,
+        selection=None,
     ):
+        self.selection = selection
         self.layout = measurement_layout(game)
         self.public_camera = public_camera
         self.settled_practice = practice and check_display is not None
@@ -79,6 +81,13 @@ class Measurements:
     def begin(self, p, step):
         require(not self.hidden, "Unrestored render components")
         if not self.sampled(step):
+            if self.selection is not None:
+                self.hidden = [
+                    a
+                    for a in cast(p, self.public_camera, settled=False)
+                    if a.drawable and not included(a, self.selection)
+                ]
+                show(p, self.hidden, self.layout, False)
             return
         if self.check_display:
             self.check_display()
@@ -87,9 +96,18 @@ class Measurements:
             self.inventory = actors
             self.enabled = [a for a in actors if a.drawable]
             self.plan = list(omissions(len(self.enabled)))
+            self.excluded = {
+                a.entity
+                for a in self.enabled
+                if self.selection is not None and not included(a, self.selection)
+            }
         require(actors == self.inventory, "View actor state changed")
-        omitted = self.plan[len(self.passes)]
-        self.hidden = [self.enabled[i - 1] for i in omitted]
+        omitted = set(self.plan[len(self.passes)])
+        self.hidden = [
+            a
+            for i, a in enumerate(self.enabled, 1)
+            if i in omitted or a.entity in self.excluded
+        ]
         show(p, self.hidden, self.layout, False)
 
     def restore(self, p):
@@ -152,6 +170,11 @@ class Measurements:
             record.update(
                 schema=NO_GLOW_SCHEMA, display=dict.fromkeys(GLOW_SETTINGS, True)
             )
+        if self.selection is not None:
+            record["selection"] = {
+                "classes": self.selection["classes"],
+                "excluded": sorted(self.excluded),
+            }
         if build in extended_builds():
             client_glass.save(self.directory.parent, record, width, self.colors)
         if self.public_camera is not None:
