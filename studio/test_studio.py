@@ -346,6 +346,14 @@ class TestStudio(unittest.TestCase):
                         "receipt": receipt,
                         "queue": lib.sha(folder / "event-plan.json"),
                     }
+                    if "held" in folder.parts:
+                        row = {
+                            **row,
+                            "status": "held",
+                            "reason": "Unknown NPC #3267 serial 13",
+                        }
+                        del row["receipt"]
+                        shutil.rmtree(capture)
                     lib.save(capture.parent / "result.json", row)
                     lib.save(
                         folder / "summary.json",
@@ -372,6 +380,15 @@ class TestStudio(unittest.TestCase):
                     self.assertEqual(report["boxes"], {})
                     self.assertEqual(ds.generate(job, dest), report)
                     self.assertEqual(worker.call_count, 2)
+                    failed = root / "held"
+                    with self.assertRaisesRegex(ValueError, "No eligible captures"):
+                        ds.generate(job, failed)
+                    self.assertFalse((failed / "for-review").exists())
+                    hold = json.loads((failed / "held.jsonl").read_text())
+                    self.assertEqual(
+                        (hold["class"], hold["reason"]),
+                        (key, "Unknown NPC #3267 serial 13"),
+                    )
                     review = dest / "for-review"
                     self.assertEqual(lib.read(review / "review-classes.json"), [key])
                     image = next((review / "events/val").glob("*.png"))
