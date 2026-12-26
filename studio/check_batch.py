@@ -568,6 +568,7 @@ def check():
         run(*resume, valid=False)
         failed = read(checkpoint)
         assert failed["pending"] == {"20": "capture", "22": "capture"}
+        assert failed["capture_clients"] == {"20": 6965, "22": 6962}
         assert failed["capture_error"]["match"] == 22
         assert "wrong version" in failed["capture_error"]["message"]
         save(profile, read(profile) | {"matches": [10, 20]})
