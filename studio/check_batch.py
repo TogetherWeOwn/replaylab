@@ -159,6 +159,8 @@ def renderer():
         return args[args.index(key) + 1]
 
     if op == "doctor":
+        if (root / "updated-client").exists():
+            source = {"client": 6962, "build": 27671643}
         print("Game", root / "game/citadel")
         print(json.dumps(source))
         return
@@ -339,6 +341,8 @@ def renderer():
         )
         return
     assert op == "client-batch"
+    if (root / "interrupt").exists():
+        sys.exit("renderer interrupted")
     batch = Path(args[0])
     if "--resume" in args:
         (batch / "resumed").touch()
@@ -511,6 +515,29 @@ def check():
         run("verify", dest)
         run("filter", output, root / "subset", "hero_52")
         assert dataset.verify(root / "subset")["boxes"] == {"hero_52": 3}
+        recovery = root / "interrupted"
+        save(profile, job | {"matches": [10], "validation": [], "test": []})
+        (root / "interrupt").touch()
+        resume = [
+            "collect", profile, recovery, "--continuous",
+            "--positives", "1", "--instances", "1",
+        ]
+        run(*resume, valid=False)
+        checkpoint = recovery / "collection.json"
+        assert read(checkpoint)["pending"] == {"10": "capture"}
+        assert (recovery / "waves/10/job.json").is_file()
+        (root / "interrupt").unlink()
+        (root / "updated-client").touch()
+        before = sha(checkpoint)
+        run(*resume, valid=False)
+        assert sha(checkpoint) == before
+        (root / "updated-client").unlink()
+        save(profile, read(profile) | {"budget_gib": 70, "reserve_gib": 2})
+        run(*resume)
+        assert read(checkpoint)["done"] == [10]
+        assert read(recovery / "waves/10/job.json")["budget_gib"] == 70
+        assert read(recovery / "waves/10/job.json")["reserve_gib"] == 2
+        save(profile, job)
         collection = root / "collect"
         goals = ["--positives", "1", "--instances", "2"]
         run("collect", profile, collection, *goals)
