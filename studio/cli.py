@@ -209,7 +209,7 @@ def main():
             report = dataset.generate(job, args.output)
             if dataset.needs_review(job) and (args.output / "for-review").exists():
                 print(
-                    "Candidates only. Open Annotate to complete your selected labels."
+                    "Export verified measurements or open Annotate to review outstanding candidates."
                 )
                 print(f'replaylab.cmd annotate "{args.output.resolve()}"')
                 return

@@ -306,7 +306,11 @@ class TestStudio(unittest.TestCase):
                 self.assertEqual(native.call_count, 2)
 
     def test_event_only_jobs_capture_without_fight_plans_and_resume(self):
-        for key, kind in (("deadhead", "deadhead"), ("soul_ready", "orb")):
+        for key, kind in (
+            ("deadhead", "deadhead"),
+            ("soul_ready", "orb"),
+            ("soul_closed", "orb"),
+        ):
             with self.subTest(key=key), tempfile.TemporaryDirectory() as d:
                 root = Path(d)
                 source = {"build": 27678042, "client": 6965}
@@ -324,6 +328,7 @@ class TestStudio(unittest.TestCase):
                         return
                     self.assertEqual(command, "event-batch")
                     self.assertEqual(args[args.index("--kind") + 1], kind)
+                    self.assertEqual("--before" in args, key == "soul_closed")
                     self.assertEqual(args[args.index("--start") + 1], 2000)
                     self.assertEqual(args[args.index("--render-classes") + 1], key)
                     folder = args[1]
@@ -335,7 +340,11 @@ class TestStudio(unittest.TestCase):
                         "engine": 2404,
                         "serial": 5,
                         "target": 12,
-                        "identity": "orb_window" if key == "soul_ready" else "deadhead",
+                        "identity": {
+                            "soul_ready": "orb_window",
+                            "soul_closed": "orb_closed",
+                            "deadhead": "deadhead",
+                        }[key],
                     }
                     unit = {"entity": 12, "serial": 5}
                     clocks = {"tick": 2304, "engine_tick": 2404}
@@ -363,7 +372,7 @@ class TestStudio(unittest.TestCase):
                         "source": source,
                         "demo": "demo",
                         "rows": [target],
-                        "options": {"kind": kind},
+                        "options": {"kind": kind, "before": key == "soul_closed"},
                         "render_classes": [key],
                     }
                     lib.save(folder / "event-plan.json", plan)
@@ -465,6 +474,22 @@ class TestStudio(unittest.TestCase):
                         ds.generate(job, dest)
                     extra.unlink()
                     image = next((review / "events/val").glob("*.png"))
+                    raw_report = lib.read(review / "report.json")
+                    lib.save(
+                        review / "report.json",
+                        {
+                            k: v
+                            for k, v in raw_report.items()
+                            if k not in ("event_holds", "proposals")
+                        },
+                    )
+                    manifest.unlink()
+                    (review / "events").rename(root / "hidden")
+                    with self.assertRaisesRegex(ValueError, "Event inventory"):
+                        ds.generate(job, dest)
+                    (root / "hidden").rename(review / "events")
+                    lib.save(manifest, rows)
+                    lib.save(review / "report.json", raw_report)
                     image.write_bytes(b"changed")
                     saved_report = lib.read(review / "report.json")
                     lib.save(

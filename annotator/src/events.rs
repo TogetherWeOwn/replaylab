@@ -1,4 +1,4 @@
-//! Review suggestions only. A replay projection is not a visible silhouette.
+//! Review proposals and validate original event captures before accepting depth measurements.
 use crate::transient::{Evidence, bullet};
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -10,9 +10,9 @@ pub enum Kind {
 impl Kind {
     pub fn key(self) -> &'static str {
         match self {
-            Self::OrbWindow => "soul_ready",
+            Self::OrbWindow => crate::transient::Target::OrbWindow.key(),
             Self::OrbClosed => "soul_closed",
-            Self::Deadhead => "deadhead",
+            Self::Deadhead => crate::transient::Target::Deadhead.key(),
         }
     }
 }
@@ -352,7 +352,10 @@ pub fn inventory(root: &Path, report: &Value) -> Result<Option<Vec<Value>>> {
     let present = manifest.try_exists()?;
     ensure!(
         present == report.get("proposals").is_some()
-            && (present || (!dir.try_exists()? && report.get("event_holds").is_none())),
+            && (present
+                || (!dir.try_exists()?
+                    && report.get("event_holds").is_none()
+                    && report.get("event_schema").is_none())),
         "Event inventory changed"
     );
     if !present {
@@ -624,8 +627,14 @@ pub fn review_hint(path: &Path) -> Result<Option<String>> {
         return Ok(None);
     };
     let t = &c.requested;
+    if document(&path.with_extension("json")).is_ok_and(|r| r["measurement"].is_object()) {
+        return Ok(Some("Depth measurement supplied. Only verified original masks are accepted. Exclude uncertain captures.".into()));
+    }
     let hint = match t.identity.as_str() {
-        "orb_closed" => "Closed launch. Leave this orb unboxed.",
+        "orb_closed" if t.open() => {
+            "Closed shell only. Never assign the open soul class. Exclude glow and trails."
+        }
+        "orb_closed" => "Unverified closed phase. Skip this frame.",
         "orb_window" if t.open() => {
             "Check the open shell. Adjust or remove any suggestion before confirming. Exclude glow and trail."
         }

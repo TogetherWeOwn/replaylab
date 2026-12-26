@@ -333,10 +333,11 @@ def renderer():
         save(
             capture / "visibility.json",
             {
+                "color_patches": [],
                 "display": {
                     "citadel_player_glow_disabled": True,
                     "citadel_trooper_glow_disabled": True,
-                }
+                },
             },
         )
         identity = {"match": mid, "view": i, "tick": tick}
@@ -575,9 +576,10 @@ def check():
         assert "measurement held" in (measured / "for-review/held.jsonl").read_text()
         run("run", profile, measured)
         accepted = root / "accepted"
+        assert json.loads(run("coverage", measured))["classes"][0]["instances"] == 1
         run("export", measured, accepted)
         assert read(accepted / "classes.json") == ["deadhead"]
-        assert (accepted / "labels/train/review-000000.txt").read_text().split() == [
+        assert (accepted / "labels/train/m10-deadhead-0.txt").read_text().split() == [
             "0",
             "0.5000000000",
             "0.5000000000",
@@ -598,6 +600,10 @@ def check():
             original = path.read_bytes()
             path.unlink()
             run("verify", measured, valid=False)
+            if file == "capture/depth/4.z":
+                run("platform", accepted, root / "missing-original.zip", valid=False)
+                run("coverage", accepted, valid=False)
+                assert not (root / "missing-original.zip").exists()
             path.write_bytes(original)
         for field, bad in [
             ("serial", 99),
@@ -613,6 +619,53 @@ def check():
             save(path, result)
             run("event-proof", view, "deadhead", valid=False)
             path.write_bytes(original)
+        # Re-hash modified originals so the evidence itself has to be checked.
+        visibility = view / "capture/visibility.json"
+        frame = view / "capture/frame.json"
+        original_proof = {
+            p: p.read_bytes() for p in (visibility, frame, view / "result.json")
+        }
+        for field in (
+            "color_patches",
+            "display",
+            "passes",
+            "actors",
+            "effects",
+            "serial",
+        ):
+            proof = read(visibility)
+            if field == "effects":
+                proof[field] = ["trail"]
+            elif field == "serial":
+                proof["actors"][0]["serial"] += 1
+            else:
+                del proof[field]
+            save(visibility, proof)
+            save(frame, read(frame) | {"visibility_sha256": sha(visibility)})
+            result = read(view / "result.json")
+            result["receipt"]["measurement"]["visibility_sha256"] = sha(visibility)
+            result["receipt"]["evidence"]["capture"] = sha(frame)
+            save(view / "result.json", result)
+            run("event-proof", view, "deadhead", valid=False)
+            for p, b in original_proof.items():
+                p.write_bytes(b)
+        before = read(view / "result.json")
+        for field in ("hp", "state", "damage"):
+            altered = read(view / "result.json")
+            event = altered["receipt"]["requested"]["event"]
+            if field == "damage":
+                event["lifetime"]["messages"][0]["health_lost"] = 0
+            else:
+                event[field] = 0
+            save(view / "result.json", altered)
+            run("event-proof", view, "deadhead", valid=False)
+            save(view / "result.json", before)
+        save(profile, job | {"classes": ["deadhead"], "matches": [10, 20]})
+        waves = measured / "collection-test"
+        run("collect", profile, waves, "--max-matches", "3")
+        assert read(waves / "collection.json")["done"] == [10, 20]
+        assert json.loads(run("coverage", waves))["classes"][0]["instances"] == 1
+        run("platform", waves, root / "events-waves.zip")
         save(profile, job | {"classes": ["soul_ready"]})
         blocked = root / "all-held"
         for _ in range(2):
@@ -645,6 +698,20 @@ def check():
         assert not (root / "discarded").exists()
         run("platform", mixed, root / "unconfirmed.zip", valid=False)
         assert not (root / "unconfirmed.zip").exists()
+        pending = json.loads(
+            run("coverage", mixed.parent, "--positives", "1", "--instances", "1")
+        )
+        assert pending["review_required"] and not pending["complete"]
+        assert [r["key"] for r in pending["classes"]] == ["soul_ready", "hero_1"]
+        assert (
+            pending["classes"][0]["instances"] == 0
+            and pending["classes"][0]["instance_deficit"] == 1
+        )
+        assert (
+            pending["classes"][1]["positive_deficit"]
+            == pending["classes"][1]["instance_deficit"]
+            == 0
+        )
         report_path = mixed / "report.json"
         event_path = mixed / "events.json"
         first = read(event_path)[0]
@@ -660,6 +727,70 @@ def check():
             raise AssertionError("Python accepted an inconsistent event inventory")
 
         original = {f: f.read_bytes() for f in (report_path, event_path, png)}
+        stripped = read(report_path)
+        assert stripped["event_schema"] == 2
+        for field in ("event_holds", "proposals"):
+            stripped.pop(field, None)
+        save(report_path, stripped)
+        event_path.unlink()
+        (mixed / "events").rename(root / "hidden-events")
+        rejected()
+        run("coverage", mixed.parent, valid=False)
+        run("platform", mixed.parent, root / "stripped.zip", valid=False)
+        # Without the obvious review marker, event_schema alone must block the ZIP too.
+        (mixed / "review-classes.json").rename(root / "hidden-selection.json")
+        run("platform", mixed, root / "stripped.zip", valid=False)
+        assert not (root / "stripped.zip").exists()
+        (root / "hidden-selection.json").rename(mixed / "review-classes.json")
+        (root / "hidden-events").rename(mixed / "events")
+        for path, blob in original.items():
+            path.write_bytes(blob)
+        # A pre-render-selector job used the six original manifest fields.
+        legacy_job = root / "legacy-review"
+        shutil.copytree(mixed.parent, legacy_job)
+        legacy_dir = legacy_job / "for-review"
+        work = legacy_job / "work"
+        (work / "render-classes.json").unlink()
+        (legacy_dir / "id-map.json").unlink()
+        for path in (work / "inputs.json", legacy_dir / "report.json"):
+            old = read(path)
+            del old["render_classes"]
+            old.pop("event_schema", None)
+            save(path, old)
+        rows = read(legacy_dir / "events.json")
+        for entry in rows:
+            folder = work / f"{entry['match']}-soul_ready"
+            queue = folder / "event-plan.json"
+            plan = read(queue)
+            del plan["render_classes"]
+            save(queue, plan)
+            path = folder / "view-000000/result.json"
+            result = read(path)
+            result["queue"] = result["receipt"]["evidence"]["queue"] = sha(queue)
+            save(path, result)
+            save(
+                folder / "summary.json",
+                read(folder / "summary.json") | {"views": [result]},
+            )
+            copy = legacy_dir / "events" / entry["split"] / (entry["id"] + ".json")
+            save(copy, result["receipt"])
+            entry["receipt"] = sha(copy)
+            for field in ("view", "recording", "tick", "engine", "target", "serial"):
+                del entry[field]
+        save(legacy_dir / "events.json", rows)
+        run("verify", legacy_job)
+        run("run", profile, legacy_job)
+        dataset.verify(legacy_dir)
+        rows[0]["serial"] = 8
+        save(legacy_dir / "events.json", rows)
+        run("verify", legacy_job, valid=False)
+        # Check the prior unversioned report while retaining its bound event pairs.
+        legacy_report = read(report_path)
+        del legacy_report["event_schema"]
+        save(report_path, legacy_report)
+        run("verify", mixed)
+        dataset.verify(mixed)
+        report_path.write_bytes(original[report_path])
         for problem in ("count", "missing", "extra", "partial", "legacy"):
             extra = png.with_name("untracked.json")
             if problem == "count":

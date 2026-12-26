@@ -5,7 +5,7 @@ use crate::{
     library::{read, sha},
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::Path;
 
 pub fn verify(dir: &Path, key: &str) -> Result<[u32; 4]> {
@@ -162,4 +162,126 @@ pub fn verify(dir: &Path, key: &str) -> Result<[u32; 4]> {
         "Repeated depth mask disagrees with event rectangle"
     );
     Ok(bbox)
+}
+
+/// A measured export is local evidence, not a way to detach a claim from its source.
+/// The source pointer stays in the audit. Only pixels, labels and YAML enter the ZIP.
+pub fn verify_export(
+    root: &Path,
+    row: &crate::data::AuditRow,
+    labels: &str,
+    keys: &[String],
+) -> Result<()> {
+    let Some(origin) = &row.event_original else {
+        ensure!(!row.depth_box(), "Missing original event evidence");
+        return Ok(());
+    };
+    let folder = Path::new(origin["folder"].as_str().context("Missing event job")?);
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        ensure!(
+            matches!(folder.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_))),
+            "Expected a local event job"
+        );
+    }
+    ensure!(
+        folder.is_absolute()
+            && folder.ends_with("for-review")
+            && row.depth_box()
+            && crate::data::split_ok(&row.split)
+            && !row.id.is_empty()
+            && row
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+        "Invalid event export ancestry"
+    );
+    let report = read(&folder.join("report.json"))?;
+    let inventory = crate::events::inventory(folder, &report)?.context("Missing source events")?;
+    let mut matching = inventory.iter().filter(|v| v["id"] == row.id);
+    let source = matching.next().context("Missing measured source")?;
+    let (replay, group) = row.identity()?;
+    ensure!(
+        matching.next().is_none()
+            && source["split"] == row.split
+            && source["match"] == json!(replay.match_id)
+            && source["recording"] == json!(replay.demo_sha256)
+            && source["image"] == origin["image"]
+            && source["receipt"] == origin["receipt"],
+        "Event source changed"
+    );
+    let path = folder
+        .join("events")
+        .join(&row.split)
+        .join(format!("{}.png", row.id));
+    let digest = source["receipt"]
+        .as_str()
+        .context("Missing source digest")?;
+    let key = crate::events::proposal(&path, &group, digest)?.key();
+    let receipt = read(&path.with_extension("json"))?;
+    ensure!(
+        ["requested", "evidence", "measurement"]
+            .iter()
+            .all(|k| origin[*k] == receipt[*k])
+            && row.measured_mask() == receipt["measurement"]["visibility_sha256"].as_str(),
+        "Event receipt changed"
+    );
+    let [l, t, r, b] = crate::events::verify_job(
+        folder.parent().context("Missing job")?,
+        folder,
+        source,
+        &path,
+        key,
+    )?
+    .context("Proposal cannot supply an export")?;
+    crate::library::verify_recording(
+        &mut Default::default(),
+        replay.match_id.context("Missing match")?,
+        replay.demo_sha256.as_deref().context("Missing replay")?,
+    )?;
+    let size: u32 = serde_json::from_value(report["size"].clone())?;
+    ensure!(matches!(size, 320 | 640 | 1280), "Unknown measured width");
+    let idx = keys
+        .iter()
+        .position(|k| k == key)
+        .context("Missing event class")?;
+    let (pad, height) = if size == 1280 {
+        (0, 720.)
+    } else {
+        (560, 1280.)
+    };
+    let expected = format!(
+        "{idx} {:.10} {:.10} {:.10} {:.10}\n",
+        (l + r) as f64 / 2560.,
+        (t + b + pad) as f64 / (2. * height),
+        (r - l) as f64 / 1280.,
+        (b - t) as f64 / height
+    );
+    ensure!(
+        labels == expected,
+        "Event labels differ from the original mask"
+    );
+    let image = root
+        .join("images")
+        .join(&row.split)
+        .join(format!("{}.png", row.id));
+    if size == 1280 {
+        ensure!(sha(&image)? == origin["image"], "Event pixels changed");
+    } else {
+        let original = image::open(path)?.into_rgb8();
+        let mut padded = image::RgbImage::new(1280, 1280);
+        image::imageops::replace(&mut padded, &original, 0, 280);
+        ensure!(
+            image::open(image)?.into_rgb8()
+                == image::imageops::resize(
+                    &padded,
+                    size,
+                    size,
+                    image::imageops::FilterType::Lanczos3
+                ),
+            "Event scaling changed"
+        );
+    }
+    Ok(())
 }

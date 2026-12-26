@@ -317,6 +317,7 @@ impl Project {
                 let (w, h) = image::image_dimensions(&path)?;
                 let mut boxes = vec![];
                 row.check_classes(&txt, &names)?;
+                crate::measurement::verify_export(&p.root, &row, &txt, &names)?;
                 for l in txt.lines() {
                     let item = preview::Label::parse(l, names.len())?;
                     boxes.push(Label {
@@ -717,7 +718,7 @@ impl Project {
             let mut scaled = f.boxes.clone();
             if measured {
                 let receipt = crate::library::read(&f.path.with_extension("json"))?;
-                origin = json!({"receipt":crate::library::sha(&f.path.with_extension("json"))?,"measurement":receipt["measurement"],"requested":receipt["requested"],"evidence":receipt["evidence"],"image":f.hash});
+                origin = json!({"folder":self.root,"receipt":crate::library::sha(&f.path.with_extension("json"))?,"measurement":receipt["measurement"],"requested":receipt["requested"],"evidence":receipt["evidence"],"image":f.hash});
                 let size: u32 = serde_json::from_value(
                     crate::library::read(&self.root.join("report.json"))?["size"].clone(),
                 )?;
@@ -750,7 +751,15 @@ impl Project {
                 "Repeated image {}",
                 f.path.display()
             );
-            let id = format!("review-{i:06}");
+            let id = if measured {
+                f.path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .context("Missing measured event ID")?
+                    .to_owned()
+            } else {
+                format!("review-{i:06}")
+            };
             let png = dest.join("images").join(s).join(format!("{id}.png"));
             let label = dest.join("labels").join(s).join(format!("{id}.txt"));
             for file in [&png, &label] {
@@ -863,6 +872,7 @@ pub struct AuditRow {
     pub split: String,
     pub image: String,
     pub labels: String,
+    pub event_original: Option<Value>,
     mask: Option<String>,
     evidence: Option<Evidence>,
     reviewed: Option<bool>,
@@ -880,6 +890,18 @@ fn annotations<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Vec<
 }
 
 impl AuditRow {
+    pub fn depth_box(&self) -> bool {
+        self.boxes
+            .as_ref()
+            .is_some_and(|boxes| boxes.iter().any(|b| b["source"] == "depth"))
+    }
+    pub fn measured_mask(&self) -> Option<&str> {
+        match &self.evidence {
+            Some(Evidence::Measured { mask }) => Some(mask),
+            _ => None,
+        }
+    }
+
     pub fn identity(&self) -> Result<(events::Replay, String)> {
         let replay = events::Replay {
             match_id: self.r#match,

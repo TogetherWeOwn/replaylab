@@ -192,6 +192,11 @@ impl<'a> Export<'a> {
             .is_some()
         {
             ensure!(
+                proof["color_patches"].is_array()
+                    && proof["color_patches"] == study["color_patches"],
+                "Missing or changed renderer effects"
+            );
+            ensure!(
                 objects
                     .iter()
                     .all(|obj| self.keys.iter().any(|key| obj["class"] == *key)),

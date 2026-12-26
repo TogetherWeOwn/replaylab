@@ -377,6 +377,14 @@ def sample(batch, row, source, recording, size):
         "Frame identity changed",
     )
     proof = read(capture / "visibility.json")
+    if (batch / "batch.json").is_file() and "render_classes" in read(
+        batch / "batch.json"
+    )["client"]:
+        require(
+            isinstance(proof.get("color_patches"), list)
+            and proof["color_patches"] == s.get("color_patches"),
+            "Missing or changed renderer effects",
+        )
     require(
         all(
             proof["display"].get(k) is True
@@ -891,6 +899,8 @@ def current(root):
         active = root / "revisions" / revision
         require(sha(active / "id-map.json") == revision, "Dataset revision changed")
         return active
+    if (root / "for-review/review-classes.json").is_file():
+        return root / "for-review"
     return root / "dataset" if (root / "dataset/classes.json").exists() else root
 
 
@@ -983,7 +993,14 @@ def verify(out, index=None, *, job_root=None):
     present = (out / "events.json").exists()
     require(
         present == ("proposals" in report)
-        and (present or (not events_dir.exists() and "event_holds" not in report)),
+        and (
+            present
+            or (
+                not events_dir.exists()
+                and "event_holds" not in report
+                and "event_schema" not in report
+            )
+        ),
         "Event inventory changed",
     )
     if present:

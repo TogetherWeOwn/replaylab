@@ -130,6 +130,7 @@ fn validate(folder: &Path, mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> R
         let annotation = checked(&root, &txt, &row.labels)?;
         let labels = std::str::from_utf8(&annotation)?;
         row.check_classes(labels, &keys)?;
+        crate::measurement::verify_export(&root, &row, labels, &keys)?;
         let (mut replay, group) = row.identity()?;
         let (claim, event) = events::metadata(&root.join(&path), &row.image)?;
         ensure!(

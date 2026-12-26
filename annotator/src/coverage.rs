@@ -51,7 +51,8 @@ pub fn report(job: &Path, selection: Option<&[String]>, goals: &Goals) -> Result
     let mut keys = vec![];
     let mut totals = BTreeMap::<String, (usize, usize)>::new();
     if found {
-        keys = if root.join("review-classes.json").try_exists()? {
+        let review_job = root.join("review-classes.json").try_exists()?;
+        keys = if review_job {
             held = true;
             serde_json::from_value(read(&root.join("review-classes.json"))?)?
         } else {
@@ -65,6 +66,20 @@ pub fn report(job: &Path, selection: Option<&[String]>, goals: &Goals) -> Result
             crate::dataset::verify(&root, false)?;
         }
         let project = data::Project::open(&root)?;
+        // Preview the exact accepted export, never the projected candidates.
+        if root.join("review-classes.json").try_exists()?
+            && project.frames.iter().any(|f| f.confirmed)
+        {
+            let tmp = tempfile::tempdir()?;
+            let dest = tmp.path().join("accepted");
+            project.export(&dest)?;
+            let mut stats = report(&dest, selection, goals)?;
+            if project.frames.iter().any(|f| !f.confirmed) {
+                stats["review_required"] = json!(true);
+                stats["complete"] = json!(false);
+            }
+            return Ok(stats);
+        }
         let mut seen = BTreeSet::new();
         let mut samples = BTreeMap::<String, Vec<Vec<u8>>>::new();
         let mut splits = BTreeMap::new();
@@ -78,7 +93,7 @@ pub fn report(job: &Path, selection: Option<&[String]>, goals: &Goals) -> Result
         }
         for line in fs::read_to_string(root.join("audit.jsonl"))?.lines() {
             let r: Value = serde_json::from_str(line)?;
-            if held || r["split"] != "train" {
+            if (held && !review_job) || r["split"] != "train" {
                 continue;
             }
             let measured = automatic
@@ -405,10 +420,18 @@ impl Collect {
                 }
             };
             if dest.join("review-classes.json").exists() {
-                state["pending"][&key] = json!("confirm in Annotate");
-                break "review";
+                let project = data::Project::open(&dest)?;
+                if project.frames.iter().any(|f| !f.confirmed) {
+                    state["pending"][&key] = json!("confirm in Annotate");
+                    break "review";
+                }
+                let tmp = tempfile::tempdir_in(&wave)?;
+                let verified = tmp.path().join("accepted");
+                project.export(&verified)?;
+                ledger::add_wave(job, &verified, &selected)?;
+            } else {
+                ledger::add_wave(job, &dest, &selected)?;
             }
-            ledger::add_wave(job, &dest, &selected)?;
             ledger::replace(&job.join("active-classes.json"), &json!(selected))?;
             done.push(mid);
             state["done"] = json!(done);
