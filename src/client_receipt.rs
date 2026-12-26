@@ -468,7 +468,7 @@ impl Receipt {
         current: &install::Source,
         practice: Option<&Path>,
         actors: &[Actor],
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<u16>> {
         let demo = if let Some(id) = self.source.match_id {
             ensure!(
                 id > 0

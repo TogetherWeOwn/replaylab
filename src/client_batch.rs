@@ -48,6 +48,15 @@ pub(super) struct Options {
     #[arg(long, requires = "no_spectator_glow", conflicts_with = "resume")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     share_scene: bool,
+    /// Additional measured objectives to include in Studio reviews.
+    #[arg(
+        long,
+        requires = "no_spectator_glow",
+        conflicts_with = "resume",
+        value_delimiter = ','
+    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_targets: Vec<String>,
 }
 
 impl ClientBatch {
@@ -337,6 +346,17 @@ impl Options {
             matches!(self.limit, None | Some(1..=32)),
             "Expected a camera limit from 1 to 32"
         );
+        if !self.extra_targets.is_empty() {
+            let allowed: BTreeMap<String, String> =
+                serde_json::from_str(include_str!("../studio/extra-classes.json"))?;
+            ensure!(
+                self.no_spectator_glow
+                    && self.extra_targets.iter().all(|k| allowed.contains_key(k))
+                    && self.extra_targets.iter().collect::<BTreeSet<_>>().len()
+                        == self.extra_targets.len(),
+                "Select distinct additional Studio classes and disable spectator glow"
+            );
+        }
         if !self.views.is_empty() {
             ensure!(
                 plans == 1 && self.limit.is_none() && !self.varied,
@@ -419,7 +439,12 @@ impl Options {
         let game = citadel.parent().context("Game root")?;
         super::check_client_output(out, game)?;
         let mode = CaptureMode::open(out, game)?;
-        let mut reviews = BatchReview::new(home, &input.source);
+        ensure!(
+            self.extra_targets.is_empty()
+                || (input.source.client == 6965 && input.source.build == 27678042),
+            "Additional objectives need the verified 6965 build"
+        );
+        let mut reviews = BatchReview::new(home, &input.source, &self.extra_targets);
         let mut matches = BTreeSet::new();
         let mut results = Vec::new();
         let mut counts = BTreeMap::<String, usize>::new();
@@ -717,7 +742,7 @@ mod tests {
                 revision: 1,
                 hashes: BTreeMap::new(),
             };
-            let mut reviews = BatchReview::new(home.path(), &source);
+            let mut reviews = BatchReview::new(home.path(), &source, &[]);
             let mut run = || camera.process(&mut reviews, &job, &mode, 2, false);
             let dir = job.root.join("view-000002");
             let err = run().unwrap_err();
@@ -762,6 +787,31 @@ mod tests {
                 .validate(1)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn extra_objectives_are_opt_in_and_checked_on_resume() -> Result<()> {
+        let default = Options::default();
+        assert!(json!(default).get("extra_targets").is_none());
+        let mut options = Options {
+            extra_targets: vec!["guardian_amber".into(), "walker".into()],
+            ..Default::default()
+        };
+        assert!(options.validate(1).is_err());
+        options.no_spectator_glow = true;
+        let saved: Options = serde_json::from_value(json!(options))?;
+        saved.validate(1)?;
+        assert_eq!(saved.extra_targets, options.extra_targets);
+        for bad in [
+            "walker",
+            "summon_bishop",
+            "neutral_sinners_sacrifice",
+            "unknown",
+        ] {
+            options.extra_targets[0] = bad.into();
+            assert!(options.validate(1).is_err());
+        }
         Ok(())
     }
 

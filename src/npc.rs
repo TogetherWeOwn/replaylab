@@ -479,6 +479,7 @@ impl Catalog {
         team: u8,
         kind: &str,
         model: &str,
+        extra_targets: &[String],
     ) -> Result<Option<String>> {
         let d = self
             .definitions
@@ -490,7 +491,7 @@ impl Catalog {
         }
         let role =
             role.with_context(|| format!("Unresolved {} on team {team}: {reason:?}", d.name))?;
-        if !target(&role) {
+        if !target(&role) && !extra_targets.iter().any(|key| key == visual(&role)) {
             return Ok(None);
         }
         let color = match team {
@@ -981,6 +982,41 @@ pub(crate) fn target(key: &str) -> bool {
             .lines()
             .any(|name| name == visual(key))
 }
+#[test]
+fn studio_objectives_still_require_the_exact_model_team_and_bullet_policy() -> Result<()> {
+    let source = install::Source {
+        build: 27678042,
+        client: 6965,
+        revision: 1,
+        hashes: Map::new(),
+    };
+    let mut catalog = Catalog {
+        definitions: parse(&sample_definitions())?,
+        digest: String::new(),
+        source,
+    };
+    let guardian = token("npc_boss_tier1");
+    let extra = ["guardian_amber".to_owned()];
+    let classify = |catalog: &Catalog, team, model: &str, selected: &[String]| {
+        catalog.client_class(guardian, team, "CNPC_TrooperBoss", model, selected)
+    };
+    let correct = "models/test.vmdl";
+    assert!(classify(&catalog, 2, correct, &[])?.is_none());
+    assert_eq!(
+        classify(&catalog, 2, correct, &extra)?.as_deref(),
+        Some("guardian_amber")
+    );
+    assert!(classify(&catalog, 3, correct, &extra).is_err());
+    assert!(classify(&catalog, 2, "models/other.vmdl", &extra).is_err());
+    catalog
+        .definitions
+        .get_mut(&guardian)
+        .unwrap()
+        .blocks_bullets = true;
+    assert!(classify(&catalog, 2, correct, &extra).is_err());
+    Ok(())
+}
+
 #[test]
 fn targets_require_evidence_and_exclude_objectives() {
     let names = include_str!("targets.txt").lines().collect::<Set<_>>();
