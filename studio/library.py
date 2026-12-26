@@ -73,7 +73,7 @@ def batch_program(folder, options):
     fast = BIN.with_name("replaylab-batch.exe")
     if "--resume" in options:
         expected = read(Path(folder) / "batch.json")["producer_sha256"]
-        for binary in (current, fast, BIN):
+        for binary in (current, fast, BIN, BIN.with_name("replaylab-previous.exe")):
             if binary.is_file() and sha(binary) == expected:
                 return binary
         raise ValueError(

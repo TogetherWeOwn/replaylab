@@ -1,6 +1,6 @@
 use super::{Inputs, Planned, Product, Selection, number, persist, review};
 use crate::{
-    client_pairs,
+    client_pairs::{self, BatchReview},
     install::{self, sha},
     read, replay,
 };
@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
@@ -418,6 +419,7 @@ impl Options {
         let game = citadel.parent().context("Game root")?;
         super::check_client_output(out, game)?;
         let mode = CaptureMode::open(out, game)?;
+        let mut reviews = BatchReview::new(home, &input.source);
         let mut matches = BTreeSet::new();
         let mut results = Vec::new();
         let mut counts = BTreeMap::<String, usize>::new();
@@ -447,7 +449,7 @@ impl Options {
             }
             for (index, camera) in views {
                 let result = camera
-                    .process(home, &job, &mode, index, self.no_spectator_glow)
+                    .process(&mut reviews, &job, &mode, index, self.no_spectator_glow)
                     .with_context(|| {
                         format!(
                             "Match {mid}, study view {index}. Resolve the error and use --resume"
@@ -526,7 +528,7 @@ impl Camera {
 
     fn process(
         &self,
-        home: &Path,
+        reviews: &mut BatchReview<'_>,
         job: &Planned,
         mode: &CaptureMode,
         index: u32,
@@ -565,9 +567,16 @@ impl Camera {
             saved.check()?;
             json!(saved)
         } else {
-            let original = capture.join("frame.json");
-            let frame: Value = read(&original)?;
-            let proof: Value = read(&capture.join("visibility.json"))?;
+            let original = fs::read(capture.join("frame.json"))?;
+            let digest = format!("{:x}", Sha256::digest(&original));
+            let frame: Value = serde_json::from_slice(&original)?;
+            let visibility = fs::read(capture.join("visibility.json"))?;
+            let proof: Value = serde_json::from_slice(&visibility)?;
+            let proof_digest = format!("{:x}", Sha256::digest(&visibility));
+            ensure!(
+                frame["visibility_sha256"] == proof_digest,
+                "Changed client visibility evidence"
+            );
             self.check(
                 &frame,
                 mid,
@@ -576,8 +585,9 @@ impl Camera {
                 no_glow,
                 number(&proof["schema"])?,
             )?;
-            let mut item = prepare_review(home, &capture, &review, complete)?;
-            item["capture_sha256"] = json!(sha(&original)?);
+            let mut item =
+                prepare_review(reviews, &capture, &review, complete, &digest, &proof_digest)?;
+            item["capture_sha256"] = json!(digest);
             if item.get("selection").is_some() {
                 item["selection"] = json!(format!("{mid}/{name}/review/client.json"));
             }
@@ -591,13 +601,22 @@ impl Camera {
     }
 }
 
-fn prepare_review(home: &Path, capture: &Path, review: &Path, complete: bool) -> Result<Value> {
+fn prepare_review(
+    reviews: &mut BatchReview<'_>,
+    capture: &Path,
+    review: &Path,
+    complete: bool,
+    digest: &str,
+    proof_digest: &str,
+) -> Result<Value> {
     let prior = review.try_exists()?;
-    let temp = tempfile::tempdir_in(capture.parent().context("Capture directory")?)?;
-    let check = temp.path().join("review");
-    let dest = if prior || complete { &check } else { review };
-    let result = client_pairs::prepare(home, capture, dest, None, Default::default());
-    let summary = match result {
+    let result = reviews.stage(capture, review);
+    ensure!(
+        sha(&capture.join("frame.json"))? == digest
+            && sha(&capture.join("visibility.json"))? == proof_digest,
+        "Take changed while preparing review"
+    );
+    let (check, summary) = match result {
         Err(err) if !prior && err.is::<client_pairs::UnusableView>() => {
             return Ok(json!({"status":"held","reason":err.to_string()}));
         }
@@ -613,11 +632,14 @@ fn prepare_review(home: &Path, capture: &Path, review: &Path, complete: bool) ->
         ] {
             let saved = review.join(name);
             ensure!(
-                fs::symlink_metadata(&saved)?.is_file() && sha(&saved)? == sha(&check.join(name))?,
+                fs::symlink_metadata(&saved)?.is_file()
+                    && sha(&saved)? == sha(&check.path().join(name))?,
                 "Changed review file {}",
                 saved.display()
             );
         }
+    } else {
+        fs::rename(check.path(), review)?;
     }
     Ok(summary)
 }
@@ -689,7 +711,14 @@ mod tests {
             };
             fs::create_dir_all(&job.plan)?;
             let mode = CaptureMode::open(out, &game)?;
-            let run = || camera.process(home.path(), &job, &mode, 2, false);
+            let source = install::Source {
+                build: 1,
+                client: 6959,
+                revision: 1,
+                hashes: BTreeMap::new(),
+            };
+            let mut reviews = BatchReview::new(home.path(), &source);
+            let mut run = || camera.process(&mut reviews, &job, &mode, 2, false);
             let dir = job.root.join("view-000002");
             let err = run().unwrap_err();
             assert!(!dir.exists(), "{marker}: {err:#}");

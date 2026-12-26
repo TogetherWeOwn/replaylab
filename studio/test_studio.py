@@ -39,11 +39,19 @@ class TestStudio(unittest.TestCase):
             index = ds.ReviewIndex(Path(d))
             with index.path.open("wb") as stream:
                 for i in range(10003):
-                    row = {"match": 2, "split": "train", "tick": i, "objects": [i]}
+                    row = {
+                        "match": 2,
+                        "split": "train",
+                        "tick": i // 2,
+                        "view": i,
+                        "objects": [i],
+                    }
                     raw = json.dumps(row).encode() + b"\r\n"
                     index.add(row, stream.tell(), raw)
                     stream.write(raw)
             self.assertEqual(len(index), 10003)
+            self.assertNotEqual(index.entries[0][0], index.entries[1][0])
+            self.assertIn("#10002", index.entries[10002][0])
             for i in (0, 10002, 89):
                 self.assertEqual(index[i]["objects"], [i])
             with index.path.open("r+b") as stream:
@@ -76,7 +84,9 @@ class TestStudio(unittest.TestCase):
                 current.write_bytes(b"latest")
                 self.assertEqual(lib.batch_program(p, []), current)
                 self.assertEqual(lib.batch_program(p, ["--share-scene"]), current)
-                for exe in (current, fast, original):
+                previous = p / "replaylab-previous.exe"
+                previous.write_bytes(b"old-studio")
+                for exe in (previous, current, fast, original):
                     lib.save(p / "batch.json", {"producer_sha256": lib.sha(exe)})
                     self.assertEqual(lib.batch_program(p, ["--resume"]), exe)
                 original.write_bytes(b"changed")

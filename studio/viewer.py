@@ -87,7 +87,7 @@ def objects_list(box, names, items):
     for item in items:
         box.insert(
             "end",
-            f"  {short_name(item['class'], names)}  ·  #{item['id']}  ·  {item['pixels']:,} px",
+            f" {short_name(item['class'], names)} · #{item['id']} · {item['pixels']:,} px",
         )
 
 
@@ -758,10 +758,12 @@ class Review(ttk.Frame):
         label(foot, color=SUB, textvariable=self.details).pack(side="left", padx=6)
         nav = ttk.Frame(self, padding=(12, 0, 0, 0))
         nav.pack(side="right", fill="y")
-        label(nav, "Frames", INK, 11, True).pack(anchor="w", pady=(0, 4))
+        label(nav, "Camera · Match · Tick · Split", INK, 10, True).pack(
+            anchor="w", pady=(0, 4)
+        )
         top = ttk.Frame(nav)
         top.pack(fill="both", expand=True)
-        self.rows = scrolled(top, listbox(top, width=32, height=7))
+        self.rows = scrolled(top, listbox(top, width=36, height=7))
         self.rows.bind("<<ListboxSelect>>", self.select)
         label(nav, "Labeled objects", INK, 11, True).pack(anchor="w", pady=(2, 4))
         info = ttk.Frame(nav)

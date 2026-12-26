@@ -509,7 +509,7 @@ class ReviewIndex:
         self.entries = []
 
     def add(self, row, offset, raw):
-        title = f"  {row['split']}    {row['match']}   ·   {row['tick']}"
+        title = f"  #{row['view']}  ·  {row['match']}  ·  {row['tick']}  ·  {row['split']}"
         self.entries.append((title, offset, hashlib.sha256(raw).digest()))
 
     def __len__(self):
