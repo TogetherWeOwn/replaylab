@@ -25,7 +25,14 @@ def previews(folder):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ("expand", "coverage", "collect", "states"):
+    if len(sys.argv) > 1 and (
+        sys.argv[1] in ("expand", "coverage", "states")
+        or (
+            sys.argv[1] == "collect"
+            and len(sys.argv) > 2
+            and not sys.argv[2].isdecimal()
+        )
+    ):
         sys.exit(subprocess.run([lib.EDITOR, "studio", *sys.argv[1:]]).returncode)
 
     parser = argparse.ArgumentParser(
@@ -191,7 +198,7 @@ def main():
         elif action == "verify":
             report = dataset.verify(args.dataset)
         elif action in ("previews", "preview"):
-            folder = args.dataset.resolve()
+            folder = dataset.current(args.dataset.resolve())
             if not (folder / "data.yaml").exists() and (folder / "dataset").is_dir():
                 folder = folder / "dataset"
             dataset.verify(folder)

@@ -40,6 +40,17 @@ pub fn check(root: &Path, keys: &[String]) -> Result<bool> {
         ensure!(!root.join("revision.json").exists(), "Lost permanent map");
         return Ok(false);
     }
+    if root.join("revision.json").try_exists()? {
+        let revision = sha(&file)?;
+        ensure!(
+            read(&root.join("revision.json"))? == revision
+                && (root
+                    .file_name()
+                    .is_none_or(|name| name.to_string_lossy().len() != 64)
+                    || root.ends_with(&revision)),
+            "Dataset revision changed"
+        );
+    }
     let map = read(&file)?;
     ensure!(
         map["version"] == 1
@@ -217,7 +228,13 @@ fn publish(
             let label = PathBuf::from(format!("labels/{split}/{id}.txt"));
             let text = fs::read_to_string(root.join(&label))?;
             let mut encoded = String::new();
-            for entry in text.split_inclusive('\n') {
+            if previous == Some(root) {
+                encoded.push_str(&text);
+            }
+            for entry in text
+                .split_inclusive('\n')
+                .filter(|_| previous != Some(root))
+            {
                 let pos = entry.find(char::is_whitespace).context("Malformed label")?;
                 let key = old
                     .get(entry[..pos].parse::<usize>()?)

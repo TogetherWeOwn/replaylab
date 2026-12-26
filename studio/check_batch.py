@@ -320,6 +320,9 @@ def check():
             "reserve_gib": 1,
         }
         save(profile, job)
+        run("download", "10", "20")
+        run("collect", "0", valid=False)
+        run("browse", "--limit", "0", valid=False)
         run("plan", profile)
         dest = root / "job"
         run("run", profile, dest)
@@ -435,6 +438,10 @@ def check():
         assert read(partial / "held.jsonl")["match"] == 10
         review = root / "orbs/for-review"
         assert dataset.verify(review)["proposals"] == 3
+        held_stats = json.loads(run("coverage", review))
+        assert (
+            held_stats["review_required"] and held_stats["classes"][0]["positives"] == 0
+        )
         assert not list((root / "orbs/work").glob("cameras-*"))
         run("run", profile, root / "orbs")
         save(profile, job | {"classes": ["soul_ready", "hero_1"]})

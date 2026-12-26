@@ -20,6 +20,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    Browse {
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    Download {
+        #[arg(required = true)]
+        items: Vec<u32>,
+        #[arg(long, default_value = "installed")]
+        build: String,
+        #[arg(long, default_value_t = 48)]
+        budget_gib: u32,
+    },
+    #[command(hide = true)]
+    CollectCount {
+        count: usize,
+        #[arg(long, default_value = "installed")]
+        build: String,
+        #[arg(long, default_value_t = 48)]
+        budget_gib: u32,
+    },
     States {
         #[arg(long)]
         preset: Option<String>,
@@ -222,9 +242,100 @@ pub fn import(root: &Path, build: &str, items: &[PathBuf], budget: u32) -> Resul
 }
 
 pub fn run(args: &[OsString]) -> Result<()> {
-    let cli =
-        Cli::parse_from(std::iter::once(OsString::from("studio")).chain(args.iter().cloned()));
+    let mut args = args.to_vec();
+    if args.first().is_some_and(|s| s == "collect")
+        && args
+            .get(1)
+            .is_some_and(|s| s.to_string_lossy().parse::<usize>().is_ok())
+        && args
+            .get(2)
+            .is_none_or(|s| s.to_string_lossy().starts_with("--"))
+    {
+        args[0] = "collect-count".into();
+    }
+    let cli = Cli::parse_from(std::iter::once(OsString::from("studio")).chain(args));
     match cli.action {
+        Action::Browse { limit } => {
+            for (id, duration) in crate::coverage::browse(limit)? {
+                println!("{id} {duration} seconds");
+            }
+        }
+        Action::Download {
+            items,
+            build,
+            budget_gib,
+        } => {
+            ensure!(
+                items.iter().all(|id| *id > 0) && budget_gib > 0,
+                "Invalid match or budget"
+            );
+            let root = home()?;
+            let known = local(&root)?;
+            let pending = items
+                .iter()
+                .copied()
+                .filter(|id| !known.iter().any(|r| r.match_id == *id))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            for ids in pending.chunks(100) {
+                let names = ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+                crate::batch::run(native(&root, &build)?.args([
+                    "fetch",
+                    "--ids",
+                    &names,
+                    "--npcs",
+                    "--count",
+                    &ids.len().to_string(),
+                    "--max-lookups",
+                    &ids.len().to_string(),
+                    "--budget-gib",
+                    &budget_gib.to_string(),
+                ]))?;
+            }
+            let records = local(&root)?;
+            ensure!(
+                items
+                    .iter()
+                    .all(|id| records.iter().any(|r| r.match_id == *id)),
+                "Not downloaded or incompatible"
+            );
+            println!("Available {items:?}");
+        }
+        Action::CollectCount {
+            count,
+            build,
+            budget_gib,
+        } => {
+            ensure!(
+                (1..=100).contains(&count) && budget_gib > 0,
+                "Choose 1 to 100 matches and a positive budget"
+            );
+            let root = home()?;
+            let before = local(&root)?;
+            crate::batch::run(native(&root, &build)?.args([
+                "fetch",
+                "--count",
+                &count.to_string(),
+                "--npcs",
+                "--budget-gib",
+                &budget_gib.to_string(),
+                "--max-lookups",
+                &(count * 12).min(500).to_string(),
+            ]))?;
+            let mut ids = local(&root)?
+                .into_iter()
+                .filter(|r| !before.iter().any(|old| old.match_id == r.match_id))
+                .map(|r| r.match_id)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            println!("Downloaded {ids:?}");
+            ensure!(
+                ids.len() >= count,
+                "Requested count unavailable in the public feed"
+            );
+        }
+
         Action::States {
             preset,
             client,
@@ -262,7 +373,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             output,
             names,
             no_previews,
-        } => crate::dataset::filter(&source, &output, &names, !no_previews)?,
+        } => crate::dataset::filter(&data::dataset(&source), &output, &names, !no_previews)?,
         Action::Verify { dataset } => println!(
             "{}",
             crate::dataset::verify(&data::dataset(&dataset), false)?

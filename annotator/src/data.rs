@@ -48,6 +48,8 @@ pub struct Project {
     pub current: usize,
     #[serde(default)]
     source_classes: Option<Vec<String>>,
+    #[serde(default, skip_serializing)]
+    permanent_ids: Vec<String>,
     #[serde(default)]
     review_manifest: Option<String>,
     #[serde(default, skip_serializing)]
@@ -184,6 +186,11 @@ impl Project {
                     && p.selected.is_subset(&keys),
                 "Invalid saved classes"
             );
+            ensure!(
+                p.permanent_ids.iter().collect::<BTreeSet<_>>().len() == p.permanent_ids.len()
+                    && p.permanent_ids.iter().all(|k| keys.contains(k)),
+                "Invalid saved ID map"
+            );
             for f in &p.frames {
                 let (w, h) = image::image_dimensions(&f.path)?;
                 for item in &f.boxes {
@@ -222,6 +229,7 @@ impl Project {
                 p.source_classes = source.source_classes;
                 p.review_manifest = source.review_manifest;
             }
+            p.export_ids()?;
             return Ok(p);
         }
         let mut p = Self::import(root)?;
@@ -241,6 +249,7 @@ impl Project {
     fn import(root: PathBuf) -> Result<Self> {
         let mut p = Self {
             source_classes: None,
+            permanent_ids: vec![],
             review_manifest: None,
             review_decision: None,
             root,
@@ -538,11 +547,34 @@ impl Project {
             manifest, selection, events,
         ))?)))
     }
+    fn export_ids(&self) -> Result<Vec<String>> {
+        let mut keys = if self.root.join("review-classes.json").exists() {
+            serde_json::from_slice(&fs::read(self.root.join("review-classes.json"))?)?
+        } else {
+            self.source_classes.clone().unwrap_or_default()
+        };
+        if !self.permanent_ids.is_empty() {
+            ensure!(
+                self.permanent_ids.starts_with(&keys),
+                "Saved IDs disagree with the source dataset"
+            );
+            keys = self.permanent_ids.clone();
+        }
+        crate::ledger::append(
+            &mut keys,
+            self.classes
+                .iter()
+                .filter(|c| self.selected.contains(&c.key))
+                .map(|c| c.key.clone()),
+        );
+        Ok(keys)
+    }
     pub fn save(&self) -> Result<()> {
         #[derive(Serialize)]
         struct Saved<'a> {
             #[serde(flatten)]
             project: &'a Project,
+            permanent_ids: Vec<String>,
             review_decision: Option<String>,
         }
         let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
@@ -550,6 +582,7 @@ impl Project {
             &mut tmp,
             &Saved {
                 project: self,
+                permanent_ids: self.export_ids()?,
                 review_decision: self.decision()?,
             },
         )?;
@@ -605,18 +638,7 @@ impl Project {
     }
     pub fn export(&self, out: &Path) -> Result<usize> {
         ensure!(!out.exists(), "Choose a new export folder");
-        let mut keys = if self.root.join("review-classes.json").exists() {
-            serde_json::from_slice(&fs::read(self.root.join("review-classes.json"))?)?
-        } else {
-            self.source_classes.clone().unwrap_or_default()
-        };
-        crate::ledger::append(
-            &mut keys,
-            self.classes
-                .iter()
-                .filter(|c| self.selected.contains(&c.key))
-                .map(|c| c.key.clone()),
-        );
+        let keys = self.export_ids()?;
         ensure!(!self.selected.is_empty(), "Select at least one class");
         ensure!(
             !keys.is_empty() && keys.iter().all(|k| valid(k)),
@@ -667,6 +689,9 @@ impl Project {
             let mut marks = vec![];
             let mut labels = vec![];
             for b in &f.boxes {
+                if !self.selected.contains(&b.key) {
+                    continue;
+                }
                 let Some(idx) = keys.iter().position(|k| *k == b.key) else {
                     continue;
                 };
@@ -883,6 +908,30 @@ pub fn yaml(keys: &[String], splits: &BTreeSet<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_custom_ids_survive_toggles() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        image::RgbImage::new(32, 32).save(tmp.path().join("frame.png"))?;
+        let mut p = Project::open(tmp.path())?;
+        p.selected = [
+            "trooper_medic_sapphire".into(),
+            "trooper_ranged_sapphire".into(),
+        ]
+        .into();
+        p.save()?;
+        let mut q = Project::open(tmp.path())?;
+        q.selected = ["hero_6".into()].into();
+        q.save()?;
+        assert_eq!(
+            Project::open(tmp.path())?.export_ids()?,
+            [
+                "trooper_medic_sapphire",
+                "trooper_ranged_sapphire",
+                "hero_6"
+            ]
+        );
+        Ok(())
+    }
     #[test]
     fn reopen_select_and_export() -> Result<()> {
         let tmp = tempfile::tempdir()?;

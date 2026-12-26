@@ -71,7 +71,9 @@ fn validate(folder: &Path, mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> R
     let mut labeled = 0;
     let root = data::dataset(folder).canonicalize()?;
     ensure!(
-        !root.join("review-classes.json").exists() && !root.join("events.json").exists(),
+        !root.join("review-classes.json").try_exists()?
+            && !root.join("events.json").try_exists()?
+            && !root.join("events").try_exists()?,
         "Open the job in Annotate. Check all requested entities and export confirmed frames there."
     );
     let keys: Vec<String> = serde_json::from_slice(
@@ -87,6 +89,16 @@ fn validate(folder: &Path, mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> R
         !crate::ledger::check(&root, &keys)?,
         "Review legacy frames for expanded classes in Annotate before packaging"
     );
+    if root.join("report.json").try_exists()? {
+        let report = crate::library::read(&root.join("report.json"))?;
+        ensure!(
+            report.get("proposals").is_none()
+                && report.get("event_schema").is_none()
+                && report.get("event_holds").is_none()
+                && report["review_required"] != true,
+            "Unresolved review inventory"
+        );
+    }
     if root.join("replaylab-review.json").is_file() {
         data::Project::open(&root)?;
     }

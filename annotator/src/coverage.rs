@@ -51,8 +51,15 @@ pub fn report(job: &Path, selection: Option<&[String]>, goals: &Goals) -> Result
     let mut keys = vec![];
     let mut totals = BTreeMap::<String, (usize, usize)>::new();
     if found {
-        keys = ledger::keys(&root)?;
-        held = ledger::check(&root, &keys)?;
+        keys = if root.join("review-classes.json").try_exists()? {
+            held = true;
+            serde_json::from_value(read(&root.join("review-classes.json"))?)?
+        } else {
+            ledger::keys(&root)?
+        };
+        if !held {
+            held = ledger::check(&root, &keys)?;
+        }
         let automatic = root.join("report.json").try_exists()?;
         if automatic {
             crate::dataset::verify(&root, false)?;
@@ -169,7 +176,8 @@ fn candidates(rows: &[Value], time: u64, limit: usize) -> Vec<u32> {
         .take(limit)
         .collect()
 }
-fn recent(limit: usize) -> Result<Vec<u32>> {
+pub fn browse(limit: usize) -> Result<Vec<(u32, u64)>> {
+    ensure!((1..=100).contains(&limit), "Choose 1 to 100 matches");
     let response = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(25))
         .redirect(reqwest::redirect::Policy::none())
@@ -179,7 +187,18 @@ fn recent(limit: usize) -> Result<Vec<u32>> {
         .send()?
         .error_for_status()?;
     let rows: Vec<Value> = serde_json::from_reader(response.take(16 * 1024 * 1024))?;
-    Ok(candidates(&rows, now()?, limit))
+    Ok(candidates(&rows, now()?, limit)
+        .into_iter()
+        .map(|id| {
+            (
+                id,
+                rows.iter()
+                    .find(|r| r["match_id"] == id)
+                    .and_then(|r| r["duration_s"].as_u64())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect())
 }
 fn checkpoint(path: &Path, state: &mut Value, reason: &str) -> Result<()> {
     state["reason"] = json!(reason);
@@ -251,6 +270,7 @@ impl Collect {
             )
         };
         let mut discovered = false;
+        ensure!(ids.iter().all(|id| *id > 0), "Invalid match ID");
         let reason = loop {
             let stats = report(job, Some(&selected), &self.goals)?;
             state["coverage"] = stats.clone();
@@ -281,7 +301,7 @@ impl Collect {
                 }
                 state["last_request"] = json!(now()?);
                 checkpoint(&state_path, &mut state, "discovery pending")?;
-                for id in recent(self.discover)? {
+                for (id, _) in browse(self.discover)? {
                     if !pool.contains(&id) {
                         pool.push(id);
                     }
