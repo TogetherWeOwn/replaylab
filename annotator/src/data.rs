@@ -33,6 +33,8 @@ pub struct Frame {
     pub split: String,
     group: String,
     hash: String,
+    #[serde(default)]
+    replay: events::Replay,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Project {
@@ -42,6 +44,8 @@ pub struct Project {
     pub frames: Vec<Frame>,
     pub selected: BTreeSet<String>,
     pub current: usize,
+    #[serde(default)]
+    source_classes: Option<Vec<String>>,
 }
 pub fn valid(key: &str) -> bool {
     key.len() <= 96
@@ -76,9 +80,6 @@ pub fn catalogue() -> Result<Vec<Class>> {
         "../../studio/catalog.json"
     ))?);
     Ok(list)
-}
-fn read_json(path: &Path) -> Result<Value> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 fn scan(root: &Path, frames: &mut Vec<Frame>, depth: usize) -> Result<()> {
     ensure!(depth < 20, "Choose the image or dataset folder directly");
@@ -116,14 +117,6 @@ fn scan(root: &Path, frames: &mut Vec<Frame>, depth: usize) -> Result<()> {
             if file == "ids.png" || file.starts_with("frame.") && file != "frame.png" {
                 continue;
             }
-            let mut group = String::new();
-            let pending = path.with_file_name("pending.json");
-            if file == "frame.png" && pending.exists() {
-                let meta = read_json(&pending)?;
-                if let Some(id) = meta["match_id"].as_u64() {
-                    group = id.to_string()
-                }
-            }
             let split = path
                 .ancestors()
                 .filter_map(|p| p.file_name()?.to_str())
@@ -131,17 +124,11 @@ fn scan(root: &Path, frames: &mut Vec<Frame>, depth: usize) -> Result<()> {
                 .unwrap_or("train")
                 .to_string();
             let digest = hash(&fs::read(&path)?);
-            let manifest = path.with_file_name("orb-shots.json");
-            if group.is_empty() && manifest.is_file() {
-                group = hash(&fs::read(manifest)?);
-            }
-            if group.is_empty() {
-                group = digest.clone()
-            }
             frames.push(Frame {
                 path,
+                group: digest.clone(),
                 hash: digest,
-                group,
+                replay: events::Replay::default(),
                 split,
                 confirmed: false,
                 boxes: vec![],
@@ -196,9 +183,30 @@ impl Project {
                     "Invalid saved path or split"
                 );
             }
+            let source = p.source_project()?;
+            p.refresh(source.as_ref())?;
+            if let Some(source) = source {
+                p.source_classes = source.source_classes;
+            }
             return Ok(p);
         }
+        let mut p = Self::import(root)?;
+        p.refresh(None)?;
+        Ok(p)
+    }
+
+    fn refresh(&mut self, source: Option<&Project>) -> Result<()> {
+        let identities = self.provenance(source)?;
+        for (f, (replay, group)) in self.frames.iter_mut().zip(identities) {
+            f.replay = replay;
+            f.group = group;
+        }
+        Ok(())
+    }
+
+    fn import(root: PathBuf) -> Result<Self> {
         let mut p = Self {
+            source_classes: None,
             root,
             classes: catalogue()?,
             frames: vec![],
@@ -208,6 +216,16 @@ impl Project {
         if p.root.join("classes.json").exists() {
             let names: Vec<String> =
                 serde_json::from_slice(&fs::read(p.root.join("classes.json"))?)?;
+            let audit = fs::read_to_string(p.root.join("audit.jsonl"))?;
+            let rows = audit
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<serde_json::Result<Vec<Value>>>()?;
+            let splits = rows
+                .iter()
+                .filter_map(|row| row["split"].as_str())
+                .collect();
+            check_yaml(&p.root, &names, &splits)?;
             for key in &names {
                 if !p.classes.iter().any(|c| c.key == *key) {
                     p.add_class(key)?;
@@ -226,9 +244,7 @@ impl Project {
                 );
                 p.selected = requested.into_iter().collect();
             }
-            let audit = fs::read_to_string(p.root.join("audit.jsonl"))?;
-            for line in audit.lines() {
-                let row: Value = serde_json::from_str(line)?;
+            for row in rows {
                 let split = row["split"].as_str().context("Missing split")?;
                 let id = row["id"].as_str().context("Missing id")?;
                 ensure!(
@@ -249,6 +265,7 @@ impl Project {
                 );
                 let (w, h) = image::image_dimensions(&path)?;
                 let mut boxes = vec![];
+                check_audit(&row, &txt, &names)?;
                 for l in txt.lines() {
                     let item = preview::Label::parse(l, names.len())?;
                     boxes.push(Label {
@@ -265,7 +282,18 @@ impl Project {
                     .map(|m| m.to_string())
                     .or_else(|| row["group"].as_str().map(String::from))
                     .context("Missing match")?;
+                let replay = events::Replay {
+                    match_id: serde_json::from_value(row["match"].clone())?,
+                    demo_sha256: serde_json::from_value(row["recording"].clone())?,
+                };
+                if let Some(claim) = row["group"].as_str() {
+                    ensure!(
+                        !claim.is_empty() && claim == group,
+                        "Conflicting replay group"
+                    );
+                }
                 p.frames.push(Frame {
+                    replay,
                     path,
                     boxes,
                     split: split.into(),
@@ -274,6 +302,7 @@ impl Project {
                     hash: digest,
                 });
             }
+            p.source_classes = Some(names);
         } else {
             scan(&p.root, &mut p.frames, 0)?;
             p.frames.sort_by(|a, b| a.path.cmp(&b.path));
@@ -283,6 +312,90 @@ impl Project {
         ensure!(!p.frames.is_empty(), "No clean PNG or JPEG images found");
         Ok(p)
     }
+    fn source_project(&self) -> Result<Option<Self>> {
+        if self.source_classes.is_none()
+            && !self.root.join("classes.json").exists()
+            && !self.root.join("audit.jsonl").is_file()
+        {
+            return Ok(None);
+        }
+        ensure!(
+            self.root.join("classes.json").is_file(),
+            "Missing source classes"
+        );
+        let source = Self::import(self.root.clone())?;
+        if let Some(names) = &self.source_classes {
+            ensure!(
+                Some(names) == source.source_classes.as_ref(),
+                "Source classes changed"
+            );
+        }
+        Ok(Some(source))
+    }
+
+    fn provenance(&self, source: Option<&Project>) -> Result<Vec<(events::Replay, String)>> {
+        let mut recordings = BTreeMap::new();
+        let mut matches = BTreeMap::new();
+        let mut result = Vec::new();
+        let originals = source
+            .into_iter()
+            .flat_map(|p| &p.frames)
+            .map(|f| (&f.path, f))
+            .collect::<BTreeMap<_, _>>();
+        for f in &self.frames {
+            let mut replay = f.replay.clone();
+            let mut group = &f.group;
+            if source.is_some() {
+                let original = originals.get(&f.path).context("Missing source frame")?;
+                group = &original.group;
+                replay.merge(original.replay.clone())?;
+                ensure!(original.hash == f.hash, "Source image changed");
+                for b in f.boxes.iter().filter(|b| b.source == "imported") {
+                    ensure!(
+                        original.boxes.iter().any(|o| o.key == b.key
+                            && o.bbox == b.bbox
+                            && (b.original_xywh.is_none() || b.original_xywh == o.original_xywh)),
+                        "Saved class differs from source"
+                    );
+                }
+            }
+
+            if let Ok(id) = group.parse() {
+                replay.merge(events::Replay {
+                    match_id: Some(id),
+                    demo_sha256: None,
+                })?;
+            }
+            replay.merge(events::metadata(&f.path, &f.hash)?.0)?;
+            if let (Some(id), Some(demo)) = (replay.match_id, &replay.demo_sha256) {
+                ensure!(
+                    recordings
+                        .insert(demo.clone(), id)
+                        .is_none_or(|old| old == id)
+                        && matches
+                            .insert(id, demo.clone())
+                            .is_none_or(|old| old == *demo),
+                    "Conflicting replay identity"
+                );
+            }
+            result.push((replay, group.clone()));
+        }
+        for (replay, group) in &mut result {
+            if let Some(id) = replay.match_id.or_else(|| {
+                replay
+                    .demo_sha256
+                    .as_ref()
+                    .and_then(|d| recordings.get(d).copied())
+            }) {
+                replay.match_id = Some(id);
+                *group = id.to_string();
+            } else if let Some(demo) = &replay.demo_sha256 {
+                *group = format!("demo-{demo}");
+            }
+        }
+        Ok(result)
+    }
+
     pub fn save(&self) -> Result<()> {
         let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer(&mut tmp, self)?;
@@ -339,6 +452,8 @@ impl Project {
             !keys.is_empty() && keys.iter().all(|k| valid(k)),
             "Select at least one class"
         );
+        let source = self.source_project()?;
+        let identities = self.provenance(source.as_ref())?;
         let stage = tempfile::tempdir_in(
             out.parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -352,8 +467,9 @@ impl Project {
         fs::create_dir(dest.join("previews"))?;
         for (i, f) in self.frames.iter().enumerate().filter(|(_, f)| f.confirmed) {
             let s = &f.split;
+            let (replay, group) = &identities[i];
             ensure!(
-                split_ok(s) && groups.insert(&f.group, s).is_none_or(|old| old == s),
+                split_ok(s) && groups.insert(group, s).is_none_or(|old| old == s),
                 "Mixed split for a replay"
             );
             let bytes = fs::read(&f.path)?;
@@ -417,7 +533,7 @@ impl Project {
             writeln!(
                 audit,
                 "{}",
-                json!({"id":id,"split":s,"group":f.group,"image":hash(&fs::read(png)?),"labels":hash(txt.as_bytes()),"boxes":labels,"reviewed":true})
+                json!({"id":id,"split":s,"group":group,"match":replay.match_id,"recording":replay.demo_sha256,"image":hash(&fs::read(png)?),"labels":hash(txt.as_bytes()),"boxes":labels,"reviewed":true})
             )?;
             splits.insert(s.as_str());
         }
@@ -429,6 +545,51 @@ impl Project {
         Ok(seen.len())
     }
 }
+fn source_yaml(keys: &[String], splits: &BTreeSet<&str>) -> String {
+    let mut s = String::new();
+    for k in ["train", "val", "test"] {
+        let dir = if splits.contains(k) {
+            format!("images/{k}")
+        } else {
+            "null".into()
+        };
+        s += &format!("{k}: {dir}\n");
+    }
+    s += "names:\n";
+    for (i, key) in keys.iter().enumerate() {
+        s += &format!("  {i}: {key}\n")
+    }
+    s
+}
+pub fn check_yaml(root: &Path, keys: &[String], splits: &BTreeSet<&str>) -> Result<()> {
+    let existing = fs::read_to_string(root.join("data.yaml"))?.replace("\r\n", "\n");
+    ensure!(
+        existing == yaml(keys, splits) || existing == source_yaml(keys, splits),
+        "data.yaml differs from the exported classes or splits"
+    );
+    Ok(())
+}
+
+fn check_audit(row: &Value, txt: &str, names: &[String]) -> Result<()> {
+    for (field, key) in [("objects", "class"), ("boxes", "key")] {
+        if let Some(items) = row.get(field) {
+            let items = items.as_array().context("Invalid audit annotations")?;
+            ensure!(
+                items.len() == txt.lines().count(),
+                "Audit label count differs"
+            );
+            for (item, line) in items.iter().zip(txt.lines()) {
+                let label = preview::Label::parse(line, names.len())?;
+                ensure!(
+                    item[key] == names[label.cls],
+                    "Audit class differs from label"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn yaml(keys: &[String], splits: &BTreeSet<&str>) -> String {
     let mut y = String::new();
     for s in ["train", "val", "test"] {
@@ -575,6 +736,39 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_partial_identity_and_reject_ambiguous_metadata() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        capture_pair(root, ["frame.json"; 2], [7, 7])?;
+        let file = root.join("val/frame.json");
+        let mut row: Value = serde_json::from_slice(&fs::read(&file)?)?;
+        row.as_object_mut().unwrap().remove("match_id");
+        fs::write(&file, row.to_string())?;
+        let mut p = Project::open(root)?;
+        p.set_split("test");
+        assert!(p.frames.iter().all(|f| f.split == "test"));
+        row["match_id"] = json!(8);
+        fs::write(&file, row.to_string())?;
+        assert!(Project::open(root).is_err());
+        row["match_id"] = json!(7);
+        row["demo_sha256"] = json!("different");
+        fs::write(&file, row.to_string())?;
+        assert!(Project::open(root).is_err());
+        row["demo_sha256"] = json!("demo-7");
+        fs::write(&file, json!([row, row]).to_string())?;
+        assert!(Project::open(root).is_err());
+        row["png_hash"] = json!("unrelated");
+        fs::write(&file, row.to_string())?;
+        assert!(Project::open(root).is_err());
+        fs::remove_file(&file)?;
+        fs::write(root.join("val/orb-shots.json"), json!([row]).to_string())?;
+        let mut custom = Project::open(root)?;
+        custom.set_split("test");
+        assert_eq!(custom.frames[1].split, "val");
+        Ok(())
+    }
+
+    #[test]
     fn distinct_replays_package_but_conflicting_claims_fail() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -596,7 +790,7 @@ mod tests {
         crate::platform::package(&out, &zip)?;
         let mut archive = zip::ZipArchive::new(fs::File::open(zip)?)?;
         assert!(archive.by_name("images/val/review-000001.png").is_ok());
-        let mut row = read_json(&root.join("train/pending.json"))?;
+        let mut row: Value = serde_json::from_slice(&fs::read(root.join("train/pending.json"))?)?;
         row["match_id"] = json!(2);
         fs::write(root.join("train/frame.json"), row.to_string())?;
         assert!(Project::open(root).is_err());
@@ -623,7 +817,10 @@ mod tests {
         fs::write(&audit, row.to_string())?;
         let classes = root.join("classes.json");
         let yaml = root.join("data.yaml");
-        fs::write(&yaml, "train: images/train\nval: null\ntest: null\nnames:\n  0: walker\n  1: patron_amber\n")?;
+        fs::write(
+            &yaml,
+            "train: images/train\nval: null\ntest: null\nnames:\n  0: walker\n  1: patron_amber\n",
+        )?;
         let swapped = r#"["patron_amber","walker"]"#;
         fs::write(&classes, swapped)?;
         assert!(Project::open(root).is_err());
@@ -637,19 +834,42 @@ mod tests {
         fs::write(&classes, swapped)?;
         assert!(Project::open(root).is_err());
         assert!(p.export(&root.join("bad")).is_err());
-        fs::write(&yaml, "train: images/train\nval: null\ntest: null\nnames:\n  0: patron_amber\n  1: walker\n")?;
+        fs::write(
+            &yaml,
+            "train: images/train\nval: null\ntest: null\nnames:\n  0: patron_amber\n  1: walker\n",
+        )?;
         assert!(Project::open(root).is_err());
         row["objects"][0]["class"] = json!("patron_amber");
         fs::write(&audit, row.to_string())?;
         assert!(Project::open(root).is_err());
+        let mut old = serde_json::to_value(&p)?;
+        old.as_object_mut().unwrap().remove("source_classes");
+        fs::write(root.join(STATE), old.to_string())?;
+        assert!(Project::open(root).is_err());
         fs::remove_file(root.join(STATE))?;
         let mut q = Project::open(root)?;
         q.frames[0].boxes.clear();
+        q.add_class("custom_target")?;
+        q.selected.insert("custom_target".into());
+        q.frames[0].boxes.push(Label {
+            key: "custom_target".into(),
+            bbox: [5, 5, 20, 20],
+            source: "manual".into(),
+            original_xywh: None,
+        });
         q.frames[0].confirmed = true;
         q.save()?;
         let corrected = root.join("corrected");
         Project::open(root)?.export(&corrected)?;
-        assert!(fs::read(corrected.join("labels/train/review-000000.txt"))?.is_empty());
+        assert_eq!(
+            Project::open(&corrected)?.frames[0].boxes[0].key,
+            "custom_target"
+        );
+        let file = corrected.join("audit.jsonl");
+        let mut evidence: Value = serde_json::from_slice(&fs::read(&file)?)?;
+        evidence["boxes"][0]["key"] = json!("walker");
+        fs::write(file, evidence.to_string())?;
+        assert!(Project::open(&corrected).is_err());
         Ok(())
     }
 

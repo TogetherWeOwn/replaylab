@@ -1,7 +1,7 @@
 //! Review suggestions only. A replay projection is not a visible silhouette.
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -76,38 +76,97 @@ impl Target {
     }
 }
 
-fn capture(path: &Path) -> Result<Option<(Capture, Vec<u8>)>> {
-    let dir = path.parent().context("Missing image directory")?;
-    let pending = dir.join("pending.json");
-    let single = path.with_extension("json");
-    let shots = dir.join("orb-shots.json");
-    let file = if path.file_name().is_some_and(|s| s == "frame.png") && pending.is_file() {
-        pending
-    } else if shots.is_file() {
-        shots
-    } else if single.is_file() {
-        single
-    } else {
-        return Ok(None);
-    };
-    let data: Value = serde_json::from_slice(&fs::read(file)?)?;
-    if !(data.is_array() || data["requested"]["identity"].is_string()) {
-        return Ok(None);
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Replay {
+    pub match_id: Option<u64>,
+    pub demo_sha256: Option<String>,
+}
+
+impl Replay {
+    pub fn merge(&mut self, other: Self) -> Result<()> {
+        if let Some(id) = other.match_id {
+            ensure!(
+                self.match_id.replace(id).is_none_or(|old| old == id),
+                "Conflicting match IDs"
+            );
+        }
+        if let Some(demo) = other.demo_sha256 {
+            ensure!(
+                !demo.is_empty() && self.demo_sha256.as_ref().is_none_or(|old| old == &demo),
+                "Conflicting recordings"
+            );
+            self.demo_sha256 = Some(demo);
+        }
+        Ok(())
     }
+}
+
+pub fn metadata(path: &Path, hash: &str) -> Result<(Replay, Option<Value>)> {
+    let mut replay = Replay::default();
+    let mut event = None;
+    let single = path.with_extension("json");
+    let pending = path.with_file_name("pending.json");
+    let shots = path.with_file_name("orb-shots.json");
+    for file in [&single, &pending, &shots]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        if !file.is_file() {
+            continue;
+        }
+        let data: Value = serde_json::from_slice(&fs::read(file)?)?;
+        let rows = data
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(&data));
+        let mut matched = false;
+        for row in rows {
+            let digest = row.get("png_hash").or_else(|| row.get("png_sha256"));
+            if digest.is_none()
+                && row["requested"]["identity"].is_null()
+                && row.get("match_id").is_none()
+                && row.get("demo_sha256").is_none()
+            {
+                continue;
+            }
+            if digest.is_none_or(|d| d != hash) {
+                ensure!(
+                    data.is_array()
+                        || (file != &single && !(file == &pending && path.ends_with("frame.png"))),
+                    "Capture hash mismatch"
+                );
+                continue;
+            }
+            ensure!(
+                row.get("png_sha256").is_none_or(|d| d == hash),
+                "Conflicting image hashes"
+            );
+            ensure!(!matched, "Multiple events claim this capture");
+            matched = true;
+            replay.merge(Replay::deserialize(row)?)?;
+            if row["source"].is_object() {
+                replay.merge(Replay {
+                    match_id: serde_json::from_value(row["source"]["match"].clone())?,
+                    demo_sha256: serde_json::from_value(row["source"]["recording"].clone())?,
+                })?;
+            }
+            if row["requested"]["identity"].is_string() {
+                ensure!(
+                    event.as_ref().is_none_or(|old| old == row),
+                    "Conflicting capture events"
+                );
+                event = Some(row.clone());
+            }
+        }
+    }
+    Ok((replay, event))
+}
+
+fn capture(path: &Path) -> Result<Option<(Capture, Vec<u8>)>> {
     let bytes = fs::read(path)?;
     let hash = format!("{:x}", Sha256::digest(&bytes));
-    let entry = if let Some(items) = data.as_array() {
-        let mut matched = items.iter().filter(|v| v["png_hash"] == hash);
-        let Some(v) = matched.next() else {
-            return Ok(None);
-        };
-        ensure!(
-            matched.next().is_none(),
-            "Multiple events claim this capture"
-        );
-        v
-    } else {
-        &data
+    let Some(entry) = metadata(path, &hash)?.1 else {
+        return Ok(None);
     };
     if !matches!(
         entry["requested"]["identity"].as_str(),
@@ -115,7 +174,7 @@ fn capture(path: &Path) -> Result<Option<(Capture, Vec<u8>)>> {
     ) {
         return Ok(None);
     }
-    let c: Capture = serde_json::from_value(entry.clone())?;
+    let c: Capture = serde_json::from_value(entry)?;
     let t = &c.requested;
     ensure!(
         c.png_hash == hash
