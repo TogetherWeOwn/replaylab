@@ -339,4 +339,15 @@ mod tests {
         assert!(destination(&t.path().join("safe/output"), &[&input]).is_ok());
         Ok(())
     }
+    #[test]
+    fn missing_components_cannot_disguise_a_source_directory() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let input = t.path().join("input");
+        std::fs::create_dir(&input)?;
+        let path = t.path().join("missing/../input/new/out");
+        assert!(destination(&path, &[&input]).is_err());
+        assert!(!input.join("new").exists());
+        assert!(!t.path().join("missing").exists());
+        Ok(())
+    }
 }
