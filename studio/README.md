@@ -65,7 +65,7 @@ The previews are separate from the images the trainer reads. For large jobs add 
 
 Use the plan command to see how many views the profile requests before starting a large job. A count of camera attempts includes views that the engine may reject. The planner samples distinct moments first. It then groups angles at the same tick for long queues. The capture log shows progress in PowerShell and in Activity.
 
-Scene sharing is on by default. Cameras can share one game load only if the recording, build, replay tick and engine tick are identical. Each angle gets a new engine image, depth measurements and checks. A camera that needs a fresh scene is retried in isolation. Set "share_scene" to false or clear **Share scenes across cameras** to force independent loads.
+Scene sharing is on by default. Cameras can share one game load only if the recording, build, replay tick and engine tick are identical. Each angle gets a new engine image, depth measurements and checks. A camera that needs a fresh scene is retried in isolation. Set `"share_scene": false` in the profile to load each camera independently.
 
 If interrupted, rerun with the original profile and output path. Keep the original executables when upgrading an existing installation. To finish work started by an earlier replaylab-studio.exe, keep a copy beside the new one as replaylab-previous.exe. Each batch checks the executable digest before it resumes. Leave the work folder in place. Native review records include absolute paths. You can copy a completed dataset folder separately.
 
@@ -90,7 +90,7 @@ Browse shows recent completed public matches. The API can list a match before Va
 
 Edit custom.json. Use keys from the entities command. For example, set "classes" to ["neutral_bookmoth", "neutral_library_watcher"]. The default ["*"] keeps the original 63 classes and their numbering. Choose **Auto** or ["all"] for those classes plus seven objectives. To filter an existing dataset, choose another output folder. Filtering can only keep classes present in the export.
 
-On client 6965, Steam build 27678042, **Objectives** selects guardian_amber, guardian_sapphire, base_guardian_amber, base_guardian_sapphire, walker, patron_amber and patron_sapphire. Choose **None** and select individual entries to mix roles. For example, use ["walker", "summon_skeleton"] for Walkers and Graves's skeletons.
+On client 6965, Steam build 27678042, the seven measured objective keys are `guardian_amber`, `guardian_sapphire`, `base_guardian_amber`, `base_guardian_sapphire`, `walker`, `patron_amber` and `patron_sapphire`. Choose **None** and select individual entries to mix roles. For example, use ["walker", "summon_skeleton"] for Walkers and Graves's skeletons.
 
 The five recorded matches contain bullet health losses for each of those objective classes. Automatic labels require a known unit, team and model, a living actor, a verified visible mask and, for Patrons, the original form. The label describes a visible unit of a damageable class. It does not certify vulnerability to a particular player's shot at that instant. The planner still samples existing fights. A selected objective may never appear. Shrines use a separate building stream outside these actor masks.
 
@@ -100,7 +100,7 @@ The five recorded matches contain bullet health losses for each of those objecti
 
 - matches lists IDs. files accepts absolute .dem paths. JSON accepts forward slashes on Windows. Set download to true to fetch missing IDs.
 - validation and test list whole match IDs. The other matches go to train. Use distinct matches for validation. A single training recording has no independent validation split.
-- encounters chooses all, neutrals, troopers, or summons. This chooses fights. Classes control which visible entities receive labels, including bystanders.
+- `encounters` chooses all fights or those with neutrals, troopers or summons. `classes` tells the renderer which supported actors and items to draw, including bystanders. Check an early preview for stray particles and missing targets. Filtering an existing dataset only changes its labels.
 - size selects 320 or 640 square with padding, or 1280 for native 1280 by 720 images.
 - start is inclusive. stop is exclusive. min_gap sets the minimum ticks between views of the same target class and screen zone. A second has 64 ticks. The free-camera planner chooses fight moments. It cannot provide an arbitrary view on every replay tick.
 - study_stride selects every Nth distinct candidate moment for the expensive pose analysis. Use 1 for full coverage. A larger value can miss a rare class.
@@ -154,8 +154,6 @@ From the studio folder in PowerShell, use these commands with your own paths.
 For a mixed profile, use `"classes": ["walker", "soul_ready", "deadhead"]`. For the complete list use `["everything"]`. The CLI prints the command to continue in Annotate.
 
 For a manual transfer, upload the ZIP in the Datasets section of Ultralytics Platform. For direct transfer, use **Platform** in Annotate. Check the detection classes and image counts there before starting training. The root data.yaml references only clean images and their matching YOLO labels. The ZIP excludes previews, replay files, review notes and paths on your computer. The ZIP command and **Ultralytics ZIP** button work offline. Neither starts a cloud operation.
-
-To build the Rust editor, run `cargo build --manifest-path annotator/Cargo.toml --release --locked` from the project root. Copy annotator/target/release/replaylab-annotate.exe beside replaylab.exe. The editor and ZIP writer run independently of Python.
 
 ## Run the Rust library commands
 
@@ -312,11 +310,13 @@ Continuous mode exits nonzero when review is needed, a limit is reached or the q
 
 Discovery requires a profile with `download` enabled and a `--discover` value from 1 to 100. Each refresh takes up to that many unseen IDs from the latest feed. For a bounded run, specify a positive `--max-downloads`. Two consecutive empty refreshes end a bounded run. The default `--max-pages` allows eight continuous discovery attempts per job. Throttled requests and interrupted downloads count as attempts. The default request interval is ten seconds. Verified local recordings can resume without another download. An unavailable ID retains its reason and becomes eligible if its recording later appears locally.
 
-To keep requesting new public matches, use a fresh work folder and run the first two commands once. The Small + souls preset adds the open shell to the small gun targets. Use `shootable-small` for gun damage only. To omit Abrams too, append `--exclude hero_6` to `init`. Inspect the saved class keys before starting.
+To keep requesting new public matches, use a fresh folder and run the first two commands once. The example selects gun targets without large NPCs. To omit Abrams too, append `--exclude hero_6` to `init`. Inspect the saved class keys before starting.
+
+Use `shootable-small-with-souls` to add open shells only after checking a visible proposal. A game replay showed a shell at tick 5448 of match 160831926 that the offline renderer missed. A missing shell stays out of the labels and can leave the collection short indefinitely.
 
 ~~~powershell
 New-Item -ItemType Directory -Path .\Collection
-.\rust.cmd init .\Collection\small.json --preset shootable-small-with-souls --download --budget-gib 48 --reserve-gib 5
+.\rust.cmd init .\Collection\small.json --preset shootable-small --download --budget-gib 48 --reserve-gib 5
 (Get-Content .\Collection\small.json -Raw | ConvertFrom-Json).classes
 $job = '.\Collection\dataset'
 $collect = @('collect', '.\Collection\small.json', $job, '--continuous', '--discover', '20', '--until-covered', '--positives', '1500', '--instances', '10000')
