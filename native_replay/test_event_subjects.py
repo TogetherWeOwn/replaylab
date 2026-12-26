@@ -11,6 +11,17 @@ from client_plan import EventSubject, Subject, ViewRejected
 
 
 class EventFrames(unittest.TestCase):
+    def test_deadhead_has_its_own_render_identity(self):
+        label = b"npc_necro_hauntingskull"
+        for name in ("CNecro_HauntingSkullEntity@@", "C_Necro_HauntingSkullEntity@@"):
+            self.assertEqual(
+                actor_kind(name, label, 3267, 13), "CNecro_HauntingSkullEntity"
+            )
+            with self.assertRaises(ValueError):
+                actor_kind(name, b"npc_other")
+        with self.assertRaises(ValueError):
+            actor_kind("CNPC_Unknown@@", label)
+
     def test_event_and_observer_need_identity_without_model(self):
         for tick, slot, serial in [(28280, 3381, 732), (41200, 3402, 818)]:
             p = SimpleNamespace(
@@ -47,6 +58,12 @@ class EventFrames(unittest.TestCase):
                     observed = subjects_at(p, pair, final=final)
                     self.assertEqual(observed[1]["identity"], "orb_window")
                     self.assertEqual(observed[1]["event_class"], "C_ItemXP@@")
+                    closed = EventSubject(
+                        slot, serial, (1, 2, 3), "orb_closed", tick, tick + 10
+                    )
+                    before = subjects_at(p, (hero, closed), final=final)
+                    self.assertEqual(before[1]["identity"], "orb_closed")
+                    self.assertEqual(before[1]["event_class"], "C_ItemXP@@")
                 with self.assertRaisesRegex(ValueError, "no drawable pose"):
                     subjects_at(p, (hero,))
                 runtime.return_value = "C_Wrong@@"

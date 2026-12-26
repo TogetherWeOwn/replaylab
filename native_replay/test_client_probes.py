@@ -456,6 +456,29 @@ class Draw(unittest.TestCase):
             client_glass.verify(folder, dict(record, glass=samples[1:2]), receipt)
 
     @patch("client_probes.measurement_layout", return_value=object())
+    @patch("client_probes.show")
+    @patch("client_probes.cast")
+    def test_deselected_actor_is_never_drawn(self, cast, show, _layout):
+        hero = Instance(95, 300, "CCitadelPlayerPawn", 2, 6, None, "m", (1, 2, 3), True)
+        medic = Instance(100, 4, "CNPC_Trooper", 3, None, 45, "m", (4, 5, 6), True)
+        enemy = Instance(101, 2, "CNPC_Trooper", 2, None, 45, "m", (7, 8, 9), True)
+        cast.return_value = [hero, medic, enemy]
+        selected = {"classes": ["trooper_medic_sapphire"], "units": {"45": [3]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            m = Measurements(None, Path(tmp), selection=selected)
+            for step in (m.first - 2, m.first, m.first + 1):
+                m.begin(None, step)
+                self.assertEqual(m.hidden, [hero, enemy])
+                self.assertFalse(show.call_args.args[-1])
+                m.restore(None)
+                self.assertTrue(show.call_args.args[-1])
+            m.passes.append({})
+            m.begin(None, m.first + STRIDE)
+            self.assertEqual(m.hidden, [hero, medic, enemy])
+            m.restore(None)
+            self.assertFalse(m.hidden)
+
+    @patch("client_probes.measurement_layout", return_value=object())
     @patch("client_probes.read_depth", return_value=bytes(640 * 4))
     @patch("client_probes.show")
     @patch("client_probes.cast")

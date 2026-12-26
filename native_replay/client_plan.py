@@ -155,7 +155,7 @@ def shot_for(
         source["snapshots"] = row["event"]["snapshots"]
         hero, target = source["snapshots"]
         require(
-            row["identity"] in ("orb_window", "deadhead")
+            row["identity"] in ("orb_window", "orb_closed", "deadhead")
             and row["mode"] == "fly"
             and row["clear"] == 15
             and row["mask"] == row["foreground"] == row["other_candidates"] == 0

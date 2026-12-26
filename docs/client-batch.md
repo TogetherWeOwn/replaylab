@@ -24,6 +24,19 @@ $work = "D:\ReplayLabReview"
 * Only `--download` looks for new public recordings. Both the match count and the lookups are upper limits. A public feed may have no compatible recordings. Some downloads use HTTP. A local digest detects later edits but cannot authenticate an unsigned source.
 * By default ReplayLab takes the first three cameras in each verified plan queue, or fewer if the queue is shorter. `--limit` accepts 1 through 32 and counts attempts, including held views. `--per-zone` controls how many entries to plan per screen region for a fresh study.
 * `--no-spectator-glow` asks the client to turn off its spectator highlights for players and troopers. ReplayLab checks those settings during measurement on supported builds. Inspect other effects in the original color image.
+* `--render-classes trooper_medic_sapphire,trooper_ranged_sapphire` keeps those two teams and roles in the capture. Use it with `--no-spectator-glow`. The client hides unselected heroes, NPCs and Deadheads before each draw, including warmup and depth measurement. ReplayLab checks the selected classes, removed actor IDs and measured pixels before export. The map stays intact. Particle effects and props need separate checks. An existing batch retains its original choice on resume.
+
+## Check a short-lived target
+
+Use an index made with `--npcs --event-evidence --stride 8` from the same recording and game build. For a Deadhead, run the following command on a recording with a verified bullet hit.
+
+```powershell
+& $lab event-batch $index "$work\skulls" --match-id 160831926 --kind deadhead --render-classes deadhead --limit 2
+```
+
+The renderer checks the skull's lifetime, health, state and team against a gun hit. A measured example requires a single visible body with a matching identity across repeated depth passes. Open the resulting frame alongside its recorded bounds before a large run.
+
+For an orb, choose `--kind orb --render-classes soul_ready` for the open window or `--kind orb --before --render-classes soul_closed` for the earlier closed window. The launch clock selects a candidate. A camera with no visible shell cannot supply a box. Keep the two states separate.
 
 ## Trace hero positions and aim
 

@@ -142,6 +142,38 @@ fn sample_definitions() -> String {
 }
 
 #[test]
+fn rendering_uses_the_selected_teams_and_resolves_unified_roles() -> Result<()> {
+    let catalog = Catalog {
+        definitions: parse(&format!(
+            "{}\tnpc_boss_tier2 =\n\t{{\n\t}}\n",
+            sample_definitions()
+        ))?,
+        digest: String::new(),
+        source: install::Source {
+            build: 1,
+            client: 6938,
+            revision: 1,
+            hashes: Map::new(),
+        },
+    };
+    let selected = catalog.render_units(&[
+        "trooper_medic_sapphire".into(),
+        "trooper_ranged_amber".into(),
+        "walker".into(),
+    ]);
+    assert_eq!(selected[&token("trooper_medic")], [3]);
+    assert_eq!(selected[&token("trooper_normal")], [2]);
+    assert_eq!(selected[&token("npc_boss_tier2")], [2, 3]);
+    assert_eq!(selected.len(), 3);
+    assert!(
+        catalog
+            .render_units(&["hero_6".into(), "soul_closed".into()])
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
 fn prepared_units_must_match_the_map_source_digest_and_damage_policy() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path();
@@ -407,6 +439,25 @@ impl Catalog {
                 [2, 3, 4]
                     .into_iter()
                     .filter_map(|t| identification(&d.name, t))
+            })
+            .collect()
+    }
+
+    pub(crate) fn render_units(&self, classes: &[String]) -> Map<u32, Vec<u8>> {
+        let keys: Set<_> = classes.iter().map(String::as_str).collect();
+        self.definitions
+            .iter()
+            .filter_map(|(&token, def)| {
+                let teams = [0, 2, 3, 4]
+                    .into_iter()
+                    .filter(|&team| {
+                        keys.contains(def.name.as_str())
+                            || identification(&def.name, u32::from(team)).is_some_and(|role| {
+                                keys.contains(role.as_str()) || keys.contains(visual(&role))
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                (!teams.is_empty()).then_some((token, teams))
             })
             .collect()
     }

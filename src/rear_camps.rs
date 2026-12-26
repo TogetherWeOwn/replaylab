@@ -82,6 +82,8 @@ fn same_actor(a: &Actor, x: &Entity) -> bool {
         && matches!(x.get_property("m_iTeamNum"), Ok(FieldValue::Unsigned8(team)) if *team == a.team)
         && if let Some(hero) = a.hero {
             uint(x, "m_CCitadelHeroComponent.m_spawnedHero.m_nHeroID") == Some(hero)
+        } else if a.kind == "CNecro_HauntingSkullEntity" {
+            a.token == Some(0) && uint(x, "m_nSubclassID").is_none_or(|v| v == 0)
         } else {
             uint(x, "m_nSubclassID") == a.token
         }
@@ -91,7 +93,9 @@ fn check_cast(c: &Context, actors: &[Actor]) -> Result<BTreeSet<u16>> {
     let mut living = BTreeSet::new();
     let mut recorded = c.entities().iter().filter(|x| {
         let name = x.class().name();
-        !x.left_stream() && (name == "CCitadelPlayerPawn" || name.starts_with("CNPC_"))
+        !x.left_stream()
+            && (matches!(name, "CCitadelPlayerPawn" | "CNecro_HauntingSkullEntity")
+                || name.starts_with("CNPC_"))
     });
     for a in actors {
         let x = recorded.next().context("Missing recorded actor")?;

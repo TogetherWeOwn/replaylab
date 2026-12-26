@@ -369,6 +369,18 @@ fn reconstruct(
         &mut ids,
     )?;
     let by_id = dataset::bounds(&ids);
+    if let Some(selection) = &proof.selection {
+        selection.check(&proof.actors, units)?;
+        ensure!(
+            selection.excluded.iter().all(|id| !by_id.contains_key(id))
+                && proof
+                    .color_patches
+                    .iter()
+                    .flatten()
+                    .all(|a| !selection.excluded.contains(&a.entity)),
+            "Unselected actor left visible pixels"
+        );
+    }
     let heroes = &assets.heroes;
     let mut exclusions = vec![];
     let mut exclude = BTreeSet::new();
@@ -379,6 +391,10 @@ fn reconstruct(
             continue;
         };
         let model = a.model.as_deref().context("Visible actor lacks a model")?;
+        ensure!(
+            a.kind != "CNecro_HauntingSkullEntity",
+            UnusableView("Visible Deadhead needs an event view with verified bullet damage".into())
+        );
         let team = Some(u32::from(a.team));
         let class = if let Some(id) = a.hero {
             let key = format!("hero_{id}");
