@@ -649,6 +649,10 @@ impl Project {
                 if matches!(b.key.as_str(), "deadhead" | "soul_ready") && f.evidence.is_some() {
                     let kind = target.context("Use an event capture for transient labels")?;
                     ensure!(b.key == kind.key(), "Different event target");
+                    ensure!(
+                        b.key != "deadhead" || (b.source == "manual" && b.original_xywh.is_none()),
+                        "Trace and confirm this skull manually"
+                    );
                     events::validate_box(&f.path, kind, b.bbox, &im)?;
                 }
                 let line = if let Some(raw) = &b.original_xywh {
@@ -1273,6 +1277,8 @@ mod tests {
                 pixels.put_pixel(x, y, image::Rgb([x as u8, y as u8, 120]));
             }
         }
+        // Unrelated textured scenery and a crop ending just before the target.
+        pixels.put_pixel(45, 50, image::Rgb([120, 80, 60]));
         pixels.save(&skull)?;
         let mut deadhead = receipt.clone();
         let skull_hash = hash(&fs::read(&skull)?);
@@ -1320,7 +1326,20 @@ mod tests {
             original_xywh: None,
         });
         assert!(p.export(&out).is_err());
+        for wrong in [[40, 40, 68, 68], [626, 346, 640, 374], [626, 346, 654, 360]] {
+            p.frames[1].boxes[0].bbox = wrong;
+            assert!(p.export(&out).is_err(), "Wrong textured crop {wrong:?}");
+            assert!(!out.exists());
+        }
         p.frames[1].boxes[0].bbox = [626, 346, 654, 374];
+        p.frames[1].boxes[0].source = "suggested".into();
+        assert!(p.export(&out).is_err());
+        p.frames[1].boxes[0].source = "manual".into();
+        p.frames[1].confirmed = false;
+        let pending = root.join("pending");
+        assert_eq!(p.export(&pending)?, 1);
+        assert!(!pending.join("images/val").exists());
+        p.frames[1].confirmed = true;
         p.save()?;
         let p = Project::open(root)?;
         let state = root.join(STATE);
