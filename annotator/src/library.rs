@@ -55,6 +55,29 @@ pub fn home() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// A detached job retains the recorded digest. If the demo is still local,
+/// compare its contents once per match on each verification pass.
+pub fn verify_recording(
+    seen: &mut std::collections::BTreeMap<u64, String>,
+    mid: u64,
+    digest: &str,
+) -> Result<()> {
+    if !seen.contains_key(&mid) {
+        let demo = home()?.join(format!("library/{mid}/{mid}.dem"));
+        let actual = if demo.try_exists()? {
+            sha(&demo)?
+        } else {
+            digest.to_owned()
+        };
+        seen.insert(mid, actual);
+    }
+    ensure!(
+        seen[&mid] == digest,
+        "Local recording differs from event receipt"
+    );
+    Ok(())
+}
+
 fn varint(bytes: &mut &[u8]) -> Result<u64> {
     let mut n = 0;
     for shift in (0..64).step_by(7) {
