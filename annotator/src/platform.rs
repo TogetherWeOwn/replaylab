@@ -134,6 +134,97 @@ pub fn package(folder: &Path, output: &Path) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::data::{Label, Project};
+    fn pair(root: &Path) -> Result<[serde_json::Value; 2]> {
+        fs::write(root.join("classes.json"), r#"["walker","patron_amber"]"#)?;
+        fs::write(
+            root.join("data.yaml"),
+            "train: images/train\nval: images/val\ntest: null\nnames:\n  0: walker\n  1: patron_amber\n",
+        )?;
+        let mut rows = [serde_json::Value::Null, serde_json::Value::Null];
+        for (i, split) in ["train", "val"].iter().enumerate() {
+            let path = root.join(format!("images/{split}/a{i}.png"));
+            let label = root.join(format!("labels/{split}/a{i}.txt"));
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::create_dir_all(label.parent().unwrap())?;
+            image::RgbImage::new(32 + i as u32, 32).save(&path)?;
+            let line = "0 0.5 0.5 0.25 0.25\n";
+            fs::write(label, line)?;
+            rows[i] = serde_json::json!({"id":format!("a{i}"), "split":split, "match":i+1,
+                "image":data::hash(&fs::read(path)?), "labels":data::hash(line.as_bytes()),
+                "objects":[{"class":"walker"}]});
+        }
+        Ok(rows)
+    }
+
+    fn archive(root: &Path, rows: &[serde_json::Value; 2]) -> Result<usize> {
+        fs::write(
+            root.join("audit.jsonl"),
+            format!("{}\n{}\n", rows[0], rows[1]),
+        )?;
+        package(root, &root.join("data.zip"))
+    }
+
+    #[test]
+    fn zip_checks_both_kinds_of_class_evidence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut rows = pair(root)?;
+        fs::write(root.join("classes.json"), r#"["patron_amber","walker"]"#)?;
+        fs::write(
+            root.join("data.yaml"),
+            "train: images/train\nval: images/val\ntest: null\nnames:\n  0: patron_amber\n  1: walker\n",
+        )?;
+        assert!(archive(root, &rows).is_err());
+        assert!(!root.join("data.zip").exists());
+        for row in &mut rows {
+            row.as_object_mut().unwrap().remove("objects");
+            row["boxes"] = serde_json::json!([{"key":"walker","source":"manual"}]);
+        }
+        assert!(archive(root, &rows).is_err());
+        assert!(!root.join("data.zip").exists());
+        for row in &mut rows {
+            row["boxes"][0]["key"] = serde_json::json!("patron_amber");
+        }
+        assert_eq!(archive(root, &rows)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn zip_rejects_replay_conflicts_across_audit_formats() -> Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let original = pair(root)?;
+        for claims in [
+            [json!({"recording":"abc"}), json!({"recording":"abc"})],
+            [json!({}), json!({"group":"1"})],
+            [
+                json!({"recording":"abc"}),
+                json!({"match":null,"group":"demo-abc"}),
+            ],
+            [
+                json!({"recording":"abc"}),
+                json!({"match":null,"group":"2","recording":"abc"}),
+            ],
+            [json!({}), json!({"match":null,"group":"1"})],
+        ] {
+            let mut rows = original.clone();
+            for (row, claim) in rows.iter_mut().zip(&claims) {
+                row.as_object_mut()
+                    .unwrap()
+                    .extend(claim.as_object().unwrap().clone());
+            }
+            assert!(archive(root, &rows).is_err(), "{claims:?}");
+            assert!(!root.join("data.zip").exists());
+        }
+        let mut legacy = original;
+        legacy[1].as_object_mut().unwrap().remove("match");
+        legacy[1].as_object_mut().unwrap().remove("objects");
+        legacy[1]["group"] = json!("legacy-b");
+        assert_eq!(archive(root, &legacy)?, 2);
+        Ok(())
+    }
+
     #[test]
     fn package_reviewed_data() -> Result<()> {
         let dir = tempfile::tempdir()?;
