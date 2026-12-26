@@ -41,6 +41,7 @@ mod quality;
 mod readout;
 mod recipe;
 mod replay;
+mod replay_types;
 mod resource;
 mod review;
 mod rig;
@@ -284,6 +285,24 @@ enum Action {
         reference: Vec<u64>,
         index: PathBuf,
         pairs: PathBuf,
+        out: PathBuf,
+    },
+    /// Combine compatible entity inventories into a catalogue without recording or player data.
+    CompileTypes {
+        out: PathBuf,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Show selectable replay types and states, including non-drawable records.
+    ReplayTypes {
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List declared replay types, observed states, and evidence of bullet damage.
+    EntityIndex {
+        match_id: u32,
         out: PathBuf,
     },
     /// Display the installed game, data directory and extractor.
@@ -841,6 +860,24 @@ fn main() -> Result<()> {
             roster.pin(&dir, Some(&seed))?;
             println!("Pinned {} hero identities", roster.order.len());
         }
+        Action::CompileTypes { out, files } => replay::entity_index::compile(&files, &out)?,
+        Action::ReplayTypes { search, json } => {
+            let find = search.unwrap_or_default().to_ascii_lowercase();
+            let hits: Vec<_> = replay_types::catalog()
+                .iter()
+                .filter(|item| {
+                    item.key.contains(&find) || item.name.to_ascii_lowercase().contains(&find)
+                })
+                .collect();
+            if json {
+                println!("{}", serde_json::to_string(&hits)?)
+            } else {
+                for row in hits {
+                    println!("{}\t{}\t{}", row.key, row.name, row.class);
+                }
+            }
+        }
+        Action::EntityIndex { match_id, out } => replay::entity_index::scan(&dir, match_id, &out)?,
         Action::Roster { targets } => {
             let mut r = roster::Roster::current(&dir)?;
             if targets {

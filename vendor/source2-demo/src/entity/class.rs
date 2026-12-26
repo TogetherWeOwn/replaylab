@@ -212,6 +212,18 @@ impl Class {
         self.name.as_ref()
     }
 
+    /// Top-level non-pointer scalar bindings, including types with no live instance.
+    pub fn scalar_fields(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.serializer.fields.iter().filter_map(|f| {
+            let ty = &f.field_type;
+            (!ty.pointer
+                && ty.generic.is_none()
+                && ty.count == 0
+                && f.send_node.as_deref().is_none_or(str::is_empty))
+                .then_some((f.var_name.as_ref(), ty.base.as_ref()))
+        })
+    }
+
     /// Returns the numeric ID of this class.
     ///
     /// Each class has a unique numeric ID assigned when the replay is parsed.

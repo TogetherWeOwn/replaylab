@@ -96,3 +96,20 @@ Read `summary.json` after the batch succeeds. Each row gives the match, study vi
 An unsettled actor can produce a `held` row without an image. ReplayLab can also hold a capture when a Specimen's body is hidden, too few body pixels remain to verify contact, or [separate reflections](client-dataset.md#check-transparent-specimen-glass) leave the rim uncertain. If a glass rim touches another Specimen with its own verified glass sample, the batch also holds that view. It checks every glass sample before continuing. Contact with an actor that lacks a matching glass sample stops the batch. Try another angle. A broken file, an installation mismatch or an offline check failure stops the command. See the [color review states](client-dataset.md#check-for-spectator-highlights) before making any selections.
 
 Copy the empty `review-template.json` to a new decision file. Leave the template untouched. Follow [client review and paired export](client-dataset.md) to add only confirmed frames, assign a single split per recording and export with `client-pairs`. Add `--preview` there for separate labeled copies. Keep held and uncertain frames out. No export or training runs automatically.
+## Replay types and states
+
+Use a verified local match from the library. Replace 160831926 with a library ID for the installed build. The output inventory must be a new file.
+
+```powershell
+& $lab entity-index 160831926 "$work\types-160831926.json"
+& $lab replay-types --search 'Skull State'
+& $lab replay-types --search 'slide trap' --json
+```
+
+The inventory records the client's declared classes, the first tick of each observed state and the first qualifying gun hit per class. A hit requires positive health loss, a player attacker, opposing teams or a neutral target, and a server timestamp within one tick of the recorded message. One hit demonstrates that a type can take damage. It says nothing about another state of the same type. Open orbs have a separate souls window.
+
+The packaged 6965 list uses both positions of declared top-level boolean flags and the observed numeric values of state, phase, stage, status and mode fields. It includes technical records such as controllers. Some have no pixels. A listed key is a choice for annotation. It never grants automatic approval for a box. An unrecorded numeric state needs an example from the game.
+
+To rebuild the list, use `compile-types` with a new destination followed by the inventory files. The bundled snapshot uses matches 160831735, 160831926, 160917688, 160921701 and 160963135. Its output omits match identifiers, ticks and recording hashes. Each key derives from the class and field names and the state value, so a new observation cannot rename prior choices. YOLO IDs come from the dataset's saved mapping.
+
+For a large selection pass `--render-class-file` with a UTF-8 JSON array of keys to `client-batch` or `event-batch`. Use a file or `--render-classes`, never both. An empty array, repeated key or unknown class stops the run. The resolved list travels with the plan. A resumed client batch uses the stored list.

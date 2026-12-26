@@ -4,6 +4,8 @@ pub(crate) mod appearance;
 pub(crate) mod breakables;
 #[path = "combat.rs"]
 pub(crate) mod combat;
+#[path = "entity_index.rs"]
+pub(crate) mod entity_index;
 #[path = "event_evidence.rs"]
 pub(crate) mod evidence;
 #[path = "hero_tracks.rs"]
