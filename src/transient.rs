@@ -1,6 +1,17 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A state match is a review candidate. Only a visible actor can supply a rectangle.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewTarget {
+    pub entity: u16,
+    pub serial: u32,
+    pub key: String,
+    pub bbox: Option<[u32; 4]>,
+    pub pixels: u64,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {

@@ -175,11 +175,23 @@ impl<'a> Filter<'a> {
             specific_heroes: keys.iter().any(|key| key.starts_with("hero_")),
         }
     }
-    fn raw(&self, kind: &str, id: u16, serial: u32, hits: &Hits) -> bool {
-        self.keys.contains(replay_types::type_key(kind).as_str())
-            || hits.get(&id).is_some_and(|h| {
-                h.serial == serial && h.class == kind && self.keys.contains(h.key.as_str())
-            })
+    fn raw_key(&self, kind: &str, id: u16, serial: u32, hits: &Hits) -> Option<&'a str> {
+        hits.get(&id)
+            .filter(|h| h.class == kind && h.serial == serial)
+            .and_then(|h| self.keys.get(h.key.as_str()))
+            .or_else(|| self.keys.get(replay_types::type_key(kind).as_str()))
+            .copied()
+    }
+    pub fn manual_actor(&self, a: &Actor, hits: &Hits) -> Option<&'a str> {
+        if (a.hero.is_some() && self.specific_heroes)
+            || (a.kind == "CNecro_HauntingSkullEntity" && self.keys.contains("deadhead"))
+            || a.token
+                .and_then(|k| self.units.get(&k))
+                .is_some_and(|teams| teams.contains(&a.team))
+        {
+            return None;
+        }
+        self.raw_key(&a.kind, a.entity, a.serial, hits)
     }
     pub fn actor(&self, a: &Actor, hits: &Hits) -> bool {
         if let Some(hero) = a.hero
@@ -187,7 +199,7 @@ impl<'a> Filter<'a> {
         {
             return self.keys.contains(format!("hero_{hero}").as_str());
         }
-        if self.raw(&a.kind, a.entity, a.serial, hits) {
+        if self.raw_key(&a.kind, a.entity, a.serial, hits).is_some() {
             return true;
         }
         if a.kind == "CNecro_HauntingSkullEntity" {
@@ -198,46 +210,28 @@ impl<'a> Filter<'a> {
             .is_some_and(|teams| teams.contains(&a.team))
     }
     pub fn item(&self, m: &Item, hits: &Hits) -> bool {
+        self.item_key(m, hits).is_some()
+    }
+    pub fn item_key(&self, m: &Item, hits: &Hits) -> Option<&'a str> {
         if m.kind == "CItemXP"
             && ["soul_ready", "soul_closed", "soul_expired"]
                 .iter()
                 .any(|k| self.keys.contains(k))
         {
-            return hits.get(&m.entity).is_some_and(|h| {
-                h.class == m.kind && h.serial == m.serial && self.keys.contains(h.key.as_str())
-            });
+            return hits
+                .get(&m.entity)
+                .filter(|h| h.class == m.kind && h.serial == m.serial)
+                .and_then(|h| self.keys.get(h.key.as_str()))
+                .copied();
         }
-        if self.raw(&m.kind, m.entity, m.serial, hits) {
-            return true;
+        if let Some(raw) = self.raw_key(&m.kind, m.entity, m.serial, hits) {
+            return Some(raw);
         }
-        let alias = match m.kind.as_str() {
-            "CCitadel_Destroyable_Building" => {
-                return self.keys.contains("destroyable_building")
-                    || match m.team {
-                        2 => self.keys.contains("shrine_amber"),
-                        3 => self.keys.contains("shrine_sapphire"),
-                        _ => false,
-                    };
-            }
-            "CCitadel_Priest_SlideTrap" => "priest_slide_trap",
-            "CCitadel_BreakableProp" => "breakable_prop",
-            "CCitadel_Pickup_ArtistDrawing" => "pickup_artist_drawing",
-            "CCitadel_Pickup_AssignedCurrencies" => "pickup_assigned_currencies",
-            "CCitadel_Pickup_Gold" => "pickup_gold",
-            "CCitadel_Pickup_Health" => "pickup_health",
-            "CCitadel_Pickup_Modifier" => "pickup_modifier",
-            "CCitadel_Pickup_NecroDeath" => "pickup_necro_death",
-            "CCitadel_Pickup_SoulBag" => "pickup_soul_bag",
-            "CCitadel_Hideout_Ball" => "citadel_hideout_ball",
-            "CCitadelViscousBall" => "citadel_viscous_ball",
-            "CCitadel_FissureWall" => "citadel_fissure_wall",
-            "CCitadel_Bounce_Pad" => "citadel_bounce_pad",
-            "CCitadel_CatAnimating" => "citadel_cat_animating",
-            "CCitadel_SpiderAnimating" => "citadel_spider_animating",
-            "CCitadel_Artist_StrokeBlocker" => "citadel_artist_strokeblocker",
-            _ => return false,
-        };
-        self.keys.contains(alias)
+        if m.kind == "CCitadel_Destroyable_Building" && self.keys.contains("destroyable_building") {
+            return Some("destroyable_building");
+        }
+        let alias = replay_types::item_alias(&m.kind, m.team)?;
+        self.keys.get(alias).copied()
     }
 }
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Debug)]

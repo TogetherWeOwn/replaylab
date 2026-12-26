@@ -6,7 +6,9 @@ use crate::{
     dataset::{self, Item, Sample, SourceRef},
     engine_pairs,
     install::{self, sha},
-    npc, read, roster, write,
+    npc, read, roster,
+    transient::ReviewTarget,
+    write,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,8 @@ struct Study {
     probes: usize,
     actors: usize,
     objects: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    manual: Vec<ReviewTarget>,
     exclusions: Vec<Value>,
     ivy: Vec<[u32; 2]>,
     #[serde(
@@ -77,6 +81,10 @@ impl Study {
     }
 
     fn check_selection(&self, row: &Decision, visibility_schema: u32) -> Result<()> {
+        ensure!(
+            self.manual.is_empty(),
+            "Finish the selected states in Annotate"
+        );
         let ColorReview::Review(patches) = self.color_review(visibility_schema) else {
             anyhow::bail!(
                 "Frame at tick {} held for color-only patches. Inspect color_patches in the review",
@@ -387,11 +395,59 @@ fn reconstruct(
     let mut exclude = BTreeSet::new();
     let mut objects = vec![];
     let mut ivy = vec![];
+    let mut manual = Vec::new();
+    let allowed = proof
+        .selection
+        .as_ref()
+        .map(|s| units.render_units(&s.classes));
+    let selection = proof
+        .selection
+        .as_ref()
+        .zip(allowed.as_ref())
+        .map(|(s, u)| (s, crate::render_filter::Filter::new(&s.classes, u)));
+    if let Some((s, filter)) = &selection {
+        for m in s.items.iter().filter(|m| m.drawable && !m.excluded) {
+            let key = filter.item_key(m, &s.states).context("Unselected item")?;
+            if !matches!(key, "soul_closed" | "soul_ready") {
+                manual.push(ReviewTarget {
+                    entity: m.entity,
+                    serial: m.serial,
+                    key: key.to_owned(),
+                    bbox: None,
+                    pixels: 0,
+                });
+            }
+        }
+    }
     for a in &proof.actors {
         let Some(&(bounds, pixels)) = by_id.get(&a.entity) else {
             continue;
         };
         let model = a.model.as_deref().context("Visible actor lacks a model")?;
+        if let Some((s, filter)) = &selection
+            && let Some(key) = filter.manual_actor(a, &s.states)
+        {
+            ensure!(
+                !r.missing_resources.contains(&format!("{model}_c")),
+                "Missing state model"
+            );
+            let [l, t, x, y] = bounds;
+            ensure!(
+                (x - l) * 320 >= r.width && (y - t) * 320 >= r.width,
+                UnusableView("Recorded state smaller than one pixel at 320".into())
+            );
+            if a.hero == Some(20) {
+                ivy.push([a.entity.into(), a.serial]);
+            }
+            manual.push(ReviewTarget {
+                entity: a.entity,
+                serial: a.serial,
+                key: key.to_owned(),
+                bbox: Some(bounds),
+                pixels,
+            });
+            continue;
+        }
         ensure!(
             a.kind != "CNecro_HauntingSkullEntity",
             UnusableView("Visible Deadhead needs an event view with verified bullet damage".into())
@@ -461,11 +517,12 @@ fn reconstruct(
         "Glass measurement does not belong to a Specimen"
     );
     ensure!(
-        objects.len() + exclude.len() == by_id.len(),
+        objects.len() + exclude.len() + manual.iter().filter(|m| m.bbox.is_some()).count()
+            == by_id.len(),
         "Unassigned actor"
     );
     ensure!(
-        !objects.is_empty(),
+        !objects.is_empty() || !manual.is_empty(),
         UnusableView("No complete positive view".into())
     );
     for id in ids.as_mut() {
@@ -492,6 +549,7 @@ fn reconstruct(
             probes: proof.passes.len(),
             actors: active.len(),
             objects,
+            manual,
             exclusions,
             ivy,
             color_patches: proof.color_patches,
@@ -578,6 +636,15 @@ fn stage_review(
     });
     if let Some(patches) = &study.color_patches {
         summary["color_patches"] = json!(patches);
+    }
+    if !study.manual.is_empty()
+        && matches!(
+            study.color_review(scene.visibility_schema),
+            ColorReview::Review(_)
+        )
+    {
+        summary["status"] = json!("review_recorded_entities");
+        summary["manual"] = json!(study.manual);
     }
     if !study.glass.is_empty() {
         summary["glass"] = json!(study.glass);
