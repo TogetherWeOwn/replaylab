@@ -57,7 +57,6 @@ pub struct Capture {
     source: Value,
     size: u32,
     filtered: bool,
-    requires_report: bool,
 }
 
 impl Capture {
@@ -70,48 +69,31 @@ impl Capture {
         Ok(Self {
             source: report["source"].clone(),
             size,
-            requires_report: true,
             filtered: report["render_classes"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty()),
         })
     }
 
-    pub fn reviewed(report: &Value) -> Result<Self> {
-        Ok(Self {
-            requires_report: false,
-            ..Self::from_report(report)?
-        })
-    }
-
     fn load(root: &Path) -> Result<Option<Self>> {
-        let map = root.join("id-map.json");
-        let saved: Option<Self> = if map.try_exists()? {
-            serde_json::from_value(read(&map)?["capture"].clone())?
-        } else {
-            None
-        };
         let file = root.join("report.json");
-        if !file.try_exists()? {
-            return Ok(saved);
+        if file.try_exists()? {
+            return Ok(Some(Self::from_report(&read(&file)?)?));
         }
-        let mut info = Self::from_report(&read(&file)?)?;
-        if let Some(known) = saved {
-            ensure!(
-                known.source == info.source && known.size == info.size,
-                "Capture report changed"
-            );
-            info.filtered &= known.filtered;
+        let map = root.join("id-map.json");
+        if map.try_exists()? {
+            return Ok(serde_json::from_value(read(&map)?["capture"].clone())?);
         }
-        Ok(Some(info))
+        Ok(None)
     }
 }
 
 pub fn write(root: &Path, keys: &[String], review: bool, capture: Option<Capture>) -> Result<()> {
-    save(
-        &root.join("id-map.json"),
-        &json!({"version":1,"keys":keys,"audit":sha(&root.join("audit.jsonl"))?,"review_required":review,"capture":capture}),
-    )
+    let mut map = json!({"version":1,"keys":keys,"audit":sha(&root.join("audit.jsonl"))?,"review_required":review});
+    if let Some(capture) = capture {
+        map["capture"] = json!(capture);
+    }
+    save(&root.join("id-map.json"), &map)
 }
 pub fn check(root: &Path, keys: &[String]) -> Result<bool> {
     let file = root.join("id-map.json");
@@ -131,10 +113,11 @@ pub fn check(root: &Path, keys: &[String]) -> Result<bool> {
         );
     }
     let map = read(&file)?;
-    if let Some(expected) = map["capture"]["requires_report"].as_bool() {
+    if let Some(capture) = map.get("capture") {
+        let _: Capture = serde_json::from_value(capture.clone())?;
         ensure!(
-            root.join("report.json").try_exists()? == expected,
-            "Missing or unexpected capture report"
+            !root.join("report.json").try_exists()?,
+            "Conflicting capture records"
         );
     }
     ensure!(
@@ -418,6 +401,11 @@ fn publish(
     save(&out.join("classes.json"), &json!(keys))?;
     let splits = images.keys().map(String::as_str).collect();
     let yaml = if let Some(r) = &mut report {
+        if !capture.as_ref().is_some_and(|c| c.filtered) {
+            r.as_object_mut()
+                .context("Malformed report")?
+                .remove("render_classes");
+        }
         r["images"] = json!(images);
         r["boxes"] = json!(boxes);
         r["review_required"] = json!(needs_review);
@@ -427,10 +415,12 @@ fn publish(
         data::yaml(keys, &splits)
     };
     fs::write(out.join("data.yaml"), yaml)?;
-    if let Some(info) = &mut capture {
-        info.requires_report = report.is_some();
-    }
-    write(out, keys, needs_review, capture)?;
+    write(
+        out,
+        keys,
+        needs_review,
+        capture.filter(|_| report.is_none()),
+    )?;
     let revision = sha(&out.join("id-map.json"))?;
     save(&out.join("revision.json"), &json!(revision))?;
     verify(out)?;

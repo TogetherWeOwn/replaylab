@@ -335,12 +335,7 @@ impl<'a> Export<'a> {
             report["proposals"] = json!(self.events.len());
         }
         self.audit.sync_all()?;
-        crate::ledger::write(
-            self.root,
-            &self.keys,
-            false,
-            Some(crate::ledger::Capture::from_report(&report)?),
-        )?;
+        crate::ledger::write(self.root, &self.keys, false, None)?;
         save(&self.root.join("report.json"), &report)?;
         drop(self);
         Ok(report)

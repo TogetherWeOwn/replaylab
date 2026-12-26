@@ -967,7 +967,7 @@ impl Project {
         fs::write(dest.join("classes.json"), serde_json::to_vec_pretty(&keys)?)?;
         fs::write(dest.join("data.yaml"), yaml(&keys, &splits))?;
         let capture = if wave {
-            Some(crate::ledger::Capture::reviewed(&crate::library::read(
+            Some(crate::ledger::Capture::from_report(&crate::library::read(
                 &self.root.join("report.json"),
             )?)?)
         } else {
