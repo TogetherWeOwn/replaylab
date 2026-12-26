@@ -34,7 +34,7 @@ $lab = ".\target\release\replaylab.exe"
 & $lab hero-track 160831735 D:\ReplayLabReview\match.jsonl
 ```
 
-The first line records the match, client, recording hash, sampling grid and active play boundaries. Each following line groups living heroes by replay tick. It includes the engine tick, entity number, serial, team, hero ID, position and eye angles in degrees. The eye angles describe recorded aim. The replay spectator computes its own camera.
+The first line records the match, client, recording hash, sampling grid and active play boundaries. Each following line groups living heroes by replay tick. It includes the engine tick, entity number, serial, team, hero ID, position and eye angles in degrees. The eye angles describe recorded aim. The replay spectator computes its own camera. Use [hero-batch and hero-heatmap](hero-follow.md) to render that view or map the observations.
 
 A player must remain in the stream under the same identity for the eight ticks before capture. The trace skips pauses, gaps, dead heroes and incomplete observations. It can read verified historical recordings for analysis. Rendering still requires an installation that matches the recording.
 
