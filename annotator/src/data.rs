@@ -1263,6 +1263,42 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn filter_confirmed_export_keeps_geometry_and_rejects_changed_pairs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        image::RgbImage::new(240, 160).save(root.join("frame.png"))?;
+        let mut p = Project::open(root)?;
+        p.selected = ["hero_1".into(), "deadhead".into()].into();
+        p.frames[0].boxes = vec![Label {
+            key: "deadhead".into(),
+            bbox: [60, 40, 180, 120],
+            original_xywh: None,
+            source: "manual".into(),
+        }];
+        p.frames[0].confirmed = true;
+        let source = root.join("confirmed");
+        p.export(&source)?;
+        let keep = ["deadhead".to_string()];
+        let out = root.join("subset");
+        crate::dataset::filter(&source, &out, &keep, false)?;
+        let label = "labels/train/review-000000.txt";
+        assert_eq!(crate::ledger::keys(&out)?, keep);
+        assert_eq!(
+            fs::read_to_string(out.join(label))?,
+            "0 0.5000000000 0.5000000000 0.5000000000 0.5000000000\n"
+        );
+        let bad = root.join("bad");
+        for key in ["hero_1", "hero_6"] {
+            assert!(crate::dataset::filter(&source, &bad, &[key.into()], false).is_err());
+            assert!(!bad.exists());
+        }
+        fs::write(source.join(label), "")?;
+        assert!(crate::dataset::filter(&source, &bad, &keep, false).is_err());
+        assert!(!bad.exists());
+        Ok(())
+    }
+
+    #[test]
     fn retain_subpixel_edges_on_import_and_reexport() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();

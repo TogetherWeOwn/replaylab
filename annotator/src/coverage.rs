@@ -1538,6 +1538,38 @@ mod scheduler {
         );
         assert_eq!(s["coverage"]["classes"][0]["positives"], 1);
         assert_eq!(s["coverage"]["classes"][1]["positives"], 2);
+        let subset = tmp.path().join("reviewed-subset");
+        crate::dataset::filter(
+            &second,
+            &subset,
+            &["net_ccitadel_priest_slidetrap".into()],
+            true,
+        )?;
+        let filtered = ledger::inspect(&subset, false)?;
+        assert_eq!(filtered["images"], json!({"train":1}));
+        assert_eq!(
+            filtered["boxes"],
+            json!({"net_ccitadel_priest_slidetrap":1})
+        );
+        let reviewed = "labels/train/m11-review-000000.txt";
+        let text = fs::read_to_string(second.join(reviewed))?;
+        let coordinates = text.lines().find_map(|s| s.strip_prefix("1 ")).unwrap();
+        assert_eq!(
+            fs::read_to_string(subset.join(reviewed))?,
+            format!("0 {coordinates}\n")
+        );
+        assert!(
+            subset
+                .join("previews/train-m11-review-000000.png")
+                .is_file()
+        );
+        assert_eq!(fs::read_to_string(second.join(reviewed))?, text);
+        assert_eq!(sha(&second.join(label))?, original);
+        let both = tmp.path().join("measured-and-reviewed");
+        crate::dataset::filter(&second, &both, &["hero_1".into()], false)?;
+        assert_eq!(ledger::inspect(&both, false)?["boxes"], json!({"hero_1":2}));
+        assert!(!both.join("previews").exists());
+        assert_eq!(sha(&both.join(label))?, original);
         profile["classes"] = json!(["hero_6", "hero_1"]);
         ledger::replace(&c.profile, &profile)?;
         let expanded = ledger::expand(&c.profile, &c.output)?;
