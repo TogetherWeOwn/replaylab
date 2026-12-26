@@ -74,7 +74,7 @@ python -I -B .\native_replay\practice.py render --game $game --match $match --ti
 if ($LASTEXITCODE) { throw 'No verified batch' }
 ```
 
-The example returns to the first camera to check repeatability. ReplayLab advances the recording once and keeps the clock fixed during camera changes. Each later view starts drawing after the eight setup steps. Its primary measurement follows 32 draws at the target tick. The four checks around startup and shutdown apply to every view. Each view also has its own offline checks, including the identity check at a camera change.
+The example returns to the first camera to check repeatability. ReplayLab advances the recording once and keeps the clock fixed during camera changes. Each later view starts drawing after the eight setup steps. The primary measurement follows 32 draws at the target tick by default. With `--no-spectator-glow`, it follows 64 draws. In a practice scene on build 27678042, 1,390 background pixels still changed after the first 32 draws. They matched the last control at 64. The four checks around startup and shutdown apply to every view. Each view also has its own offline checks, including the identity check at a camera change.
 
 Open `view-000`, `view-001`, and `view-002` under the output folder. Each has a separate frame and depth evidence. ReplayLab publishes the folder only after all views pass. A repeated pose must reproduce the complete visibility file, including the actor list and depth hashes. Lighting may vary. A single view without `--also-view` keeps the original folder layout.
 

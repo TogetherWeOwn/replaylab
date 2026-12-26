@@ -64,7 +64,7 @@ impl Proof {
     fn check_color_patches(&self, width: u32, height: u32) -> Result<()> {
         ensure!(
             match &self.glass {
-                Some(clips) => matches!(self.schema, 6..=8) && !clips.is_empty(),
+                Some(clips) => matches!(self.schema, 6..=9) && !clips.is_empty(),
                 None => self.schema != 6,
             },
             "Glass evidence does not match the visibility version"
@@ -72,7 +72,7 @@ impl Proof {
         let patches = match (self.schema, &self.color_patches, &self.display) {
             (1 | 2, None, None) => return Ok(()),
             (3 | 4 | 6 | 7, Some(patches), None) => patches,
-            (5 | 6 | 8, Some(patches), Some(display))
+            (5 | 6 | 8 | 9, Some(patches), Some(display))
                 if display.citadel_player_glow_disabled
                     && display.citadel_trooper_glow_disabled =>
             {
@@ -808,6 +808,8 @@ mod tests {
             proof.check_color_patches(1280, 720)
         };
         check(&input)?;
+        input["schema"] = json!(9);
+        check(&input)?;
         input["schema"] = json!(8);
         check(&input)?;
         input["schema"] = json!(7);
@@ -828,6 +830,8 @@ mod tests {
             input["display"] = bad;
             assert!(check(&input).is_err());
             input["schema"] = json!(8);
+            assert!(check(&input).is_err());
+            input["schema"] = json!(9);
             assert!(check(&input).is_err());
             input["schema"] = json!(5);
         }

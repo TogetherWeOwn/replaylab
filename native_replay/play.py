@@ -185,6 +185,7 @@ def capture_worker(options, practice=None):
                         folder,
                         check_display,
                         public_camera=view.pose if public else None,
+                        practice=practice is not None,
                     )
                 start = endpoints.checks
                 pixels, frame, held = capture(
