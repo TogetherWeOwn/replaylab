@@ -472,6 +472,11 @@ struct Compatibility {
 }
 
 impl Compatibility {
+    fn scene_ready(&self, game: &Path, source: &install::Source) -> Result<()> {
+        self.check()?;
+        crate::offline::check_scene_files(game, source)
+    }
+
     fn inspect(game: &Path, profile: Profile) -> Result<Self> {
         let root = game.join("bin/win64");
         let mut changed = BTreeMap::new();
@@ -510,14 +515,16 @@ fn compatible(game: &Path) -> Result<Compatibility> {
 }
 
 pub(crate) fn doctor(citadel: &Path, source: &install::Source) -> Result<()> {
-    let check = compatible(citadel.parent().context("Game root")?)?;
+    let game = citadel.parent().context("Game root")?;
+    let check = compatible(game)?;
+    let ready = check.scene_ready(game, source);
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({"source":source,"native":check,
-        "components_match":check.changed.is_empty(),"scene_worker":"Rust",
+        "components_match":ready.is_ok(),"component_error":ready.as_ref().err().map(|e| e.to_string()),"scene_worker":"Rust",
         "scope":"File identity only. Render one still to test the adapter and GPU."}))?
     );
-    check.check()
+    ready
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -920,7 +927,7 @@ impl Options {
             bail!("Requires installed assets")
         };
         let game = citadel.parent().context("Missing game root")?;
-        compatible(game)?.check()?;
+        compatible(game)?.scene_ready(game, &source)?;
         let recording = replay::Recording::open(home, mid, source.client)?;
         ensure!(
             queue["demo"] == recording.digest(),
@@ -1163,7 +1170,15 @@ mod tests {
         let r = Compatibility::inspect(dir.path(), spec(&["core", "absent", "new"]))?;
         assert_eq!(r.changed.len(), 2);
         assert!(r.changed["absent"].is_none() && r.changed["new"].is_some() && r.check().is_err());
-        Compatibility::inspect(dir.path(), spec(&["core"]))?.check()?;
+        let core = Compatibility::inspect(dir.path(), spec(&["core"]))?;
+        core.check()?;
+        let source = install::Source {
+            build: 1,
+            client: 1,
+            hashes: BTreeMap::new(),
+            revision: 1,
+        };
+        assert!(core.scene_ready(dir.path(), &source).is_err());
         assert!(Compatibility::inspect(dir.path(), spec(&[])).is_err());
         Ok(())
     }
