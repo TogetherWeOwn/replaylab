@@ -1,3 +1,3 @@
 @echo off
-python -B -u "%~dp0cli.py" %*
+"%~dp0..\replaylab-annotate.exe" studio %*
 exit /b %errorlevel%

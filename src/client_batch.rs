@@ -121,14 +121,7 @@ impl CaptureMode {
     }
 }
 
-fn read_render_keys(path: &Path) -> Result<Vec<String>> {
-    let keys: Vec<String> = read(path).context("Expected a JSON array of render class keys")?;
-    ensure!(!keys.is_empty(), "Empty render selection");
-    check_render_keys(&keys)?;
-    Ok(keys)
-}
-
-use crate::render_filter::check_render_keys;
+use crate::render_filter::{check_render_keys, read_render_keys};
 
 fn check_render_selection(proof: &Value, keys: &[String]) -> Result<()> {
     ensure!(

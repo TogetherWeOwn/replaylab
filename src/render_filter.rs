@@ -11,6 +11,14 @@ use source2_demo::prelude::{
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::{fs::File, io::BufReader, path::Path};
 
+pub(crate) fn read_render_keys(path: &Path) -> Result<Vec<String>> {
+    let keys: Vec<String> =
+        crate::read(path).context("Expected a JSON array of render class keys")?;
+    ensure!(!keys.is_empty(), "Empty render selection");
+    check_render_keys(&keys)?;
+    Ok(keys)
+}
+
 pub(crate) fn check_render_keys(keys: &[String]) -> Result<()> {
     use std::sync::LazyLock;
     static KNOWN: LazyLock<Set<String>> = LazyLock::new(|| {

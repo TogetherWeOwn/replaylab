@@ -1,5 +1,6 @@
 //! Render review-only spectator images. Each published chunk is sealed independently.
 use super::{
+    actors::Selection,
     boundary,
     capture::{check_entries, digest, save},
     document, files,
@@ -72,6 +73,9 @@ pub(crate) struct HeroBatch {
     render: bool,
     #[arg(long, requires = "render")]
     resume: bool,
+    /// Apply the same ordered class selection as the dataset before drawing each preview.
+    #[arg(long, requires = "render")]
+    render_class_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -99,6 +103,8 @@ pub(super) struct Config {
     pub installation: Installation,
     pub width: u32,
     pub visibility: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<Selection>,
     track: String,
     code: String,
 }
@@ -118,6 +124,13 @@ pub(super) struct Job {
 impl Job {
     pub fn check(&self) -> Result<()> {
         let c = &self.config;
+        if let Some(keys) = &c.render {
+            keys.check()?;
+            ensure!(
+                c.visibility != Mode::Both,
+                "Compare both passes without a class filter"
+            );
+        }
         ensure!(
             c.schema == 1
                 && matches!(c.width, 640 | 1280)
@@ -503,12 +516,28 @@ impl HeroBatch {
             files.extended,
             "Follow rendering requires a supported public replay client"
         );
+        let render = if let Some(file) = &self.render_class_file {
+            ensure!(
+                self.visibility != Mode::Both,
+                "Compare both passes without a class filter"
+            );
+            let classes = crate::render_filter::read_render_keys(file)?;
+            let units = crate::npc::Catalog::current(home)?.render_units(&classes);
+            Some(Selection {
+                classes,
+                units,
+                states: Default::default(),
+            })
+        } else {
+            None
+        };
         let config = Config {
             schema: 1,
             header,
             installation,
             width: self.width,
             visibility: self.visibility,
+            render,
             track: key,
             code: sha(&std::env::current_exe()?)?,
         };

@@ -14,6 +14,10 @@ use super::{
     with_client,
 };
 use crate::install::sha;
+use crate::{
+    client_receipt::Actor,
+    render_filter::{Filter, Item},
+};
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::ZlibEncoder};
 use serde::{Deserialize, Serialize};
@@ -37,6 +41,10 @@ struct Follow<'a> {
     layout: &'a Component,
     display: &'a Display,
     hidden: bool,
+    selection: Option<&'a actors::Selection>,
+    filter: Option<&'a Filter<'a>>,
+    excluded: Vec<Actor>,
+    items: Vec<Item>,
     primary: Option<Value>,
     draws: BTreeMap<Mode, Draw>,
 }
@@ -53,12 +61,24 @@ impl Samples for Follow<'_> {
         step > self.lead && step <= self.last_step() && (step - self.lead).is_multiple_of(8)
     }
     fn is_hidden(&self, id: u16) -> bool {
-        self.hidden && self.entity == id
+        (self.hidden && self.entity == id)
+            || self.excluded.iter().any(|a| a.entity == id)
+            || self.items.iter().any(|m| m.entity == id && m.excluded)
     }
     fn begin(&mut self, p: &Player, step: u32) -> Result<()> {
         if step >= self.lead.saturating_sub(2).max(1) {
             self.display.check()?;
-            if self.phase(step) == Mode::Hidden {
+            if let (Some(filter), Some(selection)) = (self.filter, self.selection) {
+                let hits = selection.hits(p.relative());
+                self.items = actors::observe_items(p, filter, hits, self.layout)?;
+                self.excluded = actors::cast(p, None, step > self.lead)?
+                    .into_iter()
+                    .filter(|a| a.drawable && !filter.actor(a, hits))
+                    .collect();
+                actors::show_items(p, &self.items, self.layout, false)?;
+                actors::show(p, &self.excluded, self.layout, false)?;
+            }
+            if self.phase(step) == Mode::Hidden && !self.is_hidden(self.entity) {
                 actors::show_member(p, self.entity, self.serial, self.layout, false)?;
                 self.hidden = true;
             }
@@ -70,11 +90,18 @@ impl Samples for Follow<'_> {
             actors::show_member(p, self.entity, self.serial, self.layout, true)?;
             self.hidden = false;
         }
+        actors::show(p, &self.excluded, self.layout, true)?;
+        actors::show_items(p, &self.items, self.layout, true)?;
+        self.excluded.clear();
+        self.items.clear();
         Ok(())
     }
     fn measure(&mut self, p: &Player, step: u32, frame: &Value, pixels: &[u8]) -> Result<()> {
         self.display.check()?;
-        ensure!(self.sampled(step) && !self.hidden, "Unfinished hero draw");
+        ensure!(
+            self.sampled(step) && !self.hidden && self.excluded.is_empty() && self.items.is_empty(),
+            "Unfinished hero draw"
+        );
         let depth = p.rt.target()?.depth(p.rt.host)?;
         let primary = self.primary.get_or_insert_with(|| frame.clone());
         require_view(
@@ -130,6 +157,21 @@ pub(crate) fn follow_worker() -> Result<()> {
     std::io::copy(&mut File::open(&demo)?, &mut File::create_new(&path)?)?;
     let first = job.events[0].shot(h, build);
     let recording = Recording::inspect(&path, &first, None, None)?;
+    let mut selection = job.config.render.clone();
+    if let Some(keys) = &mut selection {
+        let catalog = crate::npc::Catalog::current(&crate::home()?)?;
+        ensure!(
+            keys.units == catalog.render_units(&keys.classes),
+            "Changed playback unit selection"
+        );
+        let shots = job
+            .events
+            .iter()
+            .map(|event| event.shot(h, build))
+            .collect::<Vec<_>>();
+        keys.resolve(&path, &shots)?;
+    }
+    let filter = selection.as_ref().map(actors::Selection::filter);
     ensure!(
         recording.last_tick >= job.events.last().unwrap().tick,
         "Follow tick outside replay"
@@ -171,6 +213,10 @@ pub(crate) fn follow_worker() -> Result<()> {
                         layout: &layout,
                         display: display.context("Missing display checks")?,
                         hidden: false,
+                        selection: selection.as_ref(),
+                        filter: filter.as_ref(),
+                        excluded: Vec::new(),
+                        items: Vec::new(),
                         primary: None,
                         draws: BTreeMap::new(),
                     };

@@ -25,6 +25,9 @@ pub struct Player {
     pub hidden: bool,
     #[arg(long, default_value_t = 640)]
     pub width: u32,
+    /// Hide everything outside the profile's class selection before drawing the preview.
+    #[arg(long)]
+    pub profile: Option<PathBuf>,
 }
 
 impl Player {
@@ -32,6 +35,22 @@ impl Player {
         if self.hidden { "hidden" } else { "visible" }
     }
     pub fn render(&self) -> Result<()> {
+        let selected = self
+            .profile
+            .as_deref()
+            .map(|file| -> Result<_> {
+                let names: Vec<String> = serde_json::from_value(read(file)?["classes"].clone())?;
+                Ok(batch::selection(&names)?.requested)
+            })
+            .transpose()?;
+        self.render_selected(selected.as_deref())
+    }
+
+    pub fn render_selected(&self, selected: Option<&[String]>) -> Result<()> {
+        ensure!(
+            selected.is_none_or(|keys| !keys.is_empty()),
+            "Choose an entity for playback"
+        );
         ensure!(
             self.hero > 0
                 && self.mid > 0
@@ -116,10 +135,15 @@ impl Player {
         );
         let tmp = tempfile::tempdir_in(parent)?;
         let captures = tmp.path().join("captures");
+        let mut command = native(&root, &self.build)?;
+        command.arg("hero-batch").arg(&track);
+        if let Some(keys) = selected {
+            let file = tmp.path().join("render-classes.json");
+            save(&file, &json!(keys))?;
+            command.arg("--render-class-file").arg(file);
+        }
         batch::run(
-            native(&root, &self.build)?
-                .arg("hero-batch")
-                .arg(&track)
+            command
                 .args([
                     "--every",
                     &self.step.to_string(),
@@ -147,7 +171,7 @@ impl Player {
             if !dir.is_dir() {
                 continue;
             }
-            self.collect(&dir, &stage, &header, &source, &mut ticks)?;
+            self.collect(&dir, &stage, &header, &source, &mut ticks, selected)?;
         }
         ensure!(ticks.is_empty(), "Missing playback images");
         fs::rename(stage, output)?;
@@ -161,6 +185,7 @@ impl Player {
         header: &Value,
         source: &Value,
         ticks: &mut BTreeMap<u32, Value>,
+        selected: Option<&[String]>,
     ) -> Result<()> {
         let file = dir.join("review.json");
         ensure!(
@@ -169,6 +194,10 @@ impl Player {
         );
         let report = read(&file)?;
         let job = &report["job"];
+        ensure!(
+            job.get("render").map(|r| &r["classes"]) == selected.map(|s| json!(s)).as_ref(),
+            "Playback selection changed"
+        );
         ensure!(
             job["header"] == *header
                 && job["installation"]["build"] == source["build"]
@@ -206,9 +235,70 @@ impl Player {
             );
             save(
                 &stage.join(format!("{t}.json")),
-                &json!({"match":self.mid,"tick":t,"hero":self.hero,"width":self.width,"mode":mode,"camera":f["camera"],"objects":null,"png":digest,"recording":header["recording"],"event":event}),
+                &json!({"match":self.mid,"tick":t,"hero":self.hero,"width":self.width,"mode":mode,"camera":f["camera"],"objects":null,"png":digest,"recording":header["recording"],"event":event,"render_classes":selected}),
             )?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accept_only_previews_with_the_ordered_selection_that_was_drawn() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let image = root.join("19628-visible.png");
+        image::RgbImage::new(640, 360).save(&image)?;
+        let header = json!({"match":160831735,"recording":"9".repeat(64)});
+        let source = json!({"build":27678042});
+        let event = json!({"entity":95,"serial":300,"tick":19628,"engine_tick":23390});
+        let camera = json!([10, 20, 30, 40, 50, 0, 106]);
+        let frame = json!({"tick":19628,"engine_tick":23390,"subjects":[event],"observer_mode":2,"camera":camera,"session_camera":camera});
+        let selected = vec![
+            "trooper_medic_sapphire".to_owned(),
+            "trooper_ranged_sapphire".to_owned(),
+        ];
+        let report = json!({"status":"review","labels_produced":0,"job":{"events":[event],"header":header,"installation":source,
+            "width":640,"visibility":"visible","render":{"classes":selected}},
+            "frames":[{"frame":frame,"images":{"visible":sha(&image)?}}]});
+        let receipt = root.join("review.json");
+        save(&receipt, &report)?;
+        save(&root.join("seal.json"), &json!(sha(&receipt)?))?;
+        let out = root.join("verified");
+        fs::create_dir(&out)?;
+        let player = Player {
+            mid: 160831735,
+            tick: 19628,
+            hero: 6,
+            output: out.clone(),
+            build: "installed".into(),
+            frames: 1,
+            step: 1,
+            hidden: false,
+            width: 640,
+            profile: None,
+        };
+        let mut ticks = BTreeMap::from([(19628, event)]);
+        for wrong in [
+            None,
+            Some(&["hero_6".into()][..]),
+            Some(&[selected[1].clone(), selected[0].clone()][..]),
+        ] {
+            let err = player
+                .collect(root, &out, &header, &source, &mut ticks, wrong)
+                .unwrap_err();
+            assert!(err.to_string().contains("Playback selection changed"));
+            assert!(fs::read_dir(&out)?.next().is_none());
+        }
+        player.collect(root, &out, &header, &source, &mut ticks, Some(&selected))?;
+        assert!(ticks.is_empty());
+        assert_eq!(
+            read(&out.join("19628.json"))?["render_classes"],
+            json!(selected)
+        );
+        assert_eq!(sha(&out.join("19628.png"))?, sha(&image)?);
         Ok(())
     }
 }
