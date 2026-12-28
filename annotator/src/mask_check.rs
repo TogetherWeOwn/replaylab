@@ -320,6 +320,7 @@ fn depth_check(
     let frame_file = capture.join("frame.json");
     let visibility = capture.join("visibility.json");
     let frame = read(&frame_file)?;
+    data::check_free_camera(&frame)?;
     let source = &frame["source"];
     let receipt = read(&visibility)?;
     ensure!(
@@ -670,7 +671,7 @@ mod tests {
             fs::write(depth.join(format!("{i}.z")), &z)?;
             passes.push(json!({"step":72+8*i,"removed":removed,"z_sha256":data::hash(&z),"d24s8_sha256":data::hash(pixels)}));
         }
-        let mut proof = json!({"schema":9,"passes":passes,"color_patches":[],"actors":[
+        let mut proof = json!({"schema":9,"passes":passes,"display":{"citadel_player_glow_disabled":true,"citadel_trooper_glow_disabled":true},"color_patches":[],"actors":[
         {"entity":14,"hero":1,"drawable":true},{"entity":95,"hero":6,"drawable":true}],
         "selection":{"classes":keys,"excluded":[95],"states":{},"items":[
             {"entity":54,"serial":7,"team":0,"kind":"CPhysicsProp","drawable":true,"excluded":true}
@@ -679,16 +680,16 @@ mod tests {
         let training = images.join("m123-t40-v36.png");
         image::RgbaImage::new(1280, 720).save(&training)?;
         fs::copy(&training, cap.join("frame.png"))?;
-        let camera = json!([0, 0, 0, 0, 0, 0, 100]);
+        let camera = json!([1, 0, 0, 0, 0, 0, 100]);
         let recording = "a".repeat(64);
-        let mut frame = json!({"source":{"match":123,"view":36,"tick":40,"recording":recording,"version":6965,"build":27678042},
-            "frame":{"camera":camera},"png_sha256":sha(&training)?,
+        let mut frame = json!({"source":{"match":123,"view":36,"tick":40,"engine_tick":140,"pose":[1.01,0,0,0,360,0],"recording":recording,"version":6965,"build":27678042},
+            "frame":{"camera":camera,"session_camera":camera,"observer_mode":4,"tick":40,"engine_tick":140,"clocks":[140,140.0,140,140]},"png_sha256":sha(&training)?,
             "visibility_sha256":sha(&cap.join("visibility.json"))?,"endpoint_checks":262});
         write(cap.join("frame.json"), &frame)?;
         mask.save(review.join("ids.png"))?;
         let objects = json!([{"id":14,"class":"hero_1","pixels":480,"bbox":[630,348,650,372]}]);
         let mut doc = json!({"mask":sha(&review.join("ids.png"))?,"study":{"source":[1280,720],
-            "recording":recording,"tick":40,"camera":camera,"group":"match-123","color_patches":[],"exclusions":[],
+            "recording":recording,"tick":40,"camera":camera,"group":"match-123","practice":null,"ivy":[],"color_patches":[],"exclusions":[],
             "capture":{"sha256":sha(&cap.join("frame.json"))?},"image":sha(&training)?,"objects":objects}});
         write(review.join("client.json"), &doc)?;
         let mut row = json!({"id":"m123-t40-v36","match":123,"view":36,"tick":40,"recording":recording,"camera":camera,
@@ -705,6 +706,74 @@ mod tests {
         assert_eq!(checked["depth_frames"], 1);
         assert_eq!(checked["hidden_heroes"], json!(["hero_6"]));
         assert!(verify(root, Some("hero_1")).is_err());
+        let mut bind = |receipt: &Value| -> Result<()> {
+            write(cap.join("frame.json"), receipt)?;
+            doc["study"]["capture"]["sha256"] = json!(sha(&cap.join("frame.json"))?);
+            write(review.join("client.json"), &doc)?;
+            row["review"] = json!(sha(&review.join("client.json"))?);
+            write(data.join("audit.jsonl"), &row)?;
+            let result = json!({"match":123,"view":36,"tick":40,"status":"awaiting_visual_review",
+                "capture_sha256":doc["study"]["capture"]["sha256"],"sha256":row["review"]});
+            write(view.join("result.json"), &result)?;
+            Ok(())
+        };
+        fs::copy(&training, review.join("frame.png"))?;
+        let export = || -> Result<bool> {
+            let folder = tempfile::tempdir()?;
+            let result = read(&view.join("result.json"))?;
+            let profile = json!({"build":27678042,"client":6965});
+            let mut out = crate::dataset::Export::new(folder.path(), vec!["hero_1".into()], 1280)?;
+            out.measured(&batch, &result, &profile, &recording, "train")?;
+            drop(out);
+            let image = folder
+                .path()
+                .join("images/train/m123-t40-v36.png")
+                .is_file();
+            let label = folder
+                .path()
+                .join("labels/train/m123-t40-v36.txt")
+                .is_file();
+            assert_eq!(image, label);
+            if !image {
+                let held = read(&folder.path().join("held.jsonl"))?;
+                assert_eq!(held["view"], 36);
+                assert!(held["reason"].as_str().unwrap().starts_with("Frame held:"));
+            }
+            Ok(image)
+        };
+        bind(&frame)?;
+        assert!(export()?);
+        let mut accepted = Vec::new();
+        for (field, value) in [
+            ("/frame/tick", json!(39)),
+            ("/frame/engine_tick", json!(139)),
+            ("/frame/clocks", json!([140, 140, 140, 139.5])),
+            ("/frame/clocks", Value::Null),
+            ("/frame/clocks", json!([140, 140, 140])),
+            ("/source/engine_tick", json!(139)),
+            ("/frame/observer_mode", json!(2)),
+            ("/frame/session_camera/1", json!(3)),
+            ("/source/pose/0", json!(1.04)),
+            ("/source/pose/4", json!(359.9)),
+            ("/source/pose", Value::Null),
+        ] {
+            let mut bad = frame.clone();
+            *bad.pointer_mut(field).unwrap() = value;
+            bind(&bad)?;
+            if verify(root, Some("hero_6")).is_ok() {
+                accepted.push(("review", field));
+            }
+            if export()? {
+                accepted.push(("export", field));
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted invalid frames in {accepted:?}"
+        );
+        bind(&frame)?;
+        assert!(export()?);
+        verify(root, Some("hero_6"))?;
         let measured = vec!["hero_1".to_string()];
         crate::ledger::write(&data, &measured, false, None)?;
         fs::write(
@@ -738,11 +807,7 @@ mod tests {
             proof["selection"]["items"] = inventory;
             write(cap.join("visibility.json"), &proof)?;
             frame["visibility_sha256"] = json!(sha(&cap.join("visibility.json"))?);
-            write(cap.join("frame.json"), &frame)?;
-            doc["study"]["capture"]["sha256"] = json!(sha(&cap.join("frame.json"))?);
-            write(review.join("client.json"), &doc)?;
-            row["review"] = json!(sha(&review.join("client.json"))?);
-            write(data.join("audit.jsonl"), &row)?;
+            bind(&frame)?;
             assert!(crate::ledger::check(&data, &measured).is_err());
             fs::remove_file(data.join("id-map.json"))?;
             crate::ledger::write(&data, &measured, false, None)?;

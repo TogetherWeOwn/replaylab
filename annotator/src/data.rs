@@ -68,6 +68,42 @@ pub fn valid(key: &str) -> bool {
 pub fn hash(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
 }
+
+pub(crate) fn check_free_camera(receipt: &Value) -> Result<()> {
+    let source = &receipt["source"];
+    let frame = &receipt["frame"];
+    let tick = u32::deserialize(&source["tick"]).context("Missing recording tick")?;
+    let engine = u32::deserialize(&source["engine_tick"]).context("Missing engine tick")?;
+    let clocks = <[f64; 4]>::deserialize(&frame["clocks"]).context("Missing frame clocks")?;
+    ensure!(
+        tick >= 9
+            && engine >= tick
+            && frame["tick"] == tick
+            && frame["engine_tick"] == engine
+            && clocks == [f64::from(engine); 4],
+        "Rendered frame and recording times disagree"
+    );
+    let pose = <[f64; 6]>::deserialize(&source["pose"]).context("Missing requested pose")?;
+    let camera = <[f64; 7]>::deserialize(&frame["camera"]).context("Missing free camera")?;
+    let session =
+        <[f64; 7]>::deserialize(&frame["session_camera"]).context("Missing session camera")?;
+    ensure!(
+        frame["observer_mode"] == 4
+            && camera == session
+            && camera[6] > 0.
+            && camera[6] < 179.
+            && pose.iter().all(|n| n.abs() <= 65536.)
+            && pose[..3] != [0.; 3]
+            && (-89.0..=89.0).contains(&pose[3])
+            && pose[4].abs() <= 360.
+            && pose[5] == 0.
+            && (0..3).map(|i| (camera[i] - pose[i]).powi(2)).sum::<f64>() < 0.03f64.powi(2)
+            && (3..6).all(|i| ((camera[i] - pose[i] + 180.).rem_euclid(360.) - 180.).abs() < 0.05),
+        "Free camera differs from requested pose"
+    );
+    Ok(())
+}
+
 pub fn catalogue() -> Result<Vec<Class>> {
     let keys: Vec<String> = serde_json::from_str(include_str!("../../studio/classes.json"))?;
     let titles: BTreeMap<String, String> =

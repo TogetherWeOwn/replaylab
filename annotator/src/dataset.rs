@@ -348,6 +348,9 @@ impl<'a> Export<'a> {
                 && proof["display"]["citadel_trooper_glow_disabled"] == true,
             "Frame or mask changed"
         );
+        if let Err(reason) = data::check_free_camera(&frame) {
+            return self.hold(row, &format!("Frame held: {reason}"));
+        }
         let objects = study["objects"].as_array().context("Missing objects")?;
         let manual = review_targets(row, study, &proof)?;
         let catalog = crate::studio::entities();
