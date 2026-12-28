@@ -494,6 +494,78 @@ def renderer():
     save(batch / "summary.json", {"source": source, "matches": [mid], "views": rows})
 
 
+def check_retained(run, job):
+    view = job / "work/10-00000/10/view-000001"
+    depth = view / "capture/depth/0.z"
+    evidence = view / "capture/visibility.json"
+    frame = view / "capture/frame.json"
+    review = view / "review/client.json"
+    root = job / "dataset"
+    audit = root / "audit.jsonl"
+    mapping = root / "id-map.json"
+    image = root / "images/train/m10-t2250-v1.png"
+    other = root / "images/val/m20-t2250-v1.png"
+    other_review = job / "work/20-00000/20/view-000001/review/client.json"
+    output = job.parent / "invalid.zip"
+    files = (depth, evidence, frame, review, image, other, other_review, audit, mapping)
+    saved = {p: p.read_bytes() for p in files}
+    for corruption in ("tick", "photo", "raw depth"):
+        rows = list(map(json.loads, audit.read_bytes().splitlines()))
+        row = next(r for r in rows if r["match"] == 10)
+        capture = read(frame)
+        doc = read(review)
+        if corruption == "tick":
+            capture["source"]["tick"] += 1
+        elif corruption == "photo":
+            image.write_bytes(saved[other])
+            other.write_bytes(saved[image])
+            doc["views"][1] = row["image"] = sha(image)
+            donor = next(r for r in rows if r["match"] == 20)
+            second = read(other_review)
+            second["views"][1] = donor["image"] = sha(other)
+            save(other_review, second)
+            donor["review"] = sha(other_review)
+        else:
+            raw = zlib.decompress(depth.read_bytes())[:-1]
+            depth.write_bytes(zlib.compress(raw, 1))
+            proof = read(evidence)
+            proof["passes"][0].update(
+                z_sha256=sha(depth), d24s8_sha256=hashlib.sha256(raw).hexdigest()
+            )
+            save(evidence, proof)
+            capture["visibility_sha256"] = sha(evidence)
+        save(frame, capture)
+        doc["study"]["capture"]["sha256"] = sha(frame)
+        save(review, doc)
+        row["review"] = sha(review)
+        audit.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        save(mapping, read(mapping) | {"audit": sha(audit)})
+        run("verify", job)
+        run("platform", job, output, valid=False)
+        assert not output.exists()
+        for path, contents in saved.items():
+            path.write_bytes(contents)
+    run("platform", root, job.parent / "restored.zip")
+    for extra in (depth.with_name("untracked.z"), root / "labels/train/untracked.txt"):
+        extra.write_bytes(b"untracked")
+        run("platform", root, output, valid=False)
+        extra.unlink()
+    replacement = job.parent / "original.z"
+    depth.rename(replacement)
+    depth.symlink_to(replacement)
+    run("platform", root, output, valid=False)
+    depth.unlink()
+    replacement.rename(depth)
+    original = depth.stat()
+    damaged = bytearray(saved[depth])
+    damaged[-1] ^= 1
+    depth.write_bytes(damaged)
+    os.utime(depth, ns=(original.st_atime_ns, original.st_mtime_ns))
+    run("platform", root, output, valid=False)
+    depth.write_bytes(saved[depth])
+    assert not output.exists()
+
+
 def check():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -529,10 +601,13 @@ def check():
                 },
             )
 
+        cache = root / "local-cache"
+        cache.mkdir()
+
         def run(*args, valid=True):
             result = subprocess.run(
                 [native, "studio", *args],
-                env=dict(os.environ, REPLAYLAB_HOME=tmp),
+                env=dict(os.environ, REPLAYLAB_HOME=tmp, XDG_CACHE_HOME=str(cache)),
                 capture_output=True,
                 text=True,
             )
@@ -570,6 +645,7 @@ def check():
             != (output / "previews/train-m10-t2250-v1.png").read_bytes()
         )
         run("platform", dest, root / "train.zip")
+        check_retained(run, dest)
         run("verify", dest, "--masks")
         incomplete = root / "incomplete-depth"
         run("run", profile, incomplete, valid=False)

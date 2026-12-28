@@ -709,16 +709,22 @@ pub(crate) fn execute_with_targets(
             )
         }
         let report = read(&result.join("report.json"))?;
-        crate::mask_check::verify_stage(&result, out)?;
         ensure!(
             report.get("render_classes").cloned() == targeted.then(|| json!(keys.requested)),
             "Changed renderer receipt"
         );
         ensure!(
-            read(&result.join("classes.json"))? == json!(keys.measured)
-                && dataset::verify(&result, draw && !keys.review)?["size"] == job.size,
+            read(&result.join("classes.json"))? == json!(keys.measured),
             "Changed export"
         );
+        let masks = || crate::mask_check::verify_stage(&result, out);
+        let verified = if draw && !keys.review {
+            masks()?;
+            dataset::verify(&result, true)?
+        } else {
+            crate::mask_check::alongside(masks, || dataset::verify(&result, false))?
+        };
+        ensure!(verified["size"] == job.size, "Changed export");
         return Ok(result);
     }
     fs::create_dir_all(&work)?;
