@@ -2163,3 +2163,154 @@ fn jump_after_end_does_not_accept_a_stop_as_a_recorded_tick() {
     p.jump_to_tick(4020).unwrap();
     assert_eq!(p.context().net_tick(), 4120);
 }
+
+#[cfg(feature = "deadlock")]
+fn string_table_snapshot(name: &str, key: &str, value: &[u8]) -> Vec<u8> {
+    use crate::proto::c_demo_string_tables::{ItemsT, TableT};
+    use crate::proto::{CDemoFullPacket, CDemoStringTables, CNetMsgTick, NetMessages};
+    let tick = CNetMsgTick {
+        tick: Some(203),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    CDemoFullPacket {
+        string_table: Some(CDemoStringTables {
+            tables: vec![TableT {
+                table_name: Some(name.into()),
+                items: vec![ItemsT {
+                    str: Some(key.into()),
+                    data: Some(value.to_vec()),
+                }],
+                ..Default::default()
+            }],
+        }),
+        packet: Some(CDemoPacket {
+            data: Some(packet_data(&[(NetMessages::NetTick as i32, &tick)])),
+        }),
+    }
+    .encode_to_vec()
+}
+
+#[cfg(feature = "deadlock")]
+fn create_table_packet(name: &str) -> Vec<u8> {
+    let create = crate::proto::CSvcMsgCreateStringTable {
+        name: Some(name.into()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    demo_packet_payload(&[(SvcMessages::SvcCreateStringTable as i32, &create)])
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_restores_a_table_created_after_sync_and_before_the_checkpoint() {
+    let demo = replay_with_playback_ticks(
+        14,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (
+                EDemoCommands::DemPacket,
+                1,
+                create_table_packet("instancebaseline"),
+            ),
+            (
+                EDemoCommands::DemFullPacket,
+                3,
+                string_table_snapshot("instancebaseline", "7", &[42]),
+            ),
+            (EDemoCommands::DemPacket, 4, demo_packet_payload(&[])),
+            (EDemoCommands::DemStop, 14, vec![]),
+        ],
+    );
+    for play in [true, false] {
+        let mut p = Parser::from_slice(&demo).unwrap();
+        if play {
+            p.run_to_tick(4).unwrap();
+        }
+        for tick in [4, 3, 4] {
+            p.jump_to_tick(tick).unwrap();
+            assert_eq!((p.context().tick(), p.context().net_tick()), (tick, 203));
+            let tables = p.context().string_tables();
+            assert_eq!(tables.iter().count(), 1);
+            let row = tables
+                .get_by_name("instancebaseline")
+                .unwrap()
+                .get_row(0)
+                .unwrap();
+            assert_eq!((row.key(), row.value()), ("7", Some([42].as_slice())));
+        }
+        p.jump_to_tick(0).unwrap();
+        assert_eq!(p.context().string_tables().iter().count(), 0);
+    }
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_keeps_recorded_table_ids_across_checkpoints() {
+    // One new row with the key "k" and no value.
+    let update = crate::proto::CSvcMsgUpdateStringTable {
+        table_id: Some(1),
+        num_changed_entries: Some(1),
+        string_data: Some(vec![0x5b, 0x03, 0x00]),
+    }
+    .encode_to_vec();
+    let demo = replay_with_playback_ticks(
+        14,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (EDemoCommands::DemPacket, 1, create_table_packet("first")),
+            (
+                EDemoCommands::DemFullPacket,
+                3,
+                string_table_snapshot("first", "a", &[1]),
+            ),
+            (EDemoCommands::DemPacket, 4, create_table_packet("unlisted")),
+            (EDemoCommands::DemPacket, 5, create_table_packet("third")),
+            (
+                EDemoCommands::DemFullPacket,
+                6,
+                string_table_snapshot("third", "c", &[3]),
+            ),
+            (EDemoCommands::DemPacket, 7, create_table_packet("fourth")),
+            (
+                EDemoCommands::DemPacket,
+                8,
+                demo_packet_payload(&[(SvcMessages::SvcUpdateStringTable as i32, &update)]),
+            ),
+            (EDemoCommands::DemStop, 14, vec![]),
+        ],
+    );
+    for start in [None, Some(4), Some(8)] {
+        let mut p = Parser::from_slice(&demo).unwrap();
+        p.register_observer::<StringTableStateObserver>();
+        if let Some(tick) = start {
+            p.run_to_tick(tick).unwrap();
+        }
+        p.jump_to_tick(8).unwrap();
+        let tables = p.context().string_tables();
+        let names: Vec<_> = tables.iter().map(|table| table.name()).collect();
+        assert_eq!(
+            names,
+            ["first", "unlisted", "third", "fourth"],
+            "start {start:?}"
+        );
+        let keys = |name| -> Vec<_> {
+            let table = tables.get_by_name(name).unwrap();
+            table.iter().map(|row| row.key().to_owned()).collect()
+        };
+        assert_eq!(keys("first"), ["a"]);
+        assert_eq!(keys("unlisted"), ["k"]);
+        assert_eq!(keys("third"), ["c"]);
+    }
+}
+
+#[cfg(feature = "deadlock")]
+#[derive(Default)]
+struct StringTableStateObserver;
+
+#[cfg(feature = "deadlock")]
+impl Observer for StringTableStateObserver {
+    fn interests(&self) -> Interests {
+        Interests::STRING_TABLE_STATE
+    }
+}
