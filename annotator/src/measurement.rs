@@ -1,7 +1,7 @@
 //! An event rectangle is a claim. Rebuild the actor mask from the retained passes.
 use crate::{
     client_depth,
-    data::hash,
+    data::{check_free_camera, hash},
     library::{read, sha},
 };
 use anyhow::{Context, Result, ensure};
@@ -56,23 +56,15 @@ pub fn verify(dir: &Path, key: &str) -> Result<[u32; 4]> {
         _ => anyhow::bail!("Unknown measured state"),
     };
     let pose: [f64; 6] = serde_json::from_value(source["pose"].clone())?;
-    let camera: [f64; 7] = serde_json::from_value(state["camera"].clone())?;
     let position: [f64; 3] = serde_json::from_value(request["position"].clone())?;
     let angles: [f64; 2] = serde_json::from_value(request["angles"].clone())?;
+    check_free_camera(&frame)?;
     ensure!(
         pose[..3] == position
             && pose[3..5] == angles
-            && pose[5] == 0.
-            && position != [0.; 3]
-            && state["session_camera"] == state["camera"]
-            && state["observer_mode"] == 4
-            && camera[6] > 0.
-            && camera[6] < 179.
-            && (0..3).map(|i| (camera[i] - pose[i]).powi(2)).sum::<f64>() < 0.03f64.powi(2)
-            && (3..6).all(|i| ((camera[i] - pose[i] + 180.).rem_euclid(360.) - 180.).abs() < 0.05)
-            && state["clocks"].as_array().is_some_and(
-                |v| v.len() == 4 && v.iter().all(|n| n.as_f64() == request["engine"].as_f64())
-            ),
+            && source["tick"] == request["tick"]
+            && source["engine_tick"] == request["engine"]
+            && result["tick"] == request["tick"],
         "Event camera or time changed"
     );
     ensure!(
@@ -112,11 +104,30 @@ pub fn verify(dir: &Path, key: &str) -> Result<[u32; 4]> {
             && proof.get("effects").is_none_or(|v| *v == json!([])),
         "Effects or missing display evidence"
     );
-    let plan = read(
-        &dir.parent()
+    let plan_bytes = std::fs::read(
+        dir.parent()
             .context("Missing event batch")?
             .join("event-plan.json"),
     )?;
+    let plan: serde_json::Value = serde_json::from_slice(&plan_bytes)?;
+    let view: usize = serde_json::from_value(result["view"].clone())?;
+    ensure!(
+        result["queue"] == hash(&plan_bytes)
+            && receipt["evidence"]["queue"] == result["queue"]
+            && plan["rows"].get(view) == Some(request)
+            && source["view"] == view
+            && source["original"] == receipt["demo_sha256"]
+            && source["recording"] == receipt["demo_sha256"]
+            && plan["demo"] == receipt["demo_sha256"]
+            && result["match"] == receipt["match_id"]
+            && source["match"] == receipt["match_id"]
+            && plan["match_id"] == receipt["match_id"]
+            && source["version"].is_u64()
+            && source["version"] == plan["source"]["client"]
+            && source["build"].is_u64()
+            && source["build"] == plan["source"]["build"],
+        "Event recording, view or plan changed"
+    );
     let selection = &proof["selection"];
     let keys: Vec<String> = serde_json::from_value(selection["classes"].clone())?;
     let excluded: Vec<u16> = serde_json::from_value(selection["excluded"].clone())?;
