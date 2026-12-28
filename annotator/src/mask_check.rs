@@ -386,6 +386,7 @@ struct Checked<'a> {
     boxes: usize,
     depth_frames: usize,
     other_frames: usize,
+    review_rows: usize,
     hidden: BTreeSet<String>,
     original_keys: BTreeMap<PathBuf, Vec<String>>,
 }
@@ -437,6 +438,9 @@ impl Checked<'_> {
                 "Missing ID mask reference"
             );
             self.other_frames += 1;
+            if row.get("objects").is_none() && row["boxes"].is_array() {
+                self.review_rows += 1;
+            }
             return Ok(());
         }
         let mid: u32 = serde_json::from_value(row["match"].clone())?;
@@ -557,6 +561,18 @@ impl Checked<'_> {
             let _ = entry.save();
         }
         self.frames += 1;
+        Ok(())
+    }
+
+    fn check_delivery(&self, root: &Path, job: &Path) -> Result<()> {
+        ensure!(
+            self.other_frames == 0
+                || (self.other_frames == self.review_rows
+                    && root.parent() == Some(job.join("revisions").as_path())
+                    && root.join("revision.json").is_file()
+                    && !root.join("report.json").try_exists()?),
+            "Missing original free camera evidence"
+        );
         Ok(())
     }
 }
@@ -690,6 +706,7 @@ pub fn verify_stage(root: &Path, job: &Path) -> Result<()> {
         check_retained_rows(root, job, &saved)?
     } else {
         let checked = check_rows(root, job, None)?;
+        checked.check_delivery(root, job)?;
         checked.frames + checked.other_frames
     };
     crate::dataset::check_pair_inventory(root, count)
@@ -721,6 +738,7 @@ fn check_retained_rows(root: &Path, job: &Path, saved: &retained::Retained) -> R
                     .with_context(|| format!("Mask check failed for {}", row["id"]))?;
                 count += 1;
             }
+            checked.check_delivery(root, job)?;
             Ok(count)
         };
         let threads = (0..3)

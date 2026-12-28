@@ -47,29 +47,26 @@ pub struct Selection {
 
 pub fn selection(names: &[String]) -> Result<Selection> {
     let base: Vec<String> = serde_json::from_str(include_str!("../../studio/classes.json"))?;
-    let catalogue = studio::entities();
-    let automatic: Vec<_> = catalogue
-        .iter()
-        .filter(|r| r.2)
-        .map(|r| r.0.clone())
-        .collect();
+    let automatic: Vec<String> =
+        serde_json::from_value(crate::targets::contract()["measured"].take())?;
     let requested = match names {
         [k] if k == "*" => base.clone(),
         [k] if k == "all" => automatic.clone(),
-        [k] if k == "everything" => catalogue.iter().map(|r| r.0.clone()).collect(),
+        [k] if k == "everything" => studio::entities().iter().map(|r| r.0.clone()).collect(),
         _ => names.to_vec(),
     };
-    let known: BTreeSet<_> = catalogue.iter().map(|r| &r.0).collect();
     let unique: BTreeSet<_> = requested.iter().collect();
-    ensure!(
-        !requested.is_empty() && requested.len() == unique.len() && unique.is_subset(&known),
-        "Unknown or repeated class"
-    );
     let measured: Vec<_> = automatic
         .into_iter()
         .filter(|k| unique.contains(k))
         .collect();
     let review = measured.len() != requested.len();
+    ensure!(
+        !requested.is_empty()
+            && requested.len() == unique.len()
+            && (!review || unique.is_subset(&studio::entities().iter().map(|r| &r.0).collect())),
+        "Unknown or repeated class"
+    );
     let extras = measured
         .iter()
         .filter(|k| !base.contains(k))
@@ -932,6 +929,21 @@ fn missing_targets_in_the_background_must_be_clear_and_stable() -> Result<()> {
     let old = dir.path().join("cameras-2.json");
     save(&old, &json!({"ids":[0]}))?;
     assert!(camera_needs(&old, &needs, &keys)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn automatic_class_ids_match_the_full_catalogue() -> Result<()> {
+    let measured: Vec<_> = studio::entities()
+        .iter()
+        .filter(|r| r.2)
+        .map(|r| r.0.clone())
+        .collect();
+    assert_eq!(selection(&["all".into()])?.requested, measured);
+    let subset = selection(&["hero_52".into(), "hero_1".into()])?;
+    assert_eq!(subset.measured, ["hero_1", "hero_52"]);
+    assert!(!subset.review);
+    assert!(selection(&["hero_1".into(), "unknown_class".into()]).is_err());
     Ok(())
 }
 
