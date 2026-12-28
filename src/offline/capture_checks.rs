@@ -181,10 +181,11 @@ fn history_binds_every_step_to_this_image_and_launch() -> Result<()> {
     trace.save(&folder)?;
     let path = folder.join("playback.json");
     let original = document(&path)?;
+    let original_frame = fs::read(&file)?;
     let check = || Playback::check_file(&folder, &shot, &document(&file)?, false);
     check()?;
     let replace = |p: &Path, value: &Value| -> Result<()> {
-        fs::write(p, serde_json::to_vec(value)?)?;
+        fs::write(p, serde_json::to_vec_pretty(value)?)?;
         Ok(())
     };
     for (field, bad) in [
@@ -222,6 +223,7 @@ fn history_binds_every_step_to_this_image_and_launch() -> Result<()> {
         assert!(check().is_err(), "{field}");
     }
     replace(&file, &row)?;
+    assert_eq!(fs::read(&file)?, original_frame);
     check()
 }
 
