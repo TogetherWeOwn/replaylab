@@ -218,16 +218,25 @@ where
                     mask.contains(Interests::FULL_PACKET_SNAPSHOTS)
                         && observer.wants_full_packet_snapshot(&self.context)
                 });
-        if inspect_snapshot {
-            self.context.entities = Default::default();
-            self.context.baselines.states.clear();
-        }
-        if inspect_snapshot || self.context.last_full_packet_tick == u32::MAX || self.skip_deltas {
+        let bootstrap = self.context.last_full_packet_tick == u32::MAX
+            && !(cfg!(feature = "deadlock") && self.playback_started);
+        if inspect_snapshot || bootstrap || self.skip_deltas {
+            #[cfg(feature = "deadlock")]
+            Self::validate_checkpoint(&full_packet)?;
+            if inspect_snapshot || (cfg!(feature = "deadlock") && self.skip_deltas) {
+                self.context.entities = Default::default();
+                self.context.baselines.states.clear();
+            }
             if let Some(string_tables) = full_packet.string_table {
                 self.dem_string_tables(string_tables)?;
             }
             if let Some(packet) = full_packet.packet {
                 self.dem_packet(packet)?;
+            }
+        } else {
+            #[cfg(feature = "deadlock")]
+            {
+                self.seek_requires_rewind = true;
             }
         }
 
@@ -262,6 +271,10 @@ where
     }
 
     fn dem_stop(&mut self) -> Result<(), ParserError> {
+        #[cfg(feature = "deadlock")]
+        {
+            self.seek_requires_rewind = true;
+        }
         self.on_stop()?;
         Ok(())
     }

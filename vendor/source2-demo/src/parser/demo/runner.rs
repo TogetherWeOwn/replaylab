@@ -8,7 +8,6 @@ use crate::parser::demo::DemoMessages;
 use crate::parser::Parser;
 use crate::proto::*;
 use crate::reader::*;
-use crate::Entity;
 use std::cmp::min;
 use std::mem;
 
@@ -149,21 +148,37 @@ where
     }
 
     fn jump_to_tick(&mut self, target_tick: u32) -> Result<(), ParserError> {
-        let fp_delta = if cfg!(feature = "deadlock") {
-            3600
-        } else {
-            1800
-        };
+        let observers = mem::take(&mut self.observers);
+        let result = self.seek_without_observers(target_tick);
+        #[cfg(feature = "deadlock")]
+        {
+            self.citadel_combat_log.clear();
+            self.seek_requires_rewind = result.is_err();
+        }
+        self.skip_deltas = false;
+        self.observers = observers;
+        result
+    }
+}
 
+impl<'a, R: BitsReader + MessageReader> Parser<'a, R> {
+    fn seek_without_observers(&mut self, target_tick: u32) -> Result<(), ParserError> {
         let target_tick = min(target_tick, self.last_tick);
 
-        if target_tick < self.context.tick {
+        let rewind = target_tick < self.context.tick;
+        #[cfg(feature = "deadlock")]
+        let rewind = rewind || self.seek_requires_rewind;
+        if rewind {
             self.context.last_full_packet_tick = u32::MAX;
+            self.playback_started = false;
             self.context.tick = u32::MAX;
             self.context.net_tick = u32::MAX;
             self.reader.seek(16);
 
-            self.context.entities.entities_vec = vec![Entity::default(); 8192];
+            self.context.entities = Default::default();
+            self.context.baselines.states.clear();
+            #[cfg(feature = "deadlock")]
+            self.context.baselines.baselines.clear();
 
             self.context.string_tables.tables.clear();
             self.context.string_tables.name_to_table.clear();
@@ -176,27 +191,28 @@ where
             // The header and sign-on commands can precede the first gameplay tick.
             self.context.tick = 0;
             self.context.previous_tick = 0;
-            let observers = mem::take(&mut self.observers);
-            let result = (|| {
-                loop {
-                    let position = self.reader.position();
-                    let Some(message) = self.reader.read_next_message()? else {
-                        break;
-                    };
-                    if (message.tick as i32) > 0 {
-                        self.reader.seek(position);
-                        break;
-                    }
-                    self.on_demo_command(message.msg_type, message.buf.as_slice())?;
+            self.skip_deltas = cfg!(feature = "deadlock");
+            loop {
+                let position = self.reader.position();
+                let Some(message) = self.reader.read_next_message()? else {
+                    break;
+                };
+                if (message.tick as i32) > 0 {
+                    self.reader.seek(position);
+                    break;
                 }
-                Ok(())
-            })();
-            self.observers = observers;
-            return result;
+                self.on_demo_command(message.msg_type, message.buf.as_slice())?;
+            }
+            return Ok(());
         }
 
+        self.jump_to_checkpoint(target_tick)
+    }
+
+    #[cfg(not(feature = "deadlock"))]
+    fn jump_to_checkpoint(&mut self, target_tick: u32) -> Result<(), ParserError> {
+        let fp_delta = 1800;
         self.skip_deltas = true;
-        let observers = mem::take(&mut self.observers);
 
         let mut first_fp_checked = self.context.last_full_packet_tick != u32::MAX;
         let mut last_fp_checked = first_fp_checked
@@ -245,9 +261,64 @@ where
             }
         }
 
-        self.skip_deltas = false;
-        self.observers = observers;
+        Ok(())
+    }
 
+    #[cfg(feature = "deadlock")]
+    fn jump_to_checkpoint(&mut self, target: u32) -> Result<(), ParserError> {
+        use crate::parser::demo::DemoCommands;
+
+        let mut next = self.reader.position();
+        let mut end = next;
+        let mut checkpoint: Option<(u32, CDemoFullPacket)> = None;
+        while let Some(message) = read_raw_command(&mut self.reader)? {
+            if message.tick > target || message.msg_type == EDemoCommands::DemStop {
+                break;
+            }
+            end = self.reader.position();
+            if message.msg_type != EDemoCommands::DemFullPacket {
+                continue;
+            }
+
+            if let Some((_, previous)) = checkpoint.take() {
+                if let Some(tables) = previous.string_table {
+                    self.dem_string_tables(tables)?;
+                }
+            }
+            let bytes = if message.compressed {
+                snap::raw::Decoder::new().decompress_vec(&message.raw_payload)?
+            } else {
+                message.raw_payload
+            };
+            let full = CDemoFullPacket::decode(bytes.as_slice())?;
+            Self::validate_checkpoint(&full)?;
+            checkpoint = Some((message.tick, full));
+            next = end;
+        }
+
+        if let Some((tick, full)) = checkpoint {
+            self.context.previous_tick = self.context.tick;
+            self.context.tick = tick;
+            self.skip_deltas = true;
+            self.dem_full_packet(full)?;
+            self.skip_deltas = false;
+        }
+
+        self.reader.seek(next);
+        while self.reader.position() < end {
+            let message = self
+                .reader
+                .read_next_message()?
+                .ok_or(ParserError::InvalidFrame(
+                    "truncated replay after checkpoint",
+                ))?;
+            self.context.previous_tick = self.context.tick;
+            self.context.tick = message.tick;
+            self.on_demo_command(message.msg_type, &message.buf)?;
+        }
+        if self.context.tick != target {
+            return Err(ParserError::InvalidFrame("unrecorded jump target"));
+        }
         Ok(())
     }
 }
