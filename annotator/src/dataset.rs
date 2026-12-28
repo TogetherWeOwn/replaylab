@@ -11,7 +11,9 @@ use std::{
 #[path = "../../src/training_view.rs"]
 mod training;
 
-pub(crate) fn check_training_pixels(capture: &Path, image: &Path, size: u32) -> Result<()> {
+pub(crate) const WRONG_PIXELS: &str = "Training pixels differ from the captured frame";
+
+pub(crate) fn training_pixels_match(capture: &Path, image: &Path, size: u32) -> Result<bool> {
     let original = capture.join("frame.png");
     ensure!(
         image::image_dimensions(&original)? == (1280, 720),
@@ -19,18 +21,14 @@ pub(crate) fn check_training_pixels(capture: &Path, image: &Path, size: u32) -> 
     );
     if size == 1280 {
         // Both callers already check this file against the original PNG digest.
-        return Ok(());
+        return Ok(true);
     }
     ensure!(
         matches!(size, 320 | 640) && image::image_dimensions(image)? == (size, size),
         "Unexpected training dimensions"
     );
     let expected = training::training_view(&image::open(original)?, size);
-    ensure!(
-        image::open(image)?.as_rgb8() == Some(&expected),
-        "Training pixels differ from the captured frame"
-    );
-    Ok(())
+    Ok(image::open(image)?.as_rgb8() == Some(&expected))
 }
 
 #[test]
@@ -48,13 +46,15 @@ fn training_pixels_include_the_scene_and_the_padding() -> Result<()> {
             }
         }
         good.save(&path)?;
-        check_training_pixels(folder, &path, size)?;
+        assert!(training_pixels_match(folder, &path, size)?);
         for y in [pad - 1, pad, size - pad - 1, size - pad] {
             let mut changed = good.clone();
             changed.get_pixel_mut(size - 1, y).0[0] += 1;
             changed.save(&path)?;
-            assert!(check_training_pixels(folder, &path, size).is_err());
+            assert!(!training_pixels_match(folder, &path, size)?);
         }
+        fs::remove_file(&path)?;
+        assert!(training_pixels_match(folder, &path, size).is_err());
     }
     Ok(())
 }
@@ -460,8 +460,9 @@ impl<'a> Export<'a> {
                 &doc["views"][usize::from(size == 640)],
             ),
         };
-        if let Err(reason) = check_training_pixels(&capture, &image, self.size) {
-            return self.hold(row, &format!("Frame held: {reason}"));
+        if !training_pixels_match(&capture, &image, self.size)? {
+            ensure!(*digest == sha(&image)?, "Changed training image");
+            return self.hold(row, WRONG_PIXELS);
         }
         let tick = row["tick"].as_u64().context("Missing tick")?;
         let item = json!({"id":format!("m{mid}-t{tick}-v{view}"),"match":mid,"split":split,"tick":tick,"view":view,"camera":study["camera"],"objects":objects,"recording":recording,"image":digest,"mask":doc["mask"],"review":row["sha256"],"patches":study["color_patches"]});

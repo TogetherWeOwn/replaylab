@@ -452,12 +452,13 @@ impl Checked {
         if selection.is_some() || required.is_some() || targeted || capture.try_exists()? {
             let hidden = std::thread::scope(|scope| -> Result<_> {
                 let pixels = std::thread::Builder::new().spawn_scoped(scope, || {
-                    crate::dataset::check_training_pixels(&capture, &image, w)
+                    crate::dataset::training_pixels_match(&capture, &image, w)
                 })?;
                 let depth = depth_check(&capture, row, study, mask, required, selection.as_ref());
-                pixels
+                let matched = pixels
                     .join()
                     .map_err(|_| anyhow::anyhow!("Training pixel check stopped"))??;
+                ensure!(matched, crate::dataset::WRONG_PIXELS);
                 depth
             })?;
             self.hidden.extend(hidden);

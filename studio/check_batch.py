@@ -436,6 +436,8 @@ def renderer():
         }
         rows.append(row)
         save(folder / "result.json", row)
+        if "unreadable-training-image" in batch.parts and mid == 10 and i == 1:
+            (review / "frame.640.png").rename(review / "saved.png")
     save(batch / "summary.json", {"source": source, "matches": [mid], "views": rows})
 
 
@@ -522,6 +524,13 @@ def check():
         assert not (filtered / "labels/train/m10-t2250-v1.txt").exists()
         assert (filtered / "images/val/m20-t2250-v1.png").is_file()
         assert "Training pixels differ" in (filtered / "held.jsonl").read_text()
+        retry = root / "unreadable-training-image"
+        run("run", profile, retry, valid=False)
+        assert not (retry / "dataset").exists()
+        [saved] = (retry / "work").rglob("review/saved.png")
+        saved.rename(saved.with_name("frame.640.png"))
+        run("run", profile, retry)
+        assert dataset.verify(retry / "dataset")["images"] == report["images"]
         run("verify", dest)
         run("filter", output, root / "subset", "hero_52")
         assert dataset.verify(root / "subset")["boxes"] == {"hero_52": 3}
