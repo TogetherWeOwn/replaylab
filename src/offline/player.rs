@@ -395,6 +395,8 @@ impl<'a> Player<'a> {
                 self.next()
                     .with_context(|| format!("Opening delivery {n}"))?;
                 self.pump()?;
+            }
+            if n == 1 || n % 2 == 0 {
                 world.simulate(1. / 128., true)?;
             } else {
                 world.replay_frame(1. / 128.)?;
