@@ -191,6 +191,7 @@ fn history_binds_every_step_to_this_image_and_launch() -> Result<()> {
         ("/launch", json!("another-launch")),
         ("/playback/steps/2/tick", json!(93)),
         ("/playback/steps/2/engine", json!(196)),
+        ("/playback/steps/2/client_ticks", json!(195.5)),
         ("/playback/steps/6/drawn", json!(false)),
         ("/playback/steps/3/elapsed_us", json!(0)),
         ("/playback/steps/7/advance", json!("held")),

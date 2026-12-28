@@ -150,13 +150,13 @@ impl Playback {
                     && step.advance == action
                     && step.drawn == (index >= WARMUP - 2)
                     && step.elapsed_us >= last_us
-                    && step.client_ticks.is_finite()
+                    && step.client_ticks == f64::from(step.engine)
                     && step.effect_seconds.is_finite()
                     && (action != Advance::Replay || step.effect_seconds == self.interval)
                     && (action != Advance::Pause || step.effect_seconds == 0.),
-                "Playback step {i} expected {:?}/{:?} {action:?}, got {}/{} {:?} (client {}, effect {}s, drawn {})",
-                shot.tick.checked_sub(remaining),
-                shot.engine_tick.checked_sub(remaining),
+                "Playback step {i} expected {}/{} {action:?}, got {}/{} {:?} (client {}, effect {}s, drawn {})",
+                shot.tick.saturating_sub(remaining),
+                shot.engine_tick.saturating_sub(remaining),
                 step.tick,
                 step.engine,
                 step.advance,
