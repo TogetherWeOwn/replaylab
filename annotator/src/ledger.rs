@@ -97,18 +97,20 @@ pub fn write(root: &Path, keys: &[String], review: bool, capture: Option<Capture
 }
 pub fn check(root: &Path, keys: &[String]) -> Result<bool> {
     let file = root.join("id-map.json");
+    let marker = root.join("revision.json");
+    let hash_length = root
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().len() == 64);
+    let published = hash_length && root.parent().is_some_and(|p| p.ends_with("revisions"));
+    let versioned = published || marker.try_exists()?;
     if !file.try_exists()? {
-        ensure!(!root.join("revision.json").exists(), "Lost permanent map");
+        ensure!(!versioned, "Lost permanent map");
         return Ok(false);
     }
-    if root.join("revision.json").try_exists()? {
+    if versioned {
         let revision = sha(&file)?;
         ensure!(
-            read(&root.join("revision.json"))? == revision
-                && (root
-                    .file_name()
-                    .is_none_or(|name| name.to_string_lossy().len() != 64)
-                    || root.ends_with(&revision)),
+            read(&marker)? == revision && (!hash_length || root.ends_with(&revision)),
             "Dataset revision changed"
         );
     }

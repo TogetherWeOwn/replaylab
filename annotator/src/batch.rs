@@ -640,11 +640,11 @@ pub(crate) fn execute_with_targets(
         None
     };
     let out = dest.unwrap_or_else(|| temporary.as_ref().unwrap().path());
-    if dest.is_some()
-        && out.join("job.json").exists()
-        && crate::data::dataset(out).join("classes.json").exists()
-    {
-        let mut prior = read(&out.join("job.json"))?;
+    let jobfile = out.join("job.json");
+    let active = out.join("active.json").try_exists()?;
+    let classes = crate::data::dataset(out).join("classes.json");
+    if dest.is_some() && (active || (jobfile.try_exists()? && classes.try_exists()?)) {
+        let mut prior = read(&jobfile)?;
         apply_storage_limits(&mut prior, &value)?;
         let changed = prior["classes"] != value["classes"];
         prior["classes"] = value["classes"].clone();
@@ -652,14 +652,13 @@ pub(crate) fn execute_with_targets(
             prior == value,
             "Only class selection and storage limits can change in an existing job"
         );
-        if changed || crate::ledger::active(out).is_some() {
+        if changed || active {
             return crate::ledger::expand(profile, out);
         }
     }
     let _job = lock(out)?;
     let work = out.join("work");
     let result = out.join(if keys.review { "for-review" } else { "dataset" });
-    let jobfile = out.join("job.json");
     ensure!(
         jobfile.exists() || (!work.exists() && !result.exists()),
         "Choose a fresh job folder"
