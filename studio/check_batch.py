@@ -545,6 +545,19 @@ def check_retained(run, job):
         assert not output.exists()
         for path, contents in saved.items():
             path.write_bytes(contents)
+    rows = list(map(json.loads, audit.read_bytes().splitlines()))
+    row = next(r for r in rows if r["match"] == 10)
+    png(image, 199, 640, 640, pad=140)
+    row["image"] = sha(image)
+    for field in ("mask", "view", "review"):
+        del row[field]
+    audit.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    save(mapping, read(mapping) | {"audit": sha(audit)})
+    for source in (job, root):
+        run("platform", source, output, valid=False)
+        assert not output.exists()
+    for path in (image, audit, mapping):
+        path.write_bytes(saved[path])
     run("platform", root, job.parent / "restored.zip")
     for extra in (depth.with_name("untracked.z"), root / "labels/train/untracked.txt"):
         extra.write_bytes(b"untracked")
