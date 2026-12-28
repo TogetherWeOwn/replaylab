@@ -2381,3 +2381,42 @@ fn jump_defers_decompression_past_the_target_tick() {
         p.jump_to_tick(tick).unwrap();
     }
 }
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_keeps_the_table_defined_inside_the_first_checkpoint() {
+    use crate::proto::CDemoFullPacket;
+    let packet = CDemoPacket::decode(create_table_packet("first").as_slice()).unwrap();
+    let bootstrap = CDemoFullPacket {
+        string_table: None,
+        packet: Some(packet),
+    };
+    let demo = replay_with_playback_ticks(
+        12,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (EDemoCommands::DemFullPacket, 1, bootstrap.encode_to_vec()),
+            (EDemoCommands::DemPacket, 2, demo_packet_payload(&[])),
+            (
+                EDemoCommands::DemFullPacket,
+                3,
+                string_table_snapshot("first", "a", &[1]),
+            ),
+            (EDemoCommands::DemPacket, 4, demo_packet_payload(&[])),
+        ],
+    );
+    let mut p = Parser::from_reader(Cursor::new(&demo)).unwrap();
+    p.run_to_tick(4).unwrap();
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_name("first")
+            .unwrap()
+            .index(),
+        0
+    );
+    p.jump_to_tick(4).unwrap();
+    let table = p.context().string_tables().get_by_id(0).unwrap();
+    assert_eq!(table.name(), "first");
+    assert_eq!(table.get_row(0).unwrap().key(), "a");
+}
