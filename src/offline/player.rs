@@ -119,6 +119,34 @@ fn index(client: P, demo: P, recording: &Recording) -> Result<Value> {
     )
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Delivery {
+    pub tick: u32,
+    pub engine: u32,
+    pub client: f32,
+    pub effect: f32,
+    pub elapsed_us: u64,
+    pub resource_pause: bool,
+    pub resource_step: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Jump {
+    pub origin: u32,
+    pub requested: u32,
+    pub checkpoint: u32,
+    pub interval: f32,
+    pub signon: u32,
+    pub delivered: Vec<Delivery>,
+}
+
+pub(super) struct Entry {
+    pub lead: u32,
+    pub trace: bool,
+}
+
 pub(super) struct Player<'a> {
     pub rt: &'a Runtime,
     jobs: [P; 6],
@@ -335,7 +363,8 @@ impl<'a> Player<'a> {
         ensure!(method!(self.jobs[5],3,I,I=>0) == 1, "Replay did not resume");
         Ok(names)
     }
-    fn seek(&self, recording: &Recording, shot: &Shot, lead: u32) -> Result<()> {
+    fn seek(&self, recording: &Recording, shot: &Shot, entry: Entry) -> Result<Option<Jump>> {
+        let lead = entry.lead;
         let target = shot
             .tick
             .checked_sub(lead)
@@ -345,17 +374,48 @@ impl<'a> Player<'a> {
             self.relative() == 1 && self.tick() - 1 == shot.engine_tick - shot.tick,
             "Recording clock does not match the camera"
         );
+        let start = Instant::now();
+        let mut observed = entry.trace.then(|| Jump {
+            origin: self.relative(),
+            requested: target,
+            checkpoint: recording
+                .snapshots
+                .iter()
+                .rev()
+                .find(|r| r.0 <= target)
+                .map_or(1, |r| r.0),
+            interval: float(self.local + 0xe4),
+            signon: recording.signon,
+            delivered: Vec::new(),
+        });
         method!(self.demo,19,(),u32=>target,I=>0);
         for i in 0..=recording.last_tick {
             let mut packet = self.packet()?;
-            if packet == 0 {
+            let resource_pause = packet == 0;
+            if resource_pause {
                 self.pump()?;
                 packet = self.packet()?;
             }
             ensure!(packet != 0, "Ended before the requested frame");
             self.deliver(packet)?;
-            if (recording.signon + i + 1).is_multiple_of(8) {
+            let resource_step = (recording.signon + i + 1).is_multiple_of(8);
+            if resource_step {
                 self.pump()?;
+            }
+            if let Some(trace) = &mut observed {
+                ensure!(
+                    trace.delivered.len() < 65536,
+                    "Too many deliveries to trace"
+                );
+                trace.delivered.push(Delivery {
+                    tick: self.relative(),
+                    engine: self.tick(),
+                    client: float(self.local + 0xc0),
+                    effect: float(self.local + 0xc4),
+                    elapsed_us: start.elapsed().as_micros().try_into()?,
+                    resource_pause,
+                    resource_step,
+                });
             }
             ensure!(self.relative() <= target, "Engine advanced past target");
             if self.relative() == target {
@@ -372,7 +432,7 @@ impl<'a> Player<'a> {
                         && int(self.demo + 0x22c) == target as I,
                     "Unfinished seek"
                 );
-                return Ok(());
+                return Ok(observed);
             }
         }
         anyhow::bail!("Did not reach requested tick")
@@ -473,7 +533,7 @@ impl<'a> World<'a> {
         path: &Path,
         recording: &Recording,
         shot: &Shot,
-        lead: u32,
+        entry: Entry,
         draw: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<T> {
         stage("opening", "local recording");
@@ -502,7 +562,7 @@ impl<'a> World<'a> {
         ensure!(flag(p.jobs[2] + 0x68), "Missing startup resources");
         stage("loading", "map");
         let groups = p.world_groups(recording.level, shot.build)?;
-        let world = Self::activate(p, groups)?;
+        let mut world = Self::activate(p, groups)?;
         let run = || -> Result<T> {
             ensure!(
                 ptr(rt.loop_obj + 0x60) == world.session
@@ -519,7 +579,9 @@ impl<'a> World<'a> {
                 p.deliver(packet)?;
             }
             stage("seeking", "requested tick");
-            p.seek(recording, shot, lead)?;
+            if let Some(observed) = p.seek(recording, shot, entry)? {
+                world.player.metadata["jump"] = serde_json::to_value(observed)?;
+            }
             draw(&world)
         };
         let result = run();

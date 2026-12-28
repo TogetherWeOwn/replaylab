@@ -636,7 +636,10 @@ impl CaptureJob {
                 &path,
                 &recording,
                 first,
-                self.effect_trial.lead(first),
+                super::player::Entry {
+                    lead: self.effect_trial.lead(first),
+                    trace: self.record_playback,
+                },
                 |world| {
                     Display::with(rt, self.no_spectator_glow, |display| {
                         let mut meta = world.player.metadata.clone();

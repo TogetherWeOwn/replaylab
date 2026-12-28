@@ -189,7 +189,11 @@ pub(crate) fn follow_worker() -> Result<()> {
             "Client changed"
         );
         let log = Listener::start(rt)?;
-        let groups = World::playback(rt, &path, &recording, &first, WARMUP, |world| {
+        let entry = super::player::Entry {
+            lead: WARMUP,
+            trace: false,
+        };
+        let groups = World::playback(rt, &path, &recording, &first, entry, |world| {
             Display::with(rt, true, |display| {
                 let p = &world.player;
                 let layout = actors::layout(p)?;
@@ -228,7 +232,12 @@ pub(crate) fn follow_worker() -> Result<()> {
                         advance_free: false,
                         held: held.as_ref(),
                     }
-                    .capture(endpoints, Some(&mut probe), None, Default::default())?;
+                    .capture(
+                        endpoints,
+                        Some(&mut probe),
+                        None,
+                        Default::default(),
+                    )?;
                     log.check()?;
                     ensure!(
                         probe.primary.as_ref() == Some(&frame.frame),

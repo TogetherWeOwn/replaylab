@@ -362,7 +362,11 @@ pub(crate) fn device_check() -> Result<()> {
             rt.host.files.build == shot.build && rt.host.files.version == shot.version,
             "Client does not match the recording"
         );
-        player::World::playback(rt, &path, &recording, shot, shot.lead(), |world| {
+        let entry = player::Entry {
+            lead: shot.lead(),
+            trace: false,
+        };
+        player::World::playback(rt, &path, &recording, shot, entry, |world| {
             endpoints.check()?;
             world.player.verify()?;
             ensure!(
