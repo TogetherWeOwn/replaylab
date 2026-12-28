@@ -59,7 +59,7 @@ pub(crate) fn check_orb_history(
     );
     let checks = number(&row["endpoint_checks"])?;
     let measured = checks
-        .checked_sub(2 * (crate::sequence::SEEK_LEAD - WARMUP))
+        .checked_sub(2 * (crate::sequence::SEEK_LEAD * self.effect_trial.presentations() - WARMUP))
         .context("Missing orb history checks")?;
     client_depth::check_timeline(proof.schema, &proof.passes, measured as usize)
 }
@@ -449,7 +449,10 @@ impl CaptureJob {
                 );
                 let checks: u32 = serde_json::from_value(row["endpoint_checks"].clone())?;
                 let measured = checks
-                    .checked_sub(2 * (crate::sequence::SEEK_LEAD - WARMUP))
+                    .checked_sub(
+                        2 * (crate::sequence::SEEK_LEAD * self.effect_trial.presentations()
+                            - WARMUP),
+                    )
                     .context("Incomplete trial")?;
                 client_depth::check_timeline(proof.schema, &proof.passes, measured as usize)?;
                 files.push("arrival.png".into());

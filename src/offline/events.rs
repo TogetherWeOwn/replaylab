@@ -73,6 +73,19 @@ impl World<'_> {
         ensure!(!flag(ns + 0x6a), "Pending client change");
         Ok(())
     }
+    pub fn replay_fraction(&self, phase: f32) -> Result<()> {
+        let p = &self.player;
+        p.verify()?;
+        ensure!(
+            matches!(phase, 0. | 0.5)
+                && slot(p.local, 73) == p.rt.base + 0x6a020
+                && slot(p.local, 74) == p.rt.base + 0x6a030,
+            "Unsupported replay interpolation"
+        );
+        method!(p.local,73,(),f32=>phase);
+        method!(p.local,74,(),f32=>phase);
+        Ok(())
+    }
     pub fn replay_frame(&self, elapsed: f32) -> Result<()> {
         let p = &self.player;
         p.verify()?;

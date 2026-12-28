@@ -24,25 +24,58 @@ pub(crate) enum Trial {
     Pre,
     PreRate,
     PrePulse,
+    ShortInterval,
+    Twice,
+    Half,
 }
 
 impl Trial {
+    pub fn presentations(self) -> u32 {
+        if matches!(self, Self::Twice | Self::Half) {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub fn seconds(self, tick: f32) -> f32 {
+        if self.presentations() == 2 || self == Self::ShortInterval {
+            tick / 2.
+        } else {
+            tick
+        }
+    }
+
+    pub fn fraction(self, intermediate: bool) -> f32 {
+        if intermediate && self == Self::Half {
+            0.5
+        } else {
+            0.
+        }
+    }
+
+    fn long_clock(self) -> bool {
+        matches!(self, Self::Twice | Self::Half | Self::ShortInterval)
+    }
+
     pub fn rate(self) -> bool {
-        matches!(self, Self::Rate | Self::Both | Self::Early | Self::PreRate)
+        self.long_clock() || matches!(self, Self::Rate | Self::Both | Self::Early | Self::PreRate)
     }
 
     pub fn pulse(self) -> bool {
-        matches!(
-            self,
-            Self::Pulse | Self::Both | Self::Early | Self::PrePulse
-        )
+        self.long_clock()
+            || matches!(
+                self,
+                Self::Pulse | Self::Both | Self::Early | Self::PrePulse
+            )
     }
 
     pub fn long(self) -> bool {
-        matches!(
-            self,
-            Self::Pre | Self::PreRate | Self::PrePulse | Self::Early
-        )
+        self.long_clock()
+            || matches!(
+                self,
+                Self::Pre | Self::PreRate | Self::PrePulse | Self::Early
+            )
     }
 
     pub(super) fn lead(self, shot: &Shot) -> u32 {
@@ -59,6 +92,7 @@ impl Trial {
 pub(super) enum Advance {
     Tick,
     Replay,
+    Intermediate,
     Pause,
     Held,
 }
@@ -169,7 +203,9 @@ impl Playback {
     }
 
     fn check(&self, shot: &Shot, row: &Value, first: u32, trial: Trial) -> Result<()> {
-        let lead = trial.lead(shot);
+        let ticks = trial.lead(shot);
+        let count = trial.presentations();
+        let lead = ticks * count;
         let history = lead - WARMUP;
         ensure!(
             self.interval > 0.
@@ -185,8 +221,10 @@ impl Playback {
         let mut last_us = 0;
         for (i, step) in self.steps.iter().enumerate() {
             let index = i as u32;
-            let remaining = lead.saturating_sub(index);
+            let remaining = ticks.saturating_sub(index / count);
+            let intermediate = index < lead && !index.is_multiple_of(count);
             let action = match (index <= lead, shot.lead() > WARMUP || trial.pulse()) {
+                (true, _) if intermediate => Advance::Intermediate,
                 (true, false) => Advance::Tick,
                 (true, true) => Advance::Replay,
                 (false, true) if index == lead + 1 => Advance::Pause,
@@ -198,9 +236,11 @@ impl Playback {
                     && step.advance == action
                     && step.drawn == (index >= WARMUP - 2)
                     && step.elapsed_us >= last_us
-                    && step.client_ticks == f64::from(step.engine)
+                    && step.client_ticks
+                        == f64::from(step.engine) + f64::from(trial.fraction(intermediate))
                     && step.effect_seconds.is_finite()
-                    && (action != Advance::Replay || step.effect_seconds == self.interval)
+                    && (!matches!(action, Advance::Replay | Advance::Intermediate)
+                        || step.effect_seconds == trial.seconds(self.interval))
                     && (action != Advance::Pause || step.effect_seconds == 0.),
                 "Playback step {i} expected {}/{} {action:?}, got {}/{} {:?} (client {}, effect {}s, drawn {})",
                 shot.tick.saturating_sub(remaining),
@@ -215,5 +255,20 @@ impl Playback {
             last_us = step.elapsed_us;
         }
         Ok(())
+    }
+}
+
+#[test]
+fn presentation_variants_keep_integer_arrival() {
+    for (mode, count, seconds, mid) in [
+        (Trial::Early, 1, 1. / 64., 0.),
+        (Trial::ShortInterval, 1, 1. / 128., 0.),
+        (Trial::Twice, 2, 1. / 128., 0.),
+        (Trial::Half, 2, 1. / 128., 0.5),
+    ] {
+        assert_eq!(mode.presentations(), count);
+        assert_eq!(mode.seconds(1. / 64.), seconds);
+        assert_eq!(mode.fraction(true), mid);
+        assert_eq!(mode.fraction(false), 0.);
     }
 }

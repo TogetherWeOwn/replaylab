@@ -230,14 +230,16 @@ impl Sequence<'_, '_> {
             "Invalid free camera continuation"
         );
         let continuing = (follow || self.advance_free) && held;
-        let lead = if continuing {
+        let ticks = if continuing {
             shot.tick
                 .checked_sub(p.relative())
                 .context("Camera before held frame")?
         } else {
             trial.lead(shot)
         };
-        let history = trial.lead(shot) - WARMUP;
+        let count = trial.presentations();
+        let lead = ticks * count;
+        let history = trial.lead(shot) * count - WARMUP;
         let pulse = shot.lead() != WARMUP || trial.pulse();
         ensure!(
             history == 0 || (!held && !follow),
@@ -255,6 +257,7 @@ impl Sequence<'_, '_> {
         };
         let dt = float(p.local + 0xe4);
         ensure!(dt > 0. && dt < 0.1, "Invalid client tick interval");
+        let frame_time = trial.seconds(dt);
         let gfx = Graphics::new(rt, self.messages)?;
         let pose_start = if self.advance_free { lead } else { 0 };
         let first_draw = pose_start
@@ -293,22 +296,30 @@ impl Sequence<'_, '_> {
                 method!(gfx.gpu,171,(),I=>6);
                 core_call!(host, RS, 14, ());
                 core_call!(host, "VMaterialSystem2_001", 20, ());
-                if (!held || continuing) && step > 0 && step <= lead {
+                let intermediate = step < lead && !step.is_multiple_of(count);
+                let phase = trial.fraction(intermediate);
+                if count == 2 && step <= lead {
+                    world.replay_fraction(phase)?;
+                }
+                if (!held || continuing) && step > 0 && step <= lead && !intermediate {
                     p.next()?;
                 }
                 let advancing = if held && !continuing {
-                    lead
+                    ticks
                 } else {
-                    step.min(lead)
+                    (step / count).min(ticks)
                 };
                 ensure!(
-                    p.relative() + lead - advancing == shot.tick
-                        && p.tick() + lead - advancing == shot.engine_tick,
+                    p.relative() + ticks - advancing == shot.tick
+                        && p.tick() + ticks - advancing == shot.engine_tick,
                     "Missing client tick"
                 );
                 let mut advance = Advance::Held;
-                if (!held || continuing) && step <= lead {
-                    world.simulate(dt, pulse)?;
+                if intermediate {
+                    world.replay_frame(frame_time)?;
+                    advance = Advance::Intermediate;
+                } else if (!held || continuing) && step <= lead {
+                    world.simulate(frame_time, pulse)?;
                     advance = if !pulse {
                         Advance::Tick
                     } else {
@@ -337,7 +348,7 @@ impl Sequence<'_, '_> {
                     }
                 }
                 if step >= 3 || continuing {
-                    world.pre_output((offset + step) as I, dt)?;
+                    world.pre_output((offset + step) as I, frame_time)?;
                 }
                 if step == pose_start + 3 && !follow {
                     observer.roam(rt, shot.pose)?;
@@ -346,7 +357,7 @@ impl Sequence<'_, '_> {
                     self.camera(observer, samples.as_deref())?;
                     gfx.check("pre-output")?;
                     method!(gfx.gpu,171,(),I=>1);
-                    world.output(dt)?;
+                    world.output(frame_time)?;
                 } else {
                     world.advance_without_drawing()?;
                     method!(gfx.scene, 144, ());
@@ -360,8 +371,13 @@ impl Sequence<'_, '_> {
                         s.restore(p)?;
                     }
                     let view = self.camera(observer, samples.as_deref())?;
-                    let mut state =
-                        completed(world, view, f64::from(dt), if follow { 2 } else { 4 })?;
+                    let mut state = completed(
+                        world,
+                        view,
+                        f64::from(dt),
+                        if follow { 2 } else { 4 },
+                        phase,
+                    )?;
                     let sampled = probe
                         .is_some_and(|n| samples.as_ref().map_or(n == WARMUP, |s| s.sampled(n)));
                     if (probe.is_some() && step <= lead) || sampled {
@@ -391,7 +407,7 @@ impl Sequence<'_, '_> {
                     }
                     gfx.check("readback")?;
                 }
-                gfx.present(rt, dt, draw, endpoints)?;
+                gfx.present(rt, frame_time, draw, endpoints)?;
                 if let (Some(trace), Some(start)) = (playback.as_deref_mut(), started) {
                     trace.presented(p, dt, advance, draw, start.elapsed())?;
                 }

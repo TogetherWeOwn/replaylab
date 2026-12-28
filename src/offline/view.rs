@@ -341,7 +341,13 @@ impl Observer {
         Ok(values)
     }
 }
-pub(super) fn completed(world: &World, camera: Camera, interval: f64, mode: I) -> Result<Value> {
+pub(super) fn completed(
+    world: &World,
+    camera: Camera,
+    interval: f64,
+    mode: I,
+    phase: f32,
+) -> Result<Value> {
     let p = &world.player;
     let target = read::<[f32; 7]>(world.session + 0x1180).map(f64::from);
     let time = read::<f64>(world.session + 0x3360);
@@ -354,10 +360,10 @@ pub(super) fn completed(world: &World, camera: Camera, interval: f64, mode: I) -
         camera == target
             && first == tick
             && second == tick
-            && client == f64::from(tick)
+            && client == f64::from(tick) + f64::from(phase)
             && session == client
             && read::<u32>(p.demo + 0x22c) == p.relative(),
-        "Frame and view disagree"
+        "Frame and view disagree at {tick}+{phase} (first {first}, second {second}, client {client}, session {session})"
     );
     Ok(
         json!({"tick":p.relative(),"engine_tick":tick,"clocks":[first,second,client,session],"camera":camera,"session_camera":target,"observer_mode":mode}),
