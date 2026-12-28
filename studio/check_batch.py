@@ -597,6 +597,10 @@ def check():
         save(expanded_profile, job | {"classes": job["classes"] + ["hero_6"]})
         run("expand", expanded_profile, active)
         revision = dataset.current(active)
+        registry = revision / "classes.json"
+        registry.rename(root / "removed-classes.json")
+        run("run", profile, active, valid=False)
+        (root / "removed-classes.json").rename(registry)
         retained = active / proof.relative_to(dest)
         retained.unlink()
         run("run", expanded_profile, active, valid=False)
