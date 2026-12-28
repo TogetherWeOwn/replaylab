@@ -266,18 +266,31 @@ impl<'a, R: BitsReader + MessageReader> Parser<'a, R> {
 
     #[cfg(feature = "deadlock")]
     fn jump_to_checkpoint(&mut self, target: u32) -> Result<(), ParserError> {
+        use crate::parser::demo::svc::SvcMsg;
         use crate::parser::demo::DemoCommands;
 
+        let mut created = Vec::new();
         let mut next = self.reader.position();
         let mut end = next;
         let mut checkpoint: Option<(u32, CDemoFullPacket)> = None;
-        while let Some(message) = read_raw_command(&mut self.reader)? {
+        while let Some(message) = self.reader.read_next_message()? {
             if message.tick > target || message.msg_type == EDemoCommands::DemStop {
                 break;
             }
             end = self.reader.position();
-            if message.msg_type != EDemoCommands::DemFullPacket {
-                continue;
+            match message.msg_type {
+                EDemoCommands::DemPacket | EDemoCommands::DemSignonPacket => {
+                    let packet = CDemoPacket::decode(message.buf.as_slice())?;
+                    for frame in packet_messages(packet.data()) {
+                        let frame = frame?;
+                        if frame.id == SvcMessages::SvcCreateStringTable as u32 {
+                            created.push(CSvcMsgCreateStringTable::decode(&*frame.payload)?);
+                        }
+                    }
+                    continue;
+                }
+                EDemoCommands::DemFullPacket => {}
+                _ => continue,
             }
 
             if let Some((_, previous)) = checkpoint.take() {
@@ -285,12 +298,12 @@ impl<'a, R: BitsReader + MessageReader> Parser<'a, R> {
                     self.dem_string_tables(tables)?;
                 }
             }
-            let bytes = if message.compressed {
-                snap::raw::Decoder::new().decompress_vec(&message.raw_payload)?
-            } else {
-                message.raw_payload
-            };
-            let full = CDemoFullPacket::decode(bytes.as_slice())?;
+            // A checkpoint fills tables but does not define them. Their definitions are in the
+            // packets this jump skips, and later updates address them by creation order.
+            for table in created.drain(..) {
+                self.create_string_table(table)?;
+            }
+            let full = CDemoFullPacket::decode(message.buf.as_slice())?;
             Self::validate_checkpoint(&full)?;
             checkpoint = Some((message.tick, full));
             next = end;
