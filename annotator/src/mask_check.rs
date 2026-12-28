@@ -464,15 +464,9 @@ impl Checked<'_> {
         let entry = if let (Some(saved), Some((proof, _))) = (self.saved, &evidence) {
             let inputs = serde_json::to_vec(&(row, keys, &text, &selection, targeted, required))?;
             let entry = saved.entry(&source, mid, &id, &inputs).ok();
-            if entry.as_ref().is_some_and(retained::Entry::matches) {
-                let folder = capture.join("depth");
-                ensure!(
-                    fs::read_dir(&folder)?.count() == proof.passes.len(),
-                    "Incomplete probe set"
-                );
-                for (i, pass) in proof.passes.iter().enumerate() {
-                    pass.compressed(&folder.join(format!("{i}.z")), 1280 * 720 * 4)?;
-                }
+            if let Some(record) = &entry
+                && record.matches(&capture.join("depth"), &proof.passes)?
+            {
                 return Ok(());
             }
             entry
@@ -643,6 +637,8 @@ fn check_retained_rows(root: &Path, job: &Path, saved: &retained::Retained) -> R
     let (keys, targeted) = settings(root)?;
     let rows = std::sync::Mutex::new(crate::dataset::rows(root)?);
     std::thread::scope(|scope| -> Result<usize> {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || std::sync::LazyLock::force(&retained::PROGRAM))?;
         let work = || -> Result<usize> {
             let mut count = 0;
             let mut checked = Checked {
