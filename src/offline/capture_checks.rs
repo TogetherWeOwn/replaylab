@@ -261,6 +261,9 @@ fn clock_trials_change_only_the_declared_inputs() -> Result<()> {
         (Trial::ShortInterval, true, true, 275),
         (Trial::Twice, true, true, 275),
         (Trial::Half, true, true, 275),
+        (Trial::Grouped, true, true, 275),
+        (Trial::Aligned, true, true, 275),
+        (Trial::Scheduled, true, true, 275),
     ] {
         assert_eq!(
             (trial.pulse(), trial.rate(), trial.lead(&shot)),

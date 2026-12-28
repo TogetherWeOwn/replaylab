@@ -27,11 +27,41 @@ pub(crate) enum Trial {
     ShortInterval,
     Twice,
     Half,
+    Grouped,
+    Aligned,
+    Scheduled,
 }
 
 impl Trial {
+    pub fn grouped(self) -> bool {
+        matches!(self, Self::Grouped | Self::Aligned | Self::Scheduled)
+    }
+    pub fn skip(self) -> u32 {
+        if matches!(self, Self::Aligned | Self::Scheduled) {
+            2
+        } else {
+            0
+        }
+    }
+    pub fn advances(self, step: u32) -> u32 {
+        if step == 0 {
+            0
+        } else {
+            (step + self.skip()) / self.presentations()
+        }
+    }
+    pub fn reuses_packet(self, step: u32, arrival: u32) -> bool {
+        step != 0 && step < arrival && self.advances(step) == self.advances(step - 1)
+    }
+    pub fn arrival(self, ticks: u32) -> u32 {
+        ticks * self.presentations() - self.skip()
+    }
+    pub fn position(self, step: u32, arrival: u32) -> f32 {
+        self.fraction(step < arrival && !step.is_multiple_of(self.presentations()))
+    }
+
     pub fn presentations(self) -> u32 {
-        if matches!(self, Self::Twice | Self::Half) {
+        if self.grouped() || matches!(self, Self::Twice | Self::Half) {
             2
         } else {
             1
@@ -47,7 +77,7 @@ impl Trial {
     }
 
     pub fn fraction(self, intermediate: bool) -> f32 {
-        if intermediate && self == Self::Half {
+        if intermediate && (self == Self::Half || self.grouped()) {
             0.5
         } else {
             0.
@@ -55,7 +85,7 @@ impl Trial {
     }
 
     fn long_clock(self) -> bool {
-        matches!(self, Self::Twice | Self::Half | Self::ShortInterval)
+        self.grouped() || matches!(self, Self::Twice | Self::Half | Self::ShortInterval)
     }
 
     pub fn rate(self) -> bool {
@@ -204,8 +234,7 @@ impl Playback {
 
     fn check(&self, shot: &Shot, row: &Value, first: u32, trial: Trial) -> Result<()> {
         let ticks = trial.lead(shot);
-        let count = trial.presentations();
-        let lead = ticks * count;
+        let lead = trial.arrival(ticks);
         let history = lead - WARMUP;
         ensure!(
             self.interval > 0.
@@ -221,8 +250,8 @@ impl Playback {
         let mut last_us = 0;
         for (i, step) in self.steps.iter().enumerate() {
             let index = i as u32;
-            let remaining = ticks.saturating_sub(index / count);
-            let intermediate = index < lead && !index.is_multiple_of(count);
+            let remaining = ticks.saturating_sub(trial.advances(index));
+            let intermediate = trial.reuses_packet(index, lead);
             let action = match (index <= lead, shot.lead() > WARMUP || trial.pulse()) {
                 (true, _) if intermediate => Advance::Intermediate,
                 (true, false) => Advance::Tick,
@@ -234,10 +263,10 @@ impl Playback {
                 step.tick.checked_add(remaining) == Some(shot.tick)
                     && step.engine.checked_add(remaining) == Some(shot.engine_tick)
                     && step.advance == action
-                    && step.drawn == (index >= (WARMUP - 2) * count)
+                    && step.drawn == (index >= trial.arrival(WARMUP - 2))
                     && step.elapsed_us >= last_us
                     && step.client_ticks
-                        == f64::from(step.engine) + f64::from(trial.fraction(intermediate))
+                        == f64::from(step.engine) + f64::from(trial.position(index, lead))
                     && step.effect_seconds.is_finite()
                     && (!matches!(action, Advance::Replay | Advance::Intermediate)
                         || step.effect_seconds == trial.seconds(self.interval))
@@ -271,4 +300,33 @@ fn presentation_variants_keep_integer_arrival() {
         assert_eq!(mode.fraction(true), mid);
         assert_eq!(mode.fraction(false), 0.);
     }
+}
+
+#[test]
+fn travel_after_an_odd_series_of_blocks() {
+    let v = Trial::Scheduled;
+    let lead = v.arrival(275);
+    assert_eq!(lead, 548);
+    for (step, tick, half, same) in [
+        (0, 0, 0., false),
+        (1, 1, 0.5, false),
+        (2, 2, 0., false),
+        (3, 2, 0.5, true),
+        (547, 274, 0.5, true),
+        (548, 275, 0., false),
+        (549, 275, 0., false),
+    ] {
+        assert_eq!(
+            (
+                v.advances(step).min(275),
+                v.position(step, lead),
+                v.reuses_packet(step, lead)
+            ),
+            (tick, half, same)
+        );
+    }
+    assert_eq!(
+        (1..=lead).filter(|&i| !v.reuses_packet(i, lead)).count(),
+        275
+    );
 }

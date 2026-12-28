@@ -238,8 +238,8 @@ impl Sequence<'_, '_> {
             trial.lead(shot)
         };
         let count = trial.presentations();
-        let lead = ticks * count;
-        let history = trial.lead(shot) * count - WARMUP;
+        let lead = trial.arrival(ticks);
+        let history = trial.arrival(trial.lead(shot)) - WARMUP;
         let pulse = shot.lead() != WARMUP || trial.pulse();
         ensure!(
             history == 0 || (!held && !follow),
@@ -266,7 +266,7 @@ impl Sequence<'_, '_> {
             } else if held {
                 WARMUP + 1
             } else {
-                (WARMUP - 2) * count
+                trial.arrival(WARMUP - 2)
             };
         let mut pixels = Vec::new();
         let mut arrival = None;
@@ -296,8 +296,8 @@ impl Sequence<'_, '_> {
                 method!(gfx.gpu,171,(),I=>6);
                 core_call!(host, RS, 14, ());
                 core_call!(host, "VMaterialSystem2_001", 20, ());
-                let intermediate = step < lead && !step.is_multiple_of(count);
-                let phase = trial.fraction(intermediate);
+                let intermediate = trial.reuses_packet(step, lead);
+                let phase = trial.position(step, lead);
                 if count == 2 && step <= lead {
                     world.replay_fraction(phase)?;
                 }
@@ -307,7 +307,7 @@ impl Sequence<'_, '_> {
                 let advancing = if held && !continuing {
                     ticks
                 } else {
-                    (step / count).min(ticks)
+                    trial.advances(step).min(ticks)
                 };
                 ensure!(
                     p.relative() + ticks - advancing == shot.tick
@@ -355,7 +355,7 @@ impl Sequence<'_, '_> {
                 if step >= 3 || continuing {
                     world.pre_output((offset + step) as I, frame_time)?;
                 }
-                if step == pose_start + 3 * count && !follow {
+                if step == pose_start + trial.arrival(3) && !follow {
                     observer.roam(rt, shot.pose)?;
                 }
                 if draw {

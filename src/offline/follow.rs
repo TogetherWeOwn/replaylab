@@ -192,6 +192,7 @@ pub(crate) fn follow_worker() -> Result<()> {
         let entry = super::player::Entry {
             lead: WARMUP,
             trace: false,
+            trial: Default::default(),
         };
         let groups = World::playback(rt, &path, &recording, &first, entry, |world| {
             Display::with(rt, true, |display| {

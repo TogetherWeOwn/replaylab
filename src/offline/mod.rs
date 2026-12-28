@@ -365,6 +365,7 @@ pub(crate) fn device_check() -> Result<()> {
         let entry = player::Entry {
             lead: shot.lead(),
             trace: false,
+            trial: Default::default(),
         };
         player::World::playback(rt, &path, &recording, shot, entry, |world| {
             endpoints.check()?;

@@ -140,9 +140,22 @@ pub(super) struct Jump {
     pub interval: f32,
     pub signon: u32,
     pub delivered: Vec<Delivery>,
+    pub stops: Vec<Stop>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Stop {
+    tick: u32,
+    engine: u32,
+    client: f32,
+    interval: f32,
+    elapsed_us: u64,
+    simulated: bool,
 }
 
 pub(super) struct Entry {
+    pub trial: super::history::Trial,
     pub lead: u32,
     pub trace: bool,
 }
@@ -363,7 +376,13 @@ impl<'a> Player<'a> {
         ensure!(method!(self.jobs[5],3,I,I=>0) == 1, "Replay did not resume");
         Ok(names)
     }
-    fn seek(&self, recording: &Recording, shot: &Shot, entry: Entry) -> Result<Option<Jump>> {
+    fn seek(
+        &self,
+        recording: &Recording,
+        shot: &Shot,
+        entry: Entry,
+        world: &World,
+    ) -> Result<Option<Jump>> {
         let lead = entry.lead;
         let target = shot
             .tick
@@ -387,18 +406,79 @@ impl<'a> Player<'a> {
             interval: float(self.local + 0xe4),
             signon: recording.signon,
             delivered: Vec::new(),
+            stops: Vec::new(),
         });
+        let grouped = entry.trial.grouped();
+        let checkpoint = recording
+            .snapshots
+            .iter()
+            .rev()
+            .find(|r| r.0 <= target)
+            .map_or(1, |r| r.0);
+        if grouped {
+            ensure!(
+                entry.trace
+                    && target > checkpoint
+                    && (target - checkpoint + 1).div_ceil(100) % 2 == 1
+                    && float(self.local + 0xe4) == 1. / 64.,
+                "Expected a grouped jump with an odd number of stops"
+            );
+        }
+        let mut stops = 0u32;
         method!(self.demo,19,(),u32=>target,I=>0);
         for i in 0..=recording.last_tick {
             let mut packet = self.packet()?;
             let resource_pause = packet == 0;
             if resource_pause {
+                if grouped {
+                    ensure!(
+                        i > 0 && i.is_multiple_of(100) && self.relative() == checkpoint + i - 1,
+                        "Unexpected packet stop"
+                    );
+                }
                 self.pump()?;
+                if grouped {
+                    let simulate = entry.trial == super::history::Trial::Scheduled;
+                    let fraction = if stops.is_multiple_of(2) { 0. } else { 0.5 };
+                    if simulate {
+                        world.replay_fraction(fraction)?;
+                        world.simulate(1. / 128., true)?;
+                        ensure!(
+                            float(self.local + 0xc0) == (self.tick() as f32 + fraction) / 64.
+                                && float(self.local + 0xc4) == 1. / 128.,
+                            "Mismatched simulation at resource stop {stops}"
+                        );
+                        world.replay_fraction(0.)?;
+                    }
+                    observed
+                        .as_mut()
+                        .context("Missing delivery log")?
+                        .stops
+                        .push(Stop {
+                            tick: self.relative(),
+                            engine: self.tick(),
+                            client: float(self.local + 0xc0),
+                            interval: float(self.local + 0xc4),
+                            elapsed_us: start.elapsed().as_micros().try_into()?,
+                            simulated: simulate,
+                        });
+                    stops += 1;
+                }
                 packet = self.packet()?;
             }
             ensure!(packet != 0, "Ended before the requested frame");
             self.deliver(packet)?;
-            let resource_step = (recording.signon + i + 1).is_multiple_of(8);
+            if grouped {
+                ensure!(
+                    self.relative() == checkpoint + i,
+                    "Nonsequential checkpoint delivery"
+                );
+            }
+            let resource_step = if grouped {
+                self.relative() == target
+            } else {
+                (recording.signon + i + 1).is_multiple_of(8)
+            };
             if resource_step {
                 self.pump()?;
             }
@@ -432,6 +512,12 @@ impl<'a> Player<'a> {
                         && int(self.demo + 0x22c) == target as I,
                     "Unfinished seek"
                 );
+                if grouped {
+                    ensure!(
+                        stops == (target - checkpoint) / 100,
+                        "Missing intermediate resource stops"
+                    );
+                }
                 return Ok(observed);
             }
         }
@@ -579,7 +665,7 @@ impl<'a> World<'a> {
                 p.deliver(packet)?;
             }
             stage("seeking", "requested tick");
-            if let Some(observed) = p.seek(recording, shot, entry)? {
+            if let Some(observed) = p.seek(recording, shot, entry, &world)? {
                 world.player.metadata["jump"] = serde_json::to_value(observed)?;
             }
             draw(&world)

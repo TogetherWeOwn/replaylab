@@ -450,8 +450,7 @@ impl CaptureJob {
                 let checks: u32 = serde_json::from_value(row["endpoint_checks"].clone())?;
                 let measured = checks
                     .checked_sub(
-                        2 * (crate::sequence::SEEK_LEAD * self.effect_trial.presentations()
-                            - WARMUP),
+                        2 * (self.effect_trial.arrival(crate::sequence::SEEK_LEAD) - WARMUP),
                     )
                     .context("Incomplete trial")?;
                 client_depth::check_timeline(proof.schema, &proof.passes, measured as usize)?;
@@ -639,6 +638,7 @@ impl CaptureJob {
                 super::player::Entry {
                     lead: self.effect_trial.lead(first),
                     trace: self.record_playback,
+                    trial: self.effect_trial,
                 },
                 |world| {
                     Display::with(rt, self.no_spectator_glow, |display| {
