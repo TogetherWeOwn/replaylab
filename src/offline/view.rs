@@ -341,6 +341,14 @@ impl Observer {
         Ok(values)
     }
 }
+fn presentation_tick(tick: u32, phase: f32) -> Option<u32> {
+    match phase {
+        0. => Some(tick),
+        0.5 => tick.checked_add(1),
+        _ => None,
+    }
+}
+
 pub(super) fn completed(
     world: &World,
     camera: Camera,
@@ -359,7 +367,7 @@ pub(super) fn completed(
     ensure!(
         camera == target
             && first == tick
-            && second == tick
+            && Some(second) == presentation_tick(tick, phase)
             && client == f64::from(tick) + f64::from(phase)
             && session == client
             && read::<u32>(p.demo + 0x22c) == p.relative(),
@@ -383,4 +391,14 @@ mod tests {
         assert!(!set.has(16384));
         assert!(!set.has(1));
     }
+}
+
+#[test]
+fn presentation_counter_rounds_only_at_a_half_step() {
+    assert_eq!(presentation_tick(12722, 0.), Some(12722));
+    assert_eq!(presentation_tick(12722, 0.5), Some(12723));
+    assert_eq!(presentation_tick(12723, 0.5), Some(12724));
+    assert_eq!(presentation_tick(u32::MAX, 0.5), None);
+    assert_eq!(presentation_tick(12722, 0.25), None);
+    assert_eq!(presentation_tick(12722, f32::NAN), None);
 }
