@@ -19,11 +19,23 @@ pub(crate) struct RawDemoMessage {
 pub(crate) fn read_raw_command(
     reader: &mut impl BitsReader,
 ) -> Result<Option<RawDemoMessage>, ParserError> {
+    read_raw_command_if(reader, |_| true)
+}
+
+fn read_raw_command_if(
+    reader: &mut impl BitsReader,
+    accept_tick: impl FnOnce(u32) -> bool,
+) -> Result<Option<RawDemoMessage>, ParserError> {
     reader.refill();
     if reader.remaining_bytes() == 0 {
         return Ok(None);
     }
+    let start = reader.position();
     let header = super::framing::CommandHeader::read(reader);
+    if !accept_tick(header.tick) {
+        reader.seek(start);
+        return Ok(None);
+    }
     let msg_type = EDemoCommands::try_from(header.id as i32)?;
     Ok(Some(RawDemoMessage {
         msg_type,
@@ -34,12 +46,19 @@ pub(crate) fn read_raw_command(
 }
 
 fn read_outer_message(reader: &mut impl BitsReader) -> Result<Option<OuterMessage>, ParserError> {
+    read_message_if(reader, |_| true)
+}
+
+pub(crate) fn read_message_if(
+    reader: &mut impl BitsReader,
+    accept_tick: impl FnOnce(u32) -> bool,
+) -> Result<Option<OuterMessage>, ParserError> {
     let Some(RawDemoMessage {
         msg_type,
         tick,
         compressed,
         raw_payload,
-    }) = read_raw_command(reader)?
+    }) = read_raw_command_if(reader, accept_tick)?
     else {
         return Ok(None);
     };

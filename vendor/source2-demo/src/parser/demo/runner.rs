@@ -8,6 +8,7 @@ use crate::parser::demo::DemoMessages;
 use crate::parser::Parser;
 use crate::proto::*;
 use crate::reader::*;
+use crate::stream::reader::read_message_if;
 use std::cmp::min;
 use std::mem;
 
@@ -192,15 +193,7 @@ impl<'a, R: BitsReader + MessageReader> Parser<'a, R> {
             self.context.tick = 0;
             self.context.previous_tick = 0;
             self.skip_deltas = cfg!(feature = "deadlock");
-            loop {
-                let position = self.reader.position();
-                let Some(message) = self.reader.read_next_message()? else {
-                    break;
-                };
-                if (message.tick as i32) > 0 {
-                    self.reader.seek(position);
-                    break;
-                }
+            while let Some(message) = read_message_if(&mut self.reader, |tick| tick as i32 <= 0)? {
                 self.on_demo_command(message.msg_type, message.buf.as_slice())?;
             }
             return Ok(());
@@ -266,27 +259,41 @@ impl<'a, R: BitsReader + MessageReader> Parser<'a, R> {
 
     #[cfg(feature = "deadlock")]
     fn jump_to_checkpoint(&mut self, target: u32) -> Result<(), ParserError> {
-        use crate::parser::demo::svc::SvcMsg;
         use crate::parser::demo::DemoCommands;
+        use SvcMessages::{SvcCreateStringTable, SvcUpdateStringTable};
 
-        let mut created = Vec::new();
+        enum TableChange {
+            Message(SvcMessages, Vec<u8>),
+            Rows(CDemoStringTables),
+        }
+
+        let mut pending = Vec::new();
+        let mut payload = Vec::new();
         let mut next = self.reader.position();
         let mut end = next;
         let mut checkpoint: Option<(u32, CDemoFullPacket)> = None;
-        while let Some(message) = self.reader.read_next_message()? {
-            if message.tick > target || message.msg_type == EDemoCommands::DemStop {
+        while let Some(message) = read_message_if(&mut self.reader, |tick| tick <= target)? {
+            if message.msg_type == EDemoCommands::DemStop {
                 break;
             }
             end = self.reader.position();
             match message.msg_type {
                 EDemoCommands::DemPacket | EDemoCommands::DemSignonPacket => {
                     let packet = CDemoPacket::decode(message.buf.as_slice())?;
-                    for frame in packet_messages(packet.data()) {
-                        let frame = frame?;
-                        if frame.id == SvcMessages::SvcCreateStringTable as u32 {
-                            created.push(CSvcMsgCreateStringTable::decode(&*frame.payload)?);
+                    let mut frames = SliceReader::new(packet.data());
+                    while let Some(id) = frames.read_packet_message_into(&mut payload)? {
+                        if let Ok(kind @ (SvcCreateStringTable | SvcUpdateStringTable)) =
+                            SvcMessages::try_from(id as i32)
+                        {
+                            pending.push(TableChange::Message(kind, mem::take(&mut payload)));
                         }
                     }
+                    continue;
+                }
+                EDemoCommands::DemStringTables => {
+                    pending.push(TableChange::Rows(CDemoStringTables::decode(
+                        message.buf.as_slice(),
+                    )?));
                     continue;
                 }
                 EDemoCommands::DemFullPacket => {}
@@ -298,10 +305,11 @@ impl<'a, R: BitsReader + MessageReader> Parser<'a, R> {
                     self.dem_string_tables(tables)?;
                 }
             }
-            // A checkpoint fills tables but does not define them. Their definitions are in the
-            // packets this jump skips, and later updates address them by creation order.
-            for table in created.drain(..) {
-                self.create_string_table(table)?;
+            for change in pending.drain(..) {
+                match change {
+                    TableChange::Message(kind, data) => self.on_svc_message(kind, &data)?,
+                    TableChange::Rows(tables) => self.dem_string_tables(tables)?,
+                }
             }
             let full = CDemoFullPacket::decode(message.buf.as_slice())?;
             Self::validate_checkpoint(&full)?;
