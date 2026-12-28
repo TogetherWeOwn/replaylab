@@ -321,29 +321,23 @@ fn labels(
     Ok(objects.len())
 }
 
-fn depth_check(
-    capture: &Path,
-    row: &Value,
-    study: &Value,
-    mask: &Mask,
-    required: Option<&str>,
-    selection: Option<&Value>,
-) -> Result<BTreeSet<String>> {
-    let frame_file = capture.join("frame.json");
-    let visibility = capture.join("visibility.json");
-    let frame = read(&frame_file)?;
+fn read_capture(capture: &Path, row: &Value, study: &Value) -> Result<(Proof, Vec<u8>)> {
+    let frame_file = fs::read(capture.join("frame.json"))?;
+    let visibility = fs::read(capture.join("visibility.json"))?;
+    let frame: Value = serde_json::from_slice(&frame_file)?;
     let source = &frame["source"];
-    let receipt = read(&visibility)?;
+    let receipt: Value = serde_json::from_slice(&visibility)?;
+    let png = fs::read(capture.join("frame.png"))?;
     ensure!(
-        study["capture"]["sha256"] == sha(&frame_file)?
+        study["capture"]["sha256"] == data::hash(&frame_file)
             && source["match"] == row["match"]
             && source["view"] == row["view"]
             && source["tick"] == row["tick"]
             && source["recording"] == row["recording"]
             && frame["frame"]["camera"] == row["camera"]
-            && frame["visibility_sha256"] == sha(&visibility)?
+            && frame["visibility_sha256"] == data::hash(&visibility)
             && frame["png_sha256"] == study["image"]
-            && study["image"] == sha(&capture.join("frame.png"))?
+            && study["image"] == data::hash(&png)
             && receipt["color_patches"] == study["color_patches"],
         "Original capture differs from the review"
     );
@@ -353,6 +347,17 @@ fn depth_check(
         &proof.passes,
         serde_json::from_value(frame["endpoint_checks"].clone())?,
     )?;
+    Ok((proof, png))
+}
+
+fn depth_check(
+    capture: &Path,
+    proof: &Proof,
+    study: &Value,
+    mask: &Mask,
+    required: Option<&str>,
+    selection: Option<&Value>,
+) -> Result<BTreeSet<String>> {
     let active = proof
         .actors
         .iter()
@@ -360,18 +365,22 @@ fn depth_check(
         .map(|a| a.entity)
         .collect::<Vec<_>>();
     let depth = client_depth::restore(&capture.join("depth"), &proof.passes, &active, 1280, 720)?;
-    check_pixels(study, &proof, &depth, mask, required, selection)
+    check_pixels(study, proof, &depth, mask, required, selection)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
 enum LabelScope {
     SelectedBeforeDraw,
     Legacy,
     PendingExpansion,
 }
 
+#[path = "retained.rs"]
+mod retained;
+
 #[derive(Default)]
-struct Checked {
+struct Checked<'a> {
+    saved: Option<&'a retained::Retained>,
     frames: usize,
     boxes: usize,
     depth_frames: usize,
@@ -380,7 +389,7 @@ struct Checked {
     original_keys: BTreeMap<PathBuf, Vec<String>>,
 }
 
-impl Checked {
+impl Checked<'_> {
     fn legacy_classes(
         &mut self,
         job: &Path,
@@ -449,14 +458,14 @@ impl Checked {
             "Missing original pre-draw selection"
         );
         let review = source.join("review");
-        let client = review.join("client.json");
-        let ids = review.join("ids.png");
-        let doc = read(&client)?;
+        let client = fs::read(review.join("client.json"))?;
+        let ids = fs::read(review.join("ids.png"))?;
+        let doc: Value = serde_json::from_slice(&client)?;
         let study = &doc["study"];
         ensure!(
-            sha(&client)? == row["review"]
+            data::hash(&client) == row["review"]
                 && doc["mask"] == row["mask"]
-                && sha(&ids)? == row["mask"]
+                && data::hash(&ids) == row["mask"]
                 && study["group"] == format!("match-{mid}")
                 && study["tick"] == tick
                 && study["recording"] == row["recording"]
@@ -488,8 +497,8 @@ impl Checked {
             row["objects"] == json!(wanted),
             "Objects differ from the original review"
         );
-        let image = root.join("images").join(split).join(format!("{id}.png"));
-        let (w, h) = image::image_dimensions(&image)?;
+        let image = fs::read(root.join("images").join(split).join(format!("{id}.png")))?;
+        let (w, h) = crate::dataset::png_size(&image)?;
         let digest = match (w, h) {
             (320, 320) => &doc["views"][0],
             (640, 640) => &doc["views"][1],
@@ -497,24 +506,48 @@ impl Checked {
             _ => anyhow::bail!("Unrecognized image dimensions"),
         };
         ensure!(
-            *digest == row["image"] && row["image"] == sha(&image)?,
+            *digest == row["image"] && row["image"] == data::hash(&image),
             "Training image differs from the review"
         );
         ensure!(
-            image::image_dimensions(&ids)? == (1280, 720),
+            crate::dataset::png_size(&ids)? == (1280, 720),
             "Expected a 1280 by 720 ID mask"
         );
-        let original = image::open(&ids)?;
+        let capture = source.join("capture");
+        let evidence = if depth || required.is_some() {
+            Some(read_capture(&capture, row, study)?)
+        } else {
+            None
+        };
+        let text = fs::read_to_string(root.join("labels").join(split).join(format!("{id}.txt")))?;
+        let entry = if let (Some(saved), Some((proof, _))) = (self.saved, &evidence) {
+            let inputs = serde_json::to_vec(&(row, keys, &text, &selection, scope, required))?;
+            let entry = saved.entry(&source, mid, &id, &inputs).ok();
+            if entry.as_ref().is_some_and(retained::Entry::matches) {
+                let folder = capture.join("depth");
+                ensure!(
+                    fs::read_dir(&folder)?.count() == proof.passes.len(),
+                    "Incomplete probe set"
+                );
+                for (i, pass) in proof.passes.iter().enumerate() {
+                    pass.compressed(&folder.join(format!("{i}.z")), 1280 * 720 * 4)?;
+                }
+                return Ok(());
+            }
+            entry
+        } else {
+            None
+        };
+        let original = image::load_from_memory_with_format(&ids, image::ImageFormat::Png)?;
         let mask = original
             .as_luma16()
             .context("Expected single-channel 16-bit pixel IDs")?;
-        let capture = source.join("capture");
-        if depth || required.is_some() {
+        if let Some((proof, png)) = evidence {
             let hidden = std::thread::scope(|scope| -> Result<_> {
-                let pixels = std::thread::Builder::new().spawn_scoped(scope, || {
-                    crate::dataset::training_pixels_match(&capture, &image, w)
-                })?;
-                let depth = depth_check(&capture, row, study, mask, required, selection.as_ref());
+                let pixels = std::thread::Builder::new()
+                    .spawn_scoped(scope, || crate::dataset::pixels_match(&png, &image, w))?;
+                let depth =
+                    depth_check(&capture, &proof, study, mask, required, selection.as_ref());
                 let matched = pixels
                     .join()
                     .map_err(|_| anyhow::anyhow!("Training pixel check stopped"))??;
@@ -524,8 +557,10 @@ impl Checked {
             self.hidden.extend(hidden);
             self.depth_frames += 1;
         }
-        let text = fs::read_to_string(root.join("labels").join(split).join(format!("{id}.txt")))?;
         self.boxes += labels(row, keys, mask, &text, w, &unlabelled)?;
+        if let Some(entry) = entry {
+            let _ = entry.save();
+        }
         self.frames += 1;
         Ok(())
     }
@@ -641,9 +676,67 @@ fn owner(root: &Path) -> &Path {
     }
 }
 
+/// Run a read or a private staging write. Publish only after both checks pass.
+pub(crate) fn alongside<T>(
+    verify: impl FnOnce() -> Result<()> + Send,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    std::thread::scope(|scope| {
+        let task = std::thread::Builder::new().spawn_scoped(scope, verify)?;
+        let result = operation();
+        task.join()
+            .map_err(|_| anyhow::anyhow!("Retained mask check stopped"))??;
+        result
+    })
+}
+
 pub fn verify_stage(root: &Path, job: &Path) -> Result<()> {
-    check_rows(root, job, None)?;
-    Ok(())
+    let count = if let Ok(saved) = retained::Retained::open(root, job) {
+        check_retained_rows(root, job, &saved)?
+    } else {
+        let checked = check_rows(root, job, None)?;
+        checked.frames + checked.other_frames
+    };
+    crate::dataset::check_pair_inventory(root, count)
+}
+
+fn check_retained_rows(root: &Path, job: &Path, saved: &retained::Retained) -> Result<usize> {
+    let (keys, label_scope) = settings(root)?;
+    let rows = std::sync::Mutex::new(crate::dataset::rows(root)?);
+    std::thread::scope(|scope| -> Result<usize> {
+        let work = || -> Result<usize> {
+            let mut count = 0;
+            let mut checked = Checked {
+                saved: Some(saved),
+                ..Checked::default()
+            };
+            loop {
+                let Some(row) = rows
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Mask check stopped"))?
+                    .next()
+                else {
+                    break;
+                };
+                let row = row?;
+                checked
+                    .frame(job, root, &keys, &row, None, label_scope)
+                    .with_context(|| format!("Mask check failed for {}", row["id"]))?;
+                count += 1;
+            }
+            Ok(count)
+        };
+        let threads = (0..3)
+            .map(|_| std::thread::Builder::new().spawn_scoped(scope, work))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut count = work()?;
+        for t in threads {
+            count += t
+                .join()
+                .map_err(|_| anyhow::anyhow!("Mask check stopped"))??;
+        }
+        Ok(count)
+    })
 }
 
 pub fn verify_retained(root: &Path) -> Result<()> {
@@ -661,7 +754,7 @@ pub fn verify_retained(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_rows(root: &Path, base: &Path, required: Option<&str>) -> Result<Checked> {
+fn settings(root: &Path) -> Result<(Vec<String>, LabelScope)> {
     let keys: Vec<String> = serde_json::from_value(read(&root.join("classes.json"))?)?;
     let report = root.join("report.json");
     let map = root.join("id-map.json");
@@ -682,11 +775,16 @@ fn check_rows(root: &Path, base: &Path, required: Option<&str>) -> Result<Checke
     } else {
         LabelScope::Legacy
     };
+    Ok((keys, scope))
+}
+
+fn check_rows(root: &Path, base: &Path, required: Option<&str>) -> Result<Checked<'static>> {
+    let (keys, label_scope) = settings(root)?;
     let mut checked = Checked::default();
-    for line in BufReader::new(fs::File::open(root.join("audit.jsonl"))?).lines() {
-        let row: Value = serde_json::from_str(&line?)?;
+    for row in crate::dataset::rows(root)? {
+        let row = row?;
         checked
-            .frame(base, root, &keys, &row, required, scope)
+            .frame(base, root, &keys, &row, required, label_scope)
             .with_context(|| format!("Mask check failed for {}", row["id"]))?;
     }
     Ok(checked)

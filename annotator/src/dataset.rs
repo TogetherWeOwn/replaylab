@@ -14,9 +14,25 @@ mod training;
 pub(crate) const WRONG_PIXELS: &str = "Training pixels differ from the captured frame";
 
 pub(crate) fn training_pixels_match(capture: &Path, image: &Path, size: u32) -> Result<bool> {
-    let original = capture.join("frame.png");
+    let original = fs::read(capture.join("frame.png"))?;
+    let view = if size == 1280 {
+        vec![]
+    } else {
+        fs::read(image)?
+    };
+    pixels_match(&original, &view, size)
+}
+
+pub(crate) fn png_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    Ok(
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png)
+            .into_dimensions()?,
+    )
+}
+
+pub(crate) fn pixels_match(original: &[u8], image: &[u8], size: u32) -> Result<bool> {
     ensure!(
-        image::image_dimensions(&original)? == (1280, 720),
+        png_size(original)? == (1280, 720),
         "Expected a 1280 by 720 source frame"
     );
     if size == 1280 {
@@ -24,11 +40,13 @@ pub(crate) fn training_pixels_match(capture: &Path, image: &Path, size: u32) -> 
         return Ok(true);
     }
     ensure!(
-        matches!(size, 320 | 640) && image::image_dimensions(image)? == (size, size),
+        matches!(size, 320 | 640) && png_size(image)? == (size, size),
         "Unexpected training dimensions"
     );
-    let expected = training::training_view(&image::open(original)?, size);
-    Ok(image::open(image)?.as_rgb8() == Some(&expected))
+    let source = image::load_from_memory_with_format(original, image::ImageFormat::Png)?;
+    let expected = training::training_view(&source, size);
+    let view = image::load_from_memory_with_format(image, image::ImageFormat::Png)?;
+    Ok(view.as_rgb8() == Some(&expected))
 }
 
 #[test]
@@ -747,8 +765,10 @@ pub fn filter(root: &Path, out: &Path, names: &[String], draw: bool) -> Result<(
         data::dataset(root) == root,
         "Select a single dataset revision"
     );
-    let report = crate::ledger::inspect(root, false)?;
-    crate::mask_check::verify_retained(root)?;
+    let report = crate::mask_check::alongside(
+        || crate::mask_check::verify_retained(root),
+        || crate::ledger::inspect(root, false),
+    )?;
     ensure!(
         report["review_required"] != true,
         "Review legacy images before filtering"

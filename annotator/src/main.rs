@@ -4,6 +4,7 @@ mod data;
 mod events;
 mod measurement;
 // Reuse the engine's exact depth decoder without linking the capture runtime.
+#[cfg(test)]
 mod install {
     pub(crate) use crate::library::sha;
 }
