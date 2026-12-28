@@ -1173,15 +1173,15 @@ mod scheduler {
             "actors":[{"entity":1,"hero":1,"drawable":true}], "color_patches":[],
             "selection":{"classes":keys,"excluded":[]}}),
         )?;
-        let camera = json!([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 106.0]);
+        let camera = json!([20.0, 40.0, 5.0, 0.0, 0.0, 0.0, 106.0]);
         let recording = data::hash(&mid.to_le_bytes());
         let png = sha(&cap.join("frame.png"))?;
         save(
             &cap.join("frame.json"),
-            &json!({"source":{"match":mid,"tick":1,"view":0,
-            "engine_tick":201,"recording":recording,"pose":[0.0,0.0,0.0,0.0,0.0,0.0]},
+            &json!({"source":{"match":mid,"tick":16,"view":0,
+            "engine_tick":216,"recording":recording,"pose":[20.0,40.0,5.0,0.0,0.0,0.0]},
             "frame":{"camera":camera,"session_camera":camera,"observer_mode":4,
-                "tick":1,"engine_tick":201,"clocks":[201,201,201,201]},
+                "tick":16,"engine_tick":216,"clocks":[216,216,216,216]},
             "png_sha256":png,"visibility_sha256":sha(&cap.join("visibility.json"))?,
             "endpoint_checks":230}),
         )?;
@@ -1190,7 +1190,7 @@ mod scheduler {
         save(
             &review.join("client.json"),
             &json!({"mask":mask,"views":[sha(img)?,""],
-            "study":{"source":[1280,720],"recording":recording,"tick":1,"camera":camera,
+            "study":{"source":[1280,720],"recording":recording,"tick":16,"camera":camera,
             "group":format!("match-{mid}"), "color_patches":[],"exclusions":[],
             "capture":{"sha256":sha(&cap.join("frame.json"))?},"image":png,"objects":objects}}),
         )?;
@@ -1274,7 +1274,7 @@ mod scheduler {
             if dir.is_dir() {
                 return Ok(dir);
             }
-            let id = format!("m{mid}-t1-v0");
+            let id = format!("m{mid}-t16-v0");
             let img = dir.join(format!("images/{split}/{id}.png"));
             let txt = dir.join(format!("labels/{split}/{id}.txt"));
             for path in [&img, &txt] {
@@ -1282,7 +1282,7 @@ mod scheduler {
             }
             let capture = recorded_actor(wave, mid, &config["classes"], &img)?;
             fs::write(&txt, "0 0.500000000 0.500000000 0.500000000 0.500000000\n")?;
-            let mut row = json!({"id":id,"match":mid,"tick":1,"view":0,"image":sha(&img)?,"labels":sha(&txt)?,"split":split});
+            let mut row = json!({"id":id,"match":mid,"tick":16,"view":0,"image":sha(&img)?,"labels":sha(&txt)?,"split":split});
             row.as_object_mut()
                 .unwrap()
                 .extend(capture.as_object().unwrap().clone());
@@ -1598,7 +1598,7 @@ mod scheduler {
         };
         assert_eq!(c.run_with(tmp.path(), &mut fake)?["reason"], "complete");
         let first = data::dataset(&c.output);
-        let label = "labels/train/m10-t1-v0.txt";
+        let label = "labels/train/m10-t16-v0.txt";
         let original = sha(&first.join(label))?;
         let automatic = tmp.path().join("automatic-subset");
         crate::dataset::filter(&first, &automatic, &["hero_1".into()], false)?;
@@ -1698,7 +1698,7 @@ mod scheduler {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let png = "images/train/m10-t1-v0.png";
+            let png = "images/train/m10-t16-v0.png";
             let inode = |dir: &Path, name: &str| fs::metadata(dir.join(name)).map(|m| m.ino());
             assert_ne!(
                 inode(&first, png)?,
@@ -1928,7 +1928,7 @@ mod scheduler {
         let root = ledger::expand(&c.profile, &c.output)?;
         assert_eq!(ledger::keys(&root)?, ["hero_1", "hero_6"]);
         for (mid, split) in [(18, "val"), (19, "test"), (10, "train")] {
-            let path = format!("labels/{split}/m{mid}-t1-v0.txt");
+            let path = format!("labels/{split}/m{mid}-t16-v0.txt");
             assert_eq!(
                 fs::read(root.join(&path))?,
                 fs::read(c.output.join(format!("waves/{mid}/dataset")).join(path))?
