@@ -26,7 +26,7 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def png(path, mid, width, height, rgba=False):
+def png(path, mid, width, height, rgba=False, pad=0):
     def chunk(tag, data):
         return (
             struct.pack(">I", len(data))
@@ -36,6 +36,8 @@ def png(path, mid, width, height, rgba=False):
         )
 
     scanline = b"\0" + bytes([mid, 50, 80] + ([255] if rgba else [])) * width
+    border = (b"\0" + bytes([114, 114, 114]) * width) * pad
+    pixels = border + scanline * (height - 2 * pad) + border
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(
         b"\x89PNG\r\n\x1a\n"
@@ -43,7 +45,7 @@ def png(path, mid, width, height, rgba=False):
             b"IHDR",
             struct.pack(">IIBBBBB", width, height, 8, 6 if rgba else 2, 0, 0, 0),
         )
-        + chunk(b"IDAT", zlib.compress(scanline * height))
+        + chunk(b"IDAT", zlib.compress(pixels))
         + chunk(b"IEND", b"")
     )
 
@@ -391,7 +393,8 @@ def renderer():
             },
         )
         png(review / "ids.png", mid, 32, 32)
-        png(review / "frame.640.png", mid, 640, 640)
+        swapped = "wrong-training-image" in batch.parts and mid == 10 and i == 1
+        png(review / "frame.640.png", 20 if swapped else mid, 640, 640, pad=140)
         objects = [
             {"id": n, "class": k, "pixels": 100, "bbox": [100 + n, 80, 200 + n, 240]}
             for n, k in enumerate(
@@ -512,6 +515,13 @@ def check():
             != (output / "previews/train-m10-t2250-v1.png").read_bytes()
         )
         run("platform", dest, root / "train.zip")
+        mixed = root / "wrong-training-image"
+        run("run", profile, mixed)
+        filtered = mixed / "dataset"
+        assert not (filtered / "images/train/m10-t2250-v1.png").exists()
+        assert not (filtered / "labels/train/m10-t2250-v1.txt").exists()
+        assert (filtered / "images/val/m20-t2250-v1.png").is_file()
+        assert "Training pixels differ" in (filtered / "held.jsonl").read_text()
         run("verify", dest)
         run("filter", output, root / "subset", "hero_52")
         assert dataset.verify(root / "subset")["boxes"] == {"hero_52": 3}

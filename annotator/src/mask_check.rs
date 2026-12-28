@@ -450,6 +450,7 @@ impl Checked {
             .context("Expected single-channel 16-bit pixel IDs")?;
         let capture = source.join("capture");
         if selection.is_some() || required.is_some() || targeted || capture.try_exists()? {
+            crate::dataset::check_training_pixels(&capture, &image, w)?;
             self.hidden.extend(depth_check(
                 &capture,
                 row,
