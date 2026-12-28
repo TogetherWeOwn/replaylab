@@ -566,7 +566,7 @@ def check_retained(run, job):
         assert not output.exists()
     for path in (image, audit, mapping):
         path.write_bytes(saved[path])
-    run("platform", root, job.parent / "restored.zip")
+    run("platform", root, job.parent / "retained-restored.zip")
     for extra in (depth.with_name("untracked.z"), root / "labels/train/untracked.txt"):
         extra.write_bytes(b"untracked")
         run("platform", root, output, valid=False)
