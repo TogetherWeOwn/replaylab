@@ -19,6 +19,7 @@ mod follow;
 mod frames;
 mod heatmap;
 mod hero;
+mod history;
 mod host;
 mod scene;
 pub(crate) use scene::run as scene_worker;
