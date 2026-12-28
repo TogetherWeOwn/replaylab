@@ -71,3 +71,12 @@
 !/annotator/src/
 !/annotator/src/*.rs
 !/annotator/src/*.json
+
+!/timing/
+!/timing/Cargo.toml
+!/timing/Cargo.lock
+!/timing/README.md
+!/timing/src/
+!/timing/src/*.rs
+!/timing/tests/
+!/timing/tests/*.rs
