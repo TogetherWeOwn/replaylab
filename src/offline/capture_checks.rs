@@ -168,7 +168,7 @@ fn history_binds_every_step_to_this_image_and_launch() -> Result<()> {
     let steps: Vec<_> = (0..=8)
         .map(|i| {
             json!({"tick":92+i,"engine":193+i,"client_ticks":193+i,"effect_seconds":0.,
-            "advance":"tick","drawn":i>=6,"elapsed_us":i*100})
+            "pre_output_seconds":(i>=3).then_some(0.015625),"advance":"tick","drawn":i>=6,"elapsed_us":i*100})
         })
         .collect();
     let mut trace: Playback = serde_json::from_value(json!({
@@ -264,6 +264,10 @@ fn clock_trials_change_only_the_declared_inputs() -> Result<()> {
         (Trial::Grouped, true, true, 275),
         (Trial::Aligned, true, true, 275),
         (Trial::Scheduled, true, true, 275),
+        (Trial::Opening, true, true, 275),
+        (Trial::PauseSim, true, true, 275),
+        (Trial::PausePre, true, true, 275),
+        (Trial::PauseBoth, true, true, 275),
     ] {
         assert_eq!(
             (trial.pulse(), trial.rate(), trial.lead(&shot)),

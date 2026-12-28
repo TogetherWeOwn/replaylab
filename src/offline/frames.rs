@@ -332,7 +332,7 @@ impl Sequence<'_, '_> {
                     {
                         first_seen = Some(p.tick());
                     }
-                } else if pulse && step == lead + 1 {
+                } else if pulse && (step == lead + 1 || trial.repeat_pause()) {
                     world.replay_frame(0.)?;
                     advance = Advance::Pause;
                 } else if held && !follow && (pose_start + 4..=pose_start + 5).contains(&step) {
@@ -352,8 +352,10 @@ impl Sequence<'_, '_> {
                         s.begin(p, n)?;
                     }
                 }
-                if step >= 3 || continuing {
-                    world.pre_output((offset + step) as I, frame_time)?;
+                let pre_time =
+                    (step >= 3 || continuing).then_some(trial.pre_time(frame_time, step > lead));
+                if let Some(duration) = pre_time {
+                    world.pre_output((offset + step) as I, duration)?;
                 }
                 if step == pose_start + trial.arrival(3) && !follow {
                     observer.roam(rt, shot.pose)?;
@@ -424,7 +426,7 @@ impl Sequence<'_, '_> {
                 }
                 gfx.present(rt, frame_time, draw, endpoints)?;
                 if let (Some(trace), Some(start)) = (playback.as_deref_mut(), started) {
-                    trace.presented(p, dt, advance, draw, start.elapsed())?;
+                    trace.presented(p, dt, advance, draw, pre_time, start.elapsed())?;
                 }
                 Ok(())
             })?;

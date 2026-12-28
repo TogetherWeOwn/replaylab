@@ -30,14 +30,34 @@ pub(crate) enum Trial {
     Grouped,
     Aligned,
     Scheduled,
+    Opening,
+    PauseSim,
+    PausePre,
+    PauseBoth,
 }
 
 impl Trial {
+    pub fn simulated_stops(self) -> bool {
+        matches!(
+            self,
+            Self::Scheduled | Self::Opening | Self::PauseSim | Self::PausePre | Self::PauseBoth
+        )
+    }
+    pub fn repeat_pause(self) -> bool {
+        matches!(self, Self::PauseSim | Self::PauseBoth)
+    }
+    pub fn pre_time(self, frame: f32, held: bool) -> f32 {
+        if held && matches!(self, Self::PausePre | Self::PauseBoth) {
+            0.
+        } else {
+            frame
+        }
+    }
     pub fn grouped(self) -> bool {
-        matches!(self, Self::Grouped | Self::Aligned | Self::Scheduled)
+        self.simulated_stops() || matches!(self, Self::Grouped | Self::Aligned)
     }
     pub fn skip(self) -> u32 {
-        if matches!(self, Self::Aligned | Self::Scheduled) {
+        if self.simulated_stops() || self == Self::Aligned {
             2
         } else {
             0
@@ -134,6 +154,7 @@ struct Step {
     engine: u32,
     client_ticks: f64,
     effect_seconds: f32,
+    pre_output_seconds: Option<f32>,
     advance: Advance,
     drawn: bool,
     elapsed_us: u64,
@@ -175,6 +196,7 @@ impl Playback {
         interval: f32,
         advance: Advance,
         drawn: bool,
+        pre_output_seconds: Option<f32>,
         elapsed: Duration,
     ) -> Result<()> {
         self.interval = interval;
@@ -185,6 +207,7 @@ impl Playback {
             effect_seconds: float(player.local + 0xc4),
             advance,
             drawn,
+            pre_output_seconds,
             elapsed_us: elapsed.as_micros().try_into()?,
         });
         Ok(())
@@ -256,7 +279,7 @@ impl Playback {
                 (true, _) if intermediate => Advance::Intermediate,
                 (true, false) => Advance::Tick,
                 (true, true) => Advance::Replay,
-                (false, true) if index == lead + 1 => Advance::Pause,
+                (false, true) if index == lead + 1 || trial.repeat_pause() => Advance::Pause,
                 _ => Advance::Held,
             };
             ensure!(
@@ -265,6 +288,9 @@ impl Playback {
                     && step.advance == action
                     && step.drawn == (index >= trial.arrival(WARMUP - 2))
                     && step.elapsed_us >= last_us
+                    && step.pre_output_seconds
+                        == (index >= 3)
+                            .then_some(trial.pre_time(trial.seconds(self.interval), index > lead))
                     && step.client_ticks
                         == f64::from(step.engine) + f64::from(trial.position(index, lead))
                     && step.effect_seconds.is_finite()

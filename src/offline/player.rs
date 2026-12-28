@@ -134,6 +134,7 @@ pub(super) struct Delivery {
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Jump {
+    pub opening: Vec<f32>,
     pub origin: u32,
     pub requested: u32,
     pub checkpoint: u32,
@@ -376,6 +377,49 @@ impl<'a> Player<'a> {
         ensure!(method!(self.jobs[5],3,I,I=>0) == 1, "Replay did not resume");
         Ok(names)
     }
+    fn opening(&self, world: &World, stop: u32) -> Result<Vec<f32>> {
+        ensure!(
+            self.relative() == 1 && (3..=4096).contains(&stop),
+            "Unsupported opening"
+        );
+        ensure!(
+            float(self.local + 0xe4) == 1. / 64.,
+            "Opening interval changed"
+        );
+        let mut times = Vec::new();
+        let initial = self.tick();
+        for n in 1..=2 * (stop - 1) {
+            let fraction = if n % 2 == 1 { 0.5 } else { 0. };
+            world.replay_fraction(fraction)?;
+            if n % 2 == 0 {
+                self.next()
+                    .with_context(|| format!("Opening delivery {n}"))?;
+                self.pump()?;
+                world.simulate(1. / 128., true)?;
+            } else {
+                world.replay_frame(1. / 128.)?;
+            }
+            let t = float(self.local + 0xc0) * 64.;
+            ensure!(
+                self.relative() == 1 + n / 2
+                    && self.tick() == initial + n / 2
+                    && t == initial as f32 + n as f32 / 2.
+                    && float(self.local + 0xc4) == 1. / 128.,
+                "Opening sample {n} at {}/{}: {t}, starting from {initial}",
+                self.relative(),
+                self.tick()
+            );
+            times.push(t);
+        }
+        world.replay_frame(0.)?;
+        let t = float(self.local + 0xc0) * 64.;
+        ensure!(
+            t == self.tick() as f32 && self.relative() == stop,
+            "Opening did not stop"
+        );
+        times.push(t);
+        Ok(times)
+    }
     fn seek(
         &self,
         recording: &Recording,
@@ -394,7 +438,14 @@ impl<'a> Player<'a> {
             "Recording clock does not match the camera"
         );
         let start = Instant::now();
+        let opening = if entry.trial == super::history::Trial::Opening {
+            ensure!(entry.trace && target > 2047, "Need a traced forward jump");
+            self.opening(world, 2047)?
+        } else {
+            Vec::new()
+        };
         let mut observed = entry.trace.then(|| Jump {
+            opening,
             origin: self.relative(),
             requested: target,
             checkpoint: recording
@@ -438,7 +489,7 @@ impl<'a> Player<'a> {
                 }
                 self.pump()?;
                 if grouped {
-                    let simulate = entry.trial == super::history::Trial::Scheduled;
+                    let simulate = entry.trial.simulated_stops();
                     let fraction = if stops.is_multiple_of(2) { 0. } else { 0.5 };
                     if simulate {
                         world.replay_fraction(fraction)?;
