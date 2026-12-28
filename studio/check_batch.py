@@ -435,13 +435,17 @@ def renderer():
             },
         )
         identity = {"match": mid, "view": i, "tick": tick}
+        stale = "stale-clock" in batch.parts and mid == 10 and i == 1
         camera = [mid, 0, 0, 0, 0, 0, 106]
         save(
             capture / "frame.json",
             {
                 "source": identity
-                | {"recording": digest, "build": 27678042, "version": 6965},
-                "frame": {"camera": camera},
+                | {"recording": digest, "build": 27678042, "version": 6965,
+                   "pose": camera[:6], "engine_tick": tick + 200},
+                "frame": {"camera": camera, "session_camera": camera, "observer_mode": 4,
+                          "tick": tick, "engine_tick": tick + 200,
+                          "clocks": [tick + 200] * 3 + [tick + (199 if stale else 200)]},
                 "png_sha256": sha(capture / "frame.png"),
                 "visibility_sha256": sha(capture / "visibility.json"),
             },
@@ -765,6 +769,15 @@ def check():
         run("verify", dest)
         run("filter", output, root / "subset", "hero_52")
         assert dataset.verify(root / "subset")["boxes"] == {"hero_52": 3}
+        run("run", profile, root / "stale-clock")
+        filtered = root / "stale-clock/dataset"
+        bad = "m10-t2250-v1"
+        assert not (filtered / f"images/train/{bad}.png").exists()
+        assert not (filtered / f"labels/train/{bad}.txt").exists()
+        assert (filtered / "images/val/m20-t2250-v1.png").is_file()
+        held = [json.loads(line) for line in (filtered / "held.jsonl").read_text().splitlines()]
+        assert any(row["match"] == 10 and row["view"] == 1
+                   and "times disagree" in row["reason"] for row in held)
         recovery = root / "interrupted"
         save(profile, job | {"matches": [10], "validation": [], "test": []})
         (root / "interrupt").touch()
@@ -1001,6 +1014,31 @@ def check():
         original_proof = {
             p: p.read_bytes() for p in (visibility, frame, view / "result.json")
         }
+        run("event-proof", view, "deadhead")
+        for section, field, bad in [
+            ("source", "tick", 2101),
+            ("source", "engine_tick", 2301),
+            ("frame", "tick", 2101),
+            ("frame", "engine_tick", 2301),
+            ("frame", "clocks", [2300] * 3 + [2299]),
+            ("frame", "session_camera", [2, 2, 3, 4, 5, 0, 106]),
+            ("source", "recording", "1" * 64),
+            ("source", "original", "1" * 64),
+            ("source", "match", 20),
+            ("source", "view", 1),
+            ("source", "build", 27678043),
+            ("source", "version", 6966),
+        ]:
+            changed = read(frame)
+            changed[section][field] = bad
+            save(frame, changed)
+            result = read(view / "result.json")
+            result["receipt"]["evidence"]["capture"] = sha(frame)
+            save(view / "result.json", result)
+            run("event-proof", view, "deadhead", valid=False)
+            for path, data in original_proof.items():
+                path.write_bytes(data)
+        run("event-proof", view, "deadhead")
         for field in (
             "color_patches",
             "display",
