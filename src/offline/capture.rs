@@ -439,7 +439,7 @@ impl CaptureJob {
             if let Some(start) = shot.unit.event.as_ref().and_then(|e| e.seek_tick) {
                 check_orb_history(folder, &row, &proof, start)?;
                 files.push("arrival.png".into());
-            } else if self.effect_trial == Trial::Early {
+            } else if self.effect_trial.long() {
                 let path = folder.join("arrival.png");
                 ensure!(
                     path.symlink_metadata()?.is_file()

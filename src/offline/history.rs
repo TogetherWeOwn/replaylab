@@ -21,19 +21,32 @@ pub(crate) enum Trial {
     Pulse,
     Both,
     Early,
+    Pre,
+    PreRate,
+    PrePulse,
 }
 
 impl Trial {
     pub fn rate(self) -> bool {
-        matches!(self, Self::Rate | Self::Both | Self::Early)
+        matches!(self, Self::Rate | Self::Both | Self::Early | Self::PreRate)
     }
 
     pub fn pulse(self) -> bool {
-        matches!(self, Self::Pulse | Self::Both | Self::Early)
+        matches!(
+            self,
+            Self::Pulse | Self::Both | Self::Early | Self::PrePulse
+        )
+    }
+
+    pub fn long(self) -> bool {
+        matches!(
+            self,
+            Self::Pre | Self::PreRate | Self::PrePulse | Self::Early
+        )
     }
 
     pub(super) fn lead(self, shot: &Shot) -> u32 {
-        if self == Self::Early {
+        if self.long() {
             crate::sequence::SEEK_LEAD
         } else {
             shot.lead()
@@ -173,7 +186,7 @@ impl Playback {
         for (i, step) in self.steps.iter().enumerate() {
             let index = i as u32;
             let remaining = lead.saturating_sub(index);
-            let action = match (index <= lead, history > 0 || trial.pulse()) {
+            let action = match (index <= lead, shot.lead() > WARMUP || trial.pulse()) {
                 (true, false) => Advance::Tick,
                 (true, true) => Advance::Replay,
                 (false, true) if index == lead + 1 => Advance::Pause,

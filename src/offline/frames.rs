@@ -238,7 +238,7 @@ impl Sequence<'_, '_> {
             trial.lead(shot)
         };
         let history = trial.lead(shot) - WARMUP;
-        let pulse = history != 0 || trial.pulse();
+        let pulse = shot.lead() != WARMUP || trial.pulse();
         ensure!(
             history == 0 || (!held && !follow),
             "Orb history needs a fresh camera"
