@@ -85,11 +85,9 @@ pub(crate) fn check_free_camera(receipt: &Value) -> Result<()> {
     );
     let pose = <[f64; 6]>::deserialize(&source["pose"]).context("Missing requested pose")?;
     let camera = <[f64; 7]>::deserialize(&frame["camera"]).context("Missing free camera")?;
-    let session =
-        <[f64; 7]>::deserialize(&frame["session_camera"]).context("Missing session camera")?;
     ensure!(
         frame["observer_mode"] == 4
-            && camera == session
+            && frame["camera"] == frame["session_camera"]
             && camera[6] > 0.
             && camera[6] < 179.
             && pose.iter().all(|n| n.abs() <= 65536.)

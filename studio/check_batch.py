@@ -764,6 +764,31 @@ def check():
         original_proof = {
             p: p.read_bytes() for p in (visibility, frame, view / "result.json")
         }
+        run("event-proof", view, "deadhead")
+        for section, field, bad in [
+            ("source", "tick", 2101),
+            ("source", "engine_tick", 2301),
+            ("frame", "tick", 2101),
+            ("frame", "engine_tick", 2301),
+            ("frame", "clocks", [2300] * 3 + [2299]),
+            ("frame", "session_camera", [2, 2, 3, 4, 5, 0, 106]),
+            ("source", "recording", "1" * 64),
+            ("source", "original", "1" * 64),
+            ("source", "match", 20),
+            ("source", "view", 1),
+            ("source", "build", 27678043),
+            ("source", "version", 6966),
+        ]:
+            changed = read(frame)
+            changed[section][field] = bad
+            save(frame, changed)
+            result = read(view / "result.json")
+            result["receipt"]["evidence"]["capture"] = sha(frame)
+            save(view / "result.json", result)
+            run("event-proof", view, "deadhead", valid=False)
+            for path, data in original_proof.items():
+                path.write_bytes(data)
+        run("event-proof", view, "deadhead")
         for field in (
             "color_patches",
             "display",
