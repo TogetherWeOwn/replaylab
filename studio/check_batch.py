@@ -232,7 +232,11 @@ def renderer():
     )
     digest = sha(root / f"library/{mid}/{mid}.dem")
     plan = {"source": source, "match_id": mid, "demo": digest}
-    if op in ("event-batch", "client-batch") and "--resume" not in args:
+    legacy = op == "client-batch" and "legacy-capture" in Path(args[0]).parts
+    if legacy:
+        assert "--render-classes" not in args and "--render-class-file" not in args
+        render = read(root / "classes.json")
+    elif op in ("event-batch", "client-batch") and "--resume" not in args:
         if "--render-class-file" in args:
             assert "--render-classes" not in args
             render = read(Path(option("--render-class-file")))
@@ -408,7 +412,7 @@ def renderer():
             "producer_sha256": sha(Path(__file__)),
             "client": {
                 "views": [1, 0],
-                "render_classes": render,
+                **({} if legacy else {"render_classes": render}),
                 "extra_targets": extra,
             },
         },
@@ -422,7 +426,7 @@ def renderer():
         save(
             capture / "visibility.json",
             {
-                "selection": {"classes": render, "excluded": []},
+                **({} if legacy else {"selection": {"classes": render, "excluded": []}}),
                 "color_patches": [],
                 "display": {
                     "citadel_player_glow_disabled": True,
@@ -587,6 +591,78 @@ def check():
         proof.write_bytes(original_proof)
         run("run", profile, dest)
         run("platform", output, root / "direct.zip")
+        active = root / "active"
+        shutil.copytree(dest, active)
+        expanded_profile = root / "expanded.json"
+        save(expanded_profile, job | {"classes": job["classes"] + ["hero_6"]})
+        run("expand", expanded_profile, active)
+        revision = dataset.current(active)
+        retained = active / proof.relative_to(dest)
+        retained.unlink()
+        run("run", expanded_profile, active, valid=False)
+        run("expand", profile, active, valid=False)
+        retained.write_bytes(b"interrupted")
+        run("run", profile, active, valid=False)
+        larger_profile = root / "larger.json"
+        save(larger_profile, job | {"classes": ["all"]})
+        run("expand", larger_profile, active, valid=False)
+        assert dataset.current(active) == revision
+        assert list((active / "revisions").iterdir()) == [revision]
+        assert read(active / "active-classes.json") == read(expanded_profile)["classes"]
+        retained.write_bytes(original_proof)
+        run("run", expanded_profile, active)
+        run("platform", revision, root / "restored.zip")
+
+        legacy = root / "legacy-capture"
+        save(legacy / "job.json", read(dest / "job.json"))
+        inputs = read(dest / "work/inputs.json")
+        del inputs["render_classes"]
+        save(legacy / "work/inputs.json", inputs)
+        (root / "replaylab-studio.exe").rename(root / "disabled")
+        run("run", profile, legacy)
+        (root / "disabled").rename(root / "replaylab-studio.exe")
+        seed = legacy / "dataset"
+        (seed / "id-map.json").unlink()
+        run("verify", legacy, "--masks")
+        incomplete = root / "lost-label"
+        shutil.copytree(legacy, incomplete)
+        source = incomplete / "dataset"
+        audit = source / "audit.jsonl"
+        rows = [json.loads(line) for line in audit.read_text().splitlines()]
+        row = rows[0]
+        labels = source / "labels" / row["split"] / (row["id"] + ".txt")
+        labels.write_text(labels.read_text().splitlines(keepends=True)[0])
+        row["labels"] = sha(labels)
+        dropped = row["objects"].pop()
+        audit.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        counts = read(source / "report.json")
+        counts["boxes"][dropped["class"]] -= 1
+        save(source / "report.json", counts)
+        run("verify", incomplete)
+        run("expand", expanded_profile, incomplete, valid=False)
+        assert not (incomplete / "active.json").exists()
+        assert not (incomplete / "active-classes.json").exists()
+
+        run("expand", expanded_profile, legacy)
+        revision = dataset.current(legacy)
+        assert read(revision / "classes.json") == ["hero_1", "hero_52", "hero_6"]
+        assert (revision / "audit.jsonl").read_bytes() == (seed / "audit.jsonl").read_bytes()
+        run("run", expanded_profile, legacy)
+        checked = json.loads(run("verify", legacy, "--masks"))
+        assert checked["review_required"] and checked["masks"]["boxes"] == 6
+        assert checked["masks"]["depth_frames"] == 3
+        capture = (legacy / proof.relative_to(dest)).parent.parent
+        capture.rename(root / "removed-capture")
+        run("run", expanded_profile, legacy, valid=False)
+        run("verify", legacy, "--masks", valid=False)
+        (root / "removed-capture").rename(capture)
+        run("run", larger_profile, legacy)
+        revision = dataset.current(legacy)
+        assert read(revision / "classes.json")[:3] == ["hero_1", "hero_52", "hero_6"]
+        assert dataset.verify(legacy)["review_required"]
+        run("platform", legacy, root / "held.zip", valid=False)
+        run("filter", revision, root / "held-subset", "hero_1", valid=False)
+        assert not (root / "held.zip").exists() and not (root / "held-subset").exists()
         mixed = root / "wrong-training-image"
         run("run", profile, mixed)
         filtered = mixed / "dataset"
