@@ -59,7 +59,7 @@ pub(crate) fn check_orb_history(
     );
     let checks = number(&row["endpoint_checks"])?;
     let measured = checks
-        .checked_sub(2 * (crate::sequence::SEEK_LEAD * self.effect_trial.presentations() - WARMUP))
+        .checked_sub(2 * (crate::sequence::SEEK_LEAD - WARMUP))
         .context("Missing orb history checks")?;
     client_depth::check_timeline(proof.schema, &proof.passes, measured as usize)
 }
