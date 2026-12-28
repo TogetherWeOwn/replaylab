@@ -85,6 +85,7 @@ fn validate(
         "Finish pending recording reviews and resume collection before packaging"
     );
     let root = data::dataset(folder).canonicalize()?;
+    crate::mask_check::verify_retained(&root)?;
     ensure!(
         !root.join("review-classes.json").try_exists()?
             && !root.join("events.json").try_exists()?

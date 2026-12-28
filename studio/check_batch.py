@@ -27,6 +27,11 @@ def read(path):
 
 
 def png(path, mid, width, height, rgba=False):
+    scanline = b"\0" + bytes([mid, 50, 80] + ([255] if rgba else [])) * width
+    write_png(path, width, height, 8, 6 if rgba else 2, scanline * height)
+
+
+def write_png(path, width, height, depth, color, rows):
     def chunk(tag, data):
         return (
             struct.pack(">I", len(data))
@@ -35,17 +40,62 @@ def png(path, mid, width, height, rgba=False):
             + struct.pack(">I", zlib.crc32(tag + data))
         )
 
-    scanline = b"\0" + bytes([mid, 50, 80] + ([255] if rgba else [])) * width
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(
         b"\x89PNG\r\n\x1a\n"
         + chunk(
             b"IHDR",
-            struct.pack(">IIBBBBB", width, height, 8, 6 if rgba else 2, 0, 0, 0),
+            struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, 0),
         )
-        + chunk(b"IDAT", zlib.compress(scanline * height))
+        + chunk(b"IDAT", zlib.compress(rows))
         + chunk(b"IEND", b"")
     )
+
+
+def actor_evidence(capture, review, objects):
+    width, height = 1280, 720
+    mask = bytearray((width * 2 + 1) * height)
+    slots = list(range(1, len(objects) + 1))
+    actors = []
+    patches = {}
+    for slot, obj in zip(slots, objects):
+        entity = obj["id"]
+        actors.append(dict(entity=entity, drawable=True))
+        left, top, right, bottom = obj["bbox"]
+        patches[slot] = []
+        for y in range(top, bottom):
+            i = y * (2 * width + 1) + 1 + left * 2
+            mask[i : i + (right-left)*2] = struct.pack(">H", entity) * (right-left)
+            patches[slot].append(((y * width + left) * 4, right-left))
+    write_png(review / "ids.png", width, height, 16, 0, mask)
+
+    def planes(selected):
+        pixels = bytearray(width * height * 4)
+        for slot in selected:
+            for i, count in patches[slot]:
+                pixels[i : i + 4*count] = bytes([5, 0, 0, 0]) * count
+        return pixels
+
+    groups = [[], slots]
+    for bit in range(len(slots).bit_length()):
+        groups.append([k for k in slots if k & (1 << bit)])
+        groups.append([k for k in slots if not k & (1 << bit)])
+    groups.extend([slots, []])
+    depth = capture / "depth"
+    depth.mkdir(exist_ok=True)
+    passes = []
+    for i, group in enumerate(groups):
+        raw = planes(set(slots) - set(group))
+        delta = planes(group) if i else raw
+        path = depth / f"{i}.z"
+        path.write_bytes(zlib.compress(delta, 1))
+        passes.append(dict(step=72 + 8*i, removed=group, z_sha256=sha(path),
+                           d24s8_sha256=hashlib.sha256(raw).hexdigest()))
+    proof = capture / "visibility.json"
+    save(proof, read(proof) | dict(schema=8, actors=actors, passes=passes))
+    frame = capture / "frame.json"
+    save(frame, read(frame) | dict(visibility_sha256=sha(proof),
+                                   endpoint_checks=4 + 2 * (passes[-1]["step"]+1)))
 
 
 def measure_event(capture, receipt, mid, identity, render):
@@ -390,10 +440,9 @@ def renderer():
                 "visibility_sha256": sha(capture / "visibility.json"),
             },
         )
-        png(review / "ids.png", mid, 32, 32)
         png(review / "frame.640.png", mid, 640, 640)
         objects = [
-            {"id": n, "class": k, "pixels": 100, "bbox": [100 + n, 80, 200 + n, 240]}
+            {"id": n+1, "class": k, "pixels": 100, "bbox": [100 + 12*n, 80, 110 + 12*n, 90]}
             for n, k in enumerate(
                 [
                     "hero_1",
@@ -405,7 +454,11 @@ def renderer():
             )
             if k in render
         ]
+        actor_evidence(capture, review, objects)
+        if "incomplete-depth" in batch.parts and mid == 10 and i == 1:
+            (capture / "depth/0.z").unlink()
         study = {
+            "exclusions": [],
             "group": f"match-{mid}",
             "tick": tick,
             "camera": camera,
@@ -512,6 +565,23 @@ def check():
             != (output / "previews/train-m10-t2250-v1.png").read_bytes()
         )
         run("platform", dest, root / "train.zip")
+        run("verify", dest, "--masks")
+        incomplete = root / "incomplete-depth"
+        run("run", profile, incomplete, valid=False)
+        assert not (incomplete / "dataset").exists()
+        proof = dest / "work/10-00000/10/view-000001/capture/depth/0.z"
+        original_proof = proof.read_bytes()
+        proof.write_bytes(b"interrupted")
+        run("verify", dest, "--masks", valid=False)
+        run("run", profile, dest, valid=False)
+        run("platform", dest, root / "job.zip", valid=False)
+        run("platform", output, root / "direct.zip", valid=False)
+        run("filter", output, root / "partial", "hero_52", valid=False)
+        for candidate in ("job.zip", "direct.zip", "partial"):
+            assert not (root / candidate).exists()
+        proof.write_bytes(original_proof)
+        run("run", profile, dest)
+        run("platform", output, root / "direct.zip")
         run("verify", dest)
         run("filter", output, root / "subset", "hero_52")
         assert dataset.verify(root / "subset")["boxes"] == {"hero_52": 3}

@@ -693,6 +693,7 @@ pub fn filter(root: &Path, out: &Path, names: &[String], draw: bool) -> Result<(
         "Select a single dataset revision"
     );
     let report = crate::ledger::inspect(root, false)?;
+    crate::mask_check::verify_retained(root)?;
     ensure!(
         report["review_required"] != true,
         "Review legacy images before filtering"

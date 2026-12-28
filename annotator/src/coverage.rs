@@ -1108,6 +1108,98 @@ mod scheduler {
         client_override: Option<u32>,
         approve: Option<PathBuf>,
     }
+    fn recorded_actor(wave: &Path, mid: u32, keys: &Value, img: &Path) -> Result<Value> {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+        let work = wave.join("work");
+        let batch = work.join(format!("{mid}-00000"));
+        let view = batch.join(format!("{mid}/view-000000"));
+        let review = view.join("review");
+        let cap = view.join("capture");
+        let depth = cap.join("depth");
+        fs::create_dir_all(&review)?;
+        fs::create_dir_all(&depth)?;
+        save(
+            &work.join(format!("cameras-{mid}.json")),
+            &json!({"ids":[0],"render_classes":keys}),
+        )?;
+        save(
+            &batch.join("batch.json"),
+            &json!({"client":{"views":[0],"render_classes":keys}}),
+        )?;
+
+        let color = image::Rgb([mid as u8, 1, 2]);
+        image::RgbImage::from_pixel(1280, 720, color).save(cap.join("frame.png"))?;
+        image::RgbImage::from_fn(320, 320, |_, y| {
+            if (70..250).contains(&y) {
+                color
+            } else {
+                image::Rgb([114; 3])
+            }
+        })
+        .save(img)?;
+        let mut ids = crate::client_depth::Mask::new(1280, 720);
+        let mut bytes = vec![0u8; 1280 * 720 * 4];
+        for y in 40..680 {
+            for x in 320..960 {
+                ids.put_pixel(x, y, image::Luma([1]));
+                bytes[((y * 1280 + x) * 4) as usize] = 15;
+            }
+        }
+        ids.save(review.join("ids.png"))?;
+        let blank = vec![0u8; bytes.len()];
+        let encode = |raw: &[u8]| -> Result<_> {
+            let mut z = ZlibEncoder::new(vec![], Compression::fast());
+            z.write_all(raw)?;
+            Ok((z.finish()?, data::hash(raw)))
+        };
+        let images = [encode(&blank)?, encode(&bytes)?];
+        let mut passes = vec![];
+        for (i, hidden) in [false, true, true, false, true, false]
+            .into_iter()
+            .enumerate()
+        {
+            let encoded = &images[usize::from(i == 0 || hidden)].0;
+            fs::write(depth.join(format!("{i}.z")), encoded)?;
+            let removed = if hidden { vec![1] } else { vec![] };
+            passes.push(
+                json!({"step":72+8*i,"removed":removed,"z_sha256":data::hash(encoded),
+                "d24s8_sha256":images[usize::from(!hidden)].1}),
+            );
+        }
+        save(
+            &cap.join("visibility.json"),
+            &json!({"schema":8, "passes":passes,
+            "actors":[{"entity":1,"hero":1,"drawable":true}], "color_patches":[],
+            "selection":{"classes":keys,"excluded":[]}}),
+        )?;
+        let camera = json!([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 106.0]);
+        let recording = data::hash(&mid.to_le_bytes());
+        let png = sha(&cap.join("frame.png"))?;
+        save(
+            &cap.join("frame.json"),
+            &json!({"source":{"match":mid,"tick":1,"view":0,
+            "engine_tick":201,"recording":recording,"pose":[0.0,0.0,0.0,0.0,0.0,0.0]},
+            "frame":{"camera":camera,"session_camera":camera,"observer_mode":4,
+                "tick":1,"engine_tick":201,"clocks":[201,201,201,201]},
+            "png_sha256":png,"visibility_sha256":sha(&cap.join("visibility.json"))?,
+            "endpoint_checks":230}),
+        )?;
+        let mask = sha(&review.join("ids.png"))?;
+        let objects = json!([{"id":1,"class":"hero_1","pixels":409600,"bbox":[320,40,960,680]}]);
+        save(
+            &review.join("client.json"),
+            &json!({"mask":mask,"views":[sha(img)?,""],
+            "study":{"source":[1280,720],"recording":recording,"tick":1,"camera":camera,
+            "group":format!("match-{mid}"), "color_patches":[],"exclusions":[],
+            "capture":{"sha256":sha(&cap.join("frame.json"))?},"image":png,"objects":objects}}),
+        )?;
+        Ok(
+            json!({"mask":mask,"recording":recording,"camera":camera,"objects":objects,
+            "review":sha(&review.join("client.json"))?,"patches":[]}),
+        )
+    }
+
     impl Runtime for Fake {
         fn client(&self, _: &Path, _: &str) -> Result<u32> {
             Ok(self.client_override.unwrap_or(6965))
@@ -1188,9 +1280,12 @@ mod scheduler {
             for path in [&img, &txt] {
                 fs::create_dir_all(path.parent().unwrap())?;
             }
-            image::RgbImage::from_pixel(320, 320, image::Rgb([mid as u8, 1, 2])).save(&img)?;
+            let capture = recorded_actor(wave, mid, &config["classes"], &img)?;
             fs::write(&txt, "0 0.500000000 0.500000000 0.500000000 0.500000000\n")?;
-            let row = json!({"id":id,"match":mid,"tick":1,"view":0,"image":sha(&img)?,"labels":sha(&txt)?,"split":split,"mask":"b".repeat(64),"objects":[{"class":"hero_1","pixels":5,"bbox":[320,40,960,680]}]});
+            let mut row = json!({"id":id,"match":mid,"tick":1,"view":0,"image":sha(&img)?,"labels":sha(&txt)?,"split":split});
+            row.as_object_mut()
+                .unwrap()
+                .extend(capture.as_object().unwrap().clone());
             fs::write(dir.join("audit.jsonl"), format!("{row}\n"))?;
             let keys = vec!["hero_1".into()];
             save(&dir.join("classes.json"), &json!(keys))?;

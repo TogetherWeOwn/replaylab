@@ -709,6 +709,7 @@ pub(crate) fn execute_with_targets(
             )
         }
         let report = read(&result.join("report.json"))?;
+        crate::mask_check::verify_stage(&result, out)?;
         ensure!(
             report.get("render_classes").cloned() == targeted.then(|| json!(keys.requested)),
             "Changed renderer receipt"
@@ -832,6 +833,7 @@ pub(crate) fn execute_with_targets(
             targeted.then_some(&keys.requested),
         )?;
         dataset::verify(stage.path(), draw && !keys.review)?;
+        crate::mask_check::verify_stage(stage.path(), out)?;
         fs::rename(stage.path(), &result)?;
     }
     Ok(result)

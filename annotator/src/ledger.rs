@@ -525,6 +525,7 @@ fn publish(
     } else {
         fs::rename(out, &dest)?;
     }
+    crate::mask_check::verify_retained(&dest)?;
     replace(&job.join("active.json"), &json!({"revision":revision}))?;
     Ok(dest)
 }

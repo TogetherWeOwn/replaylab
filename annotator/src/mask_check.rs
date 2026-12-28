@@ -565,15 +565,37 @@ pub(crate) fn trap_absent(root: &Path, report: &Value) -> Result<bool> {
     Ok(checked.depth_frames > 0 || !events.is_empty())
 }
 
-pub fn verify(job: &Path, required: Option<&str>) -> Result<Value> {
-    let root = data::dataset(job);
-    let base = if job == root && (job.ends_with("dataset") || job.ends_with("for-review")) {
-        job.parent().unwrap_or(job)
-    } else if job.parent().is_some_and(|p| p.ends_with("revisions")) {
-        job.parent().and_then(Path::parent).unwrap_or(job)
+fn owner(root: &Path) -> &Path {
+    if root.ends_with("dataset") || root.ends_with("for-review") {
+        root.parent().unwrap_or(root)
+    } else if root.parent().is_some_and(|p| p.ends_with("revisions")) {
+        root.parent().and_then(Path::parent).unwrap_or(root)
     } else {
-        job
-    };
+        root
+    }
+}
+
+pub fn verify_stage(root: &Path, job: &Path) -> Result<()> {
+    check_rows(root, job, None)?;
+    Ok(())
+}
+
+pub fn verify_retained(root: &Path) -> Result<()> {
+    let resolved = root.canonicalize()?;
+    let root = resolved.as_path();
+    let base = owner(root);
+    if base != root
+        && (base.join("job.json").try_exists()?
+            || base.join("work").try_exists()?
+            || base.join("collection.json").try_exists()?
+            || base.join("waves").try_exists()?)
+    {
+        verify_stage(root, base)?;
+    }
+    Ok(())
+}
+
+fn check_rows(root: &Path, base: &Path, required: Option<&str>) -> Result<Checked> {
     let keys: Vec<String> = serde_json::from_value(read(&root.join("classes.json"))?)?;
     let report = root.join("report.json");
     let map = root.join("id-map.json");
@@ -586,9 +608,16 @@ pub fn verify(job: &Path, required: Option<&str>) -> Result<Value> {
     for line in BufReader::new(fs::File::open(root.join("audit.jsonl"))?).lines() {
         let row: Value = serde_json::from_str(&line?)?;
         checked
-            .frame(base, &root, &keys, &row, required, targeted)
+            .frame(base, root, &keys, &row, required, targeted)
             .with_context(|| format!("Mask check failed for {}", row["id"]))?;
     }
+    Ok(checked)
+}
+
+pub fn verify(job: &Path, required: Option<&str>) -> Result<Value> {
+    let root = data::dataset(job);
+    let base = if job == root { owner(job) } else { job };
+    let checked = check_rows(&root, base, required)?;
     ensure!(
         checked.frames > 0,
         "Choose a Studio job with retained free camera ID masks"
