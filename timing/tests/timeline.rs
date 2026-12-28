@@ -48,9 +48,13 @@ fn matching_display_cannot_hide_a_changed_step() {
     let full = format!("{HEADER}{START}");
     assert_eq!(check(&full, false, 0), "MATCH 17 7 0 1\n");
     let step = "S 24 11 12 1 1 1\n";
+    let duplicated = check(&full.replace(step, &step.repeat(2)), false, 1);
+    assert!(
+        duplicated.starts_with("DIFFERENT 5 Some(Services(1)) Some(Step"),
+        "{duplicated}"
+    );
     for replacement in [
         "".into(),
-        step.repeat(2),
         step.replace("24", "25"),
         step.replace("11 12", "12 11"),
     ] {
