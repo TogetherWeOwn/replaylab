@@ -266,7 +266,7 @@ impl Sequence<'_, '_> {
             } else if held {
                 WARMUP + 1
             } else {
-                WARMUP - 2
+                (WARMUP - 2) * count
             };
         let mut pixels = Vec::new();
         let mut arrival = None;
@@ -341,7 +341,12 @@ impl Sequence<'_, '_> {
                 let draw = step >= first_draw;
                 let probe = probe_step(history, step);
                 if draw {
-                    self.camera(observer, samples.as_deref())?;
+                    self.camera(observer, samples.as_deref()).with_context(|| {
+                        format!(
+                            "Camera at presentation {step}, tick {} before output",
+                            p.relative()
+                        )
+                    })?;
                     gfx.request((offset + step) as I, step == first_draw, world.session)?;
                     if let (Some(s), Some(n)) = (samples.as_deref_mut(), probe) {
                         s.begin(p, n)?;
@@ -350,11 +355,16 @@ impl Sequence<'_, '_> {
                 if step >= 3 || continuing {
                     world.pre_output((offset + step) as I, frame_time)?;
                 }
-                if step == pose_start + 3 && !follow {
+                if step == pose_start + 3 * count && !follow {
                     observer.roam(rt, shot.pose)?;
                 }
                 if draw {
-                    self.camera(observer, samples.as_deref())?;
+                    self.camera(observer, samples.as_deref()).with_context(|| {
+                        format!(
+                            "Camera at presentation {step}, tick {} before output",
+                            p.relative()
+                        )
+                    })?;
                     gfx.check("pre-output")?;
                     method!(gfx.gpu,171,(),I=>1);
                     world.output(frame_time)?;
@@ -370,7 +380,12 @@ impl Sequence<'_, '_> {
                     {
                         s.restore(p)?;
                     }
-                    let view = self.camera(observer, samples.as_deref())?;
+                    let view = self.camera(observer, samples.as_deref()).with_context(|| {
+                        format!(
+                            "Camera at presentation {step}, tick {} after output",
+                            p.relative()
+                        )
+                    })?;
                     let mut state = completed(
                         world,
                         view,

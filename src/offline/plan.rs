@@ -127,7 +127,7 @@ pub(super) fn confirm_pose(camera: &[f64; 7], pose: &[f64; 6]) -> Result<()> {
             && camera[..3].iter().any(|n| *n != 0.)
             && distance < 0.03 * 0.03
             && (3..6).all(|i| ((camera[i] - pose[i] + 180.).rem_euclid(360.) - 180.).abs() < 0.05),
-        "Camera differs from requested pose"
+        "Camera {camera:?} differs from requested pose {pose:?}"
     );
     Ok(())
 }

@@ -234,7 +234,7 @@ impl Playback {
                 step.tick.checked_add(remaining) == Some(shot.tick)
                     && step.engine.checked_add(remaining) == Some(shot.engine_tick)
                     && step.advance == action
-                    && step.drawn == (index >= WARMUP - 2)
+                    && step.drawn == (index >= (WARMUP - 2) * count)
                     && step.elapsed_us >= last_us
                     && step.client_ticks
                         == f64::from(step.engine) + f64::from(trial.fraction(intermediate))
