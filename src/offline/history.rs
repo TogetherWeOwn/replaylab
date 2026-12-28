@@ -12,6 +12,35 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Trial {
+    #[default]
+    Control,
+    Rate,
+    Pulse,
+    Both,
+    Early,
+}
+
+impl Trial {
+    pub fn rate(self) -> bool {
+        matches!(self, Self::Rate | Self::Both | Self::Early)
+    }
+
+    pub fn pulse(self) -> bool {
+        matches!(self, Self::Pulse | Self::Both | Self::Early)
+    }
+
+    pub(super) fn lead(self, shot: &Shot) -> u32 {
+        if self == Self::Early {
+            crate::sequence::SEEK_LEAD
+        } else {
+            shot.lead()
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Advance {
@@ -117,11 +146,17 @@ impl Playback {
         } else {
             WARMUP
         };
-        record.playback.check(shot, row, first)
+        let trial = row
+            .get("effect_trial")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        record.playback.check(shot, row, first, trial)
     }
 
-    fn check(&self, shot: &Shot, row: &Value, first: u32) -> Result<()> {
-        let lead = shot.lead();
+    fn check(&self, shot: &Shot, row: &Value, first: u32, trial: Trial) -> Result<()> {
+        let lead = trial.lead(shot);
         let history = lead - WARMUP;
         ensure!(
             self.interval > 0.
@@ -138,7 +173,7 @@ impl Playback {
         for (i, step) in self.steps.iter().enumerate() {
             let index = i as u32;
             let remaining = lead.saturating_sub(index);
-            let action = match (index <= lead, history > 0) {
+            let action = match (index <= lead, history > 0 || trial.pulse()) {
                 (true, false) => Advance::Tick,
                 (true, true) => Advance::Replay,
                 (false, true) if index == lead + 1 => Advance::Pause,

@@ -228,7 +228,7 @@ pub(crate) fn follow_worker() -> Result<()> {
                         advance_free: false,
                         held: held.as_ref(),
                     }
-                    .capture(endpoints, Some(&mut probe), None)?;
+                    .capture(endpoints, Some(&mut probe), None, Default::default())?;
                     log.check()?;
                     ensure!(
                         probe.primary.as_ref() == Some(&frame.frame),

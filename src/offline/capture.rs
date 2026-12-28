@@ -5,7 +5,7 @@ use super::{
     diagnostics::Listener,
     document, files,
     frames::Sequence,
-    history::Playback,
+    history::{Playback, Trial},
     plan::{confirm_pose, vector},
     player::{WARMUP, World},
     run_isolated,
@@ -115,6 +115,10 @@ pub(crate) struct CaptureJob {
     #[arg(long)]
     #[serde(default)]
     pub record_playback: bool,
+    /// Compare effect clock behavior on a single measured original view.
+    #[arg(long, value_enum, default_value_t = Trial::Control)]
+    #[serde(default)]
+    pub effect_trial: Trial,
     #[arg(long)]
     pub no_spectator_glow: bool,
     #[arg(long)]
@@ -142,6 +146,15 @@ fn target(dir: &Path, shots: &[Shot], index: usize) -> Result<PathBuf> {
 impl CaptureJob {
     fn validate(&self) -> Result<()> {
         let req = &self.request;
+        ensure!(
+            self.effect_trial == Trial::Control
+                || self.record_playback
+                    && self.measure
+                    && self.no_spectator_glow
+                    && self.render_set.is_none()
+                    && self.width == 1280,
+            "Clock trials require a traced full scene at 720p"
+        );
         ensure!(
             !self.record_playback
                 || (self.local.is_none() && req.also.is_empty() && req.rewrite.is_none()),
@@ -340,6 +353,11 @@ impl CaptureJob {
         let row = document(&folder.join("frame.json"))?;
         let frame = &row["frame"];
         let image = folder.join("frame.png");
+        ensure!(
+            row.get("effect_trial").cloned()
+                == (self.effect_trial != Trial::Control).then(|| json!(self.effect_trial)),
+            "Wrong experimental condition"
+        );
         let width = self.width;
         let height = width * 9 / 16;
         ensure!(
@@ -420,6 +438,20 @@ impl CaptureJob {
             proof.check_color_patches(width, height)?;
             if let Some(start) = shot.unit.event.as_ref().and_then(|e| e.seek_tick) {
                 check_orb_history(folder, &row, &proof, start)?;
+                files.push("arrival.png".into());
+            } else if self.effect_trial == Trial::Early {
+                let path = folder.join("arrival.png");
+                ensure!(
+                    path.symlink_metadata()?.is_file()
+                        && sha(&path)? == row["arrival_sha256"]
+                        && image::image_dimensions(&path)? == (width, height),
+                    "Invalid trial arrival frame"
+                );
+                let checks: u32 = serde_json::from_value(row["endpoint_checks"].clone())?;
+                let measured = checks
+                    .checked_sub(2 * (crate::sequence::SEEK_LEAD - WARMUP))
+                    .context("Incomplete trial")?;
+                client_depth::check_timeline(proof.schema, &proof.passes, measured as usize)?;
                 files.push("arrival.png".into());
             } else {
                 client_depth::check_timeline(
@@ -561,6 +593,15 @@ impl CaptureJob {
             req.scene()?
         };
         let first = &shots[0];
+        ensure!(
+            self.effect_trial == Trial::Control
+                || (first.unit.event.is_none()
+                    && first.build == 27678042
+                    && first.version == 6965
+                    && first.tick > self.effect_trial.lead(first) + 1
+                    && shots.len() == 1),
+            "Unsupported clock trial"
+        );
         let width = self.width;
         let height = width * 9 / 16;
         let mut selection = self.selection()?;
@@ -578,7 +619,7 @@ impl CaptureJob {
                 !self.no_spectator_glow || public || (local.is_some() && rt.host.files.extended),
                 "Unsupported original recording"
             );
-            let mut timing = if first.lead() > WARMUP {
+            let mut timing = if first.lead() > WARMUP || self.effect_trial.rate() {
                 ensure!(
                     public && shots.len() == 1,
                     "Orb timing requires one original view"
@@ -587,98 +628,111 @@ impl CaptureJob {
             } else {
                 None
             };
-            let mut rows = World::playback(rt, &path, &recording, first, first.lead(), |world| {
-                Display::with(rt, self.no_spectator_glow, |display| {
-                    let mut meta = world.player.metadata.clone();
-                    meta["groups"] = json!(world.groups);
-                    meta["signon_packets"] = json!(recording.signon);
-                    meta["last_tick"] = json!(recording.last_tick);
-                    let mut rows = Vec::new();
-                    let mut held = None;
-                    let mut draw_checks = 0;
-                    let mut inventory: Option<Vec<Actor>> = None;
-                    endpoints.check()?;
-                    if let Some((source, _)) = &local {
-                        source.verify_players(&world.player)?;
-                    }
-                    for (i, shot) in shots.iter().enumerate() {
-                        let folder = target(root, &shots, i)?;
-                        if folder != root {
-                            fs::create_dir(&folder)?;
-                        }
-                        if public
-                            && inventory.as_ref().is_some_and(|cast| {
-                                cast.iter().any(|a| {
-                                    !a.drawable && a.model.is_some() && !rear(a, &shot.pose)
-                                })
-                            })
-                        {
-                            save(&folder.join("retry.json"), &json!({"view":shot.view}))?;
-                            continue;
-                        }
-                        let sequence = Sequence {
-                            world,
-                            shot,
-                            messages: &log,
-                            held: held.as_ref(),
-                            follow: None,
-                            advance_free: false,
-                        };
-                        let start = endpoints.checks;
-                        let mut probes = self
-                            .measure
-                            .then(|| {
-                                Probes::new(
-                                    &world.player,
-                                    &folder,
-                                    display,
-                                    selection.as_ref(),
-                                    public.then_some(&shot.pose),
-                                    local.is_some(),
-                                )
-                            })
-                            .transpose()?;
-                        let mut history = self.record_playback.then(Playback::default);
-                        let result = sequence.capture(
-                            endpoints,
-                            probes.as_mut().map(|p| p as &mut dyn Samples),
-                            history.as_mut(),
-                        )?;
-                        log.check()?;
-                        held = Some(result.held);
-                        draw_checks += endpoints.checks - start;
+            let mut rows = World::playback(
+                rt,
+                &path,
+                &recording,
+                first,
+                self.effect_trial.lead(first),
+                |world| {
+                    Display::with(rt, self.no_spectator_glow, |display| {
+                        let mut meta = world.player.metadata.clone();
+                        meta["groups"] = json!(world.groups);
+                        meta["signon_packets"] = json!(recording.signon);
+                        meta["last_tick"] = json!(recording.last_tick);
+                        let mut rows = Vec::new();
+                        let mut held = None;
+                        let mut draw_checks = 0;
+                        let mut inventory: Option<Vec<Actor>> = None;
+                        endpoints.check()?;
                         if let Some((source, _)) = &local {
-                            meta["practice"] = source.summary(shot, &result.frame)?;
+                            source.verify_players(&world.player)?;
                         }
-                        let image = folder.join("frame.png");
-                        save_png(&image, width, height, &result.pixels)?;
-                        let mut row = json!({"schema":1,"use":"review_only","source":shot,"frame":result.frame,"index":meta,"endpoint_checks":endpoints.checks-start+4,
+                        for (i, shot) in shots.iter().enumerate() {
+                            let folder = target(root, &shots, i)?;
+                            if folder != root {
+                                fs::create_dir(&folder)?;
+                            }
+                            if public
+                                && inventory.as_ref().is_some_and(|cast| {
+                                    cast.iter().any(|a| {
+                                        !a.drawable && a.model.is_some() && !rear(a, &shot.pose)
+                                    })
+                                })
+                            {
+                                save(&folder.join("retry.json"), &json!({"view":shot.view}))?;
+                                continue;
+                            }
+                            let sequence = Sequence {
+                                world,
+                                shot,
+                                messages: &log,
+                                held: held.as_ref(),
+                                follow: None,
+                                advance_free: false,
+                            };
+                            let start = endpoints.checks;
+                            let mut probes = self
+                                .measure
+                                .then(|| {
+                                    Probes::new(
+                                        &world.player,
+                                        &folder,
+                                        display,
+                                        selection.as_ref(),
+                                        public.then_some(&shot.pose),
+                                        local.is_some(),
+                                    )
+                                })
+                                .transpose()?;
+                            let mut history = self.record_playback.then(Playback::default);
+                            let result = sequence.capture(
+                                endpoints,
+                                probes.as_mut().map(|p| p as &mut dyn Samples),
+                                history.as_mut(),
+                                self.effect_trial,
+                            )?;
+                            log.check()?;
+                            held = Some(result.held);
+                            draw_checks += endpoints.checks - start;
+                            if let Some((source, _)) = &local {
+                                meta["practice"] = source.summary(shot, &result.frame)?;
+                            }
+                            let image = folder.join("frame.png");
+                            save_png(&image, width, height, &result.pixels)?;
+                            let mut row = json!({"schema":1,"use":"review_only","source":shot,"frame":result.frame,"index":meta,"endpoint_checks":endpoints.checks-start+4,
                       "rgba_sha256":digest(&result.pixels),"png_sha256":sha(&image)?,"labels_produced":false,"width":width,"height":height,
                       "pipeline":"Citadel","client_profile":digest(files::PROFILES),"render_profile":digest(files::CORE)});
-                        if let Some(arrival) = result.arrival {
-                            let path = folder.join("arrival.png");
-                            save_png(&path, width, height, &arrival)?;
-                            row["arrival_sha256"] = json!(sha(&path)?);
-                            row["orb_files_readable"] = json!(rt.host.orb_files()?);
+                            if self.effect_trial != Trial::Control {
+                                row["effect_trial"] = json!(self.effect_trial);
+                            }
+                            if let Some(arrival) = result.arrival {
+                                let path = folder.join("arrival.png");
+                                save_png(&path, width, height, &arrival)?;
+                                row["arrival_sha256"] = json!(sha(&path)?);
+                                if shot.unit.event.is_some() {
+                                    row["orb_files_readable"] = json!(rt.host.orb_files()?);
+                                }
+                            }
+                            if let Some(probes) = probes {
+                                row["visibility_sha256"] = json!(probes.write(width as usize)?);
+                                ensure!(
+                                    inventory.as_ref().is_none_or(|a| *a == probes.inventory),
+                                    "Actors changed between cameras"
+                                );
+                                inventory = Some(probes.inventory);
+                            }
+                            rows.push((folder, row, history));
                         }
-                        if let Some(probes) = probes {
-                            row["visibility_sha256"] = json!(probes.write(width as usize)?);
-                            ensure!(
-                                inventory.as_ref().is_none_or(|a| *a == probes.inventory),
-                                "Actors changed between cameras"
-                            );
-                            inventory = Some(probes.inventory);
-                        }
-                        rows.push((folder, row, history));
-                    }
-                    endpoints.check()?;
-                    ensure!(
-                        endpoints.checks == draw_checks + 3,
-                        "Missing shared playback checks"
-                    );
-                    Ok(rows)
-                })
-            })?;
+                        endpoints.check()?;
+                        ensure!(
+                            endpoints.checks == draw_checks + 3,
+                            "Missing shared playback checks"
+                        );
+                        Ok(rows)
+                    })
+                },
+            )?;
             if let Some(timing) = &mut timing {
                 timing.restore()?;
             }
@@ -729,6 +783,7 @@ mod tests {
             width: 1280,
             measure: true,
             record_playback: false,
+            effect_trial: Trial::Control,
             no_spectator_glow: true,
             render_set: None,
             local: None,

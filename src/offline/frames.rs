@@ -4,7 +4,7 @@ use super::{
     boundary::Offline,
     diagnostics::Listener,
     ffi::*,
-    history::{Advance, Playback},
+    history::{Advance, Playback, Trial},
     host::RS,
     player::{Player, WARMUP, World},
     stage,
@@ -216,6 +216,7 @@ impl Sequence<'_, '_> {
         endpoints: &mut Offline,
         mut samples: Option<&mut dyn Samples>,
         mut playback: Option<&mut Playback>,
+        trial: Trial,
     ) -> Result<Capture> {
         let world = self.world;
         let p = &world.player;
@@ -234,9 +235,10 @@ impl Sequence<'_, '_> {
                 .checked_sub(p.relative())
                 .context("Camera before held frame")?
         } else {
-            shot.lead()
+            trial.lead(shot)
         };
-        let history = shot.lead() - WARMUP;
+        let history = trial.lead(shot) - WARMUP;
+        let pulse = history != 0 || trial.pulse();
         ensure!(
             history == 0 || (!held && !follow),
             "Orb history needs a fresh camera"
@@ -306,8 +308,8 @@ impl Sequence<'_, '_> {
                 );
                 let mut advance = Advance::Held;
                 if (!held || continuing) && step <= lead {
-                    world.simulate(dt, history != 0)?;
-                    advance = if history == 0 {
+                    world.simulate(dt, pulse)?;
+                    advance = if !pulse {
                         Advance::Tick
                     } else {
                         Advance::Replay
@@ -319,7 +321,7 @@ impl Sequence<'_, '_> {
                     {
                         first_seen = Some(p.tick());
                     }
-                } else if history != 0 && step == lead + 1 {
+                } else if pulse && step == lead + 1 {
                     world.replay_frame(0.)?;
                     advance = Advance::Pause;
                 } else if held && !follow && (pose_start + 4..=pose_start + 5).contains(&step) {
@@ -367,7 +369,7 @@ impl Sequence<'_, '_> {
                         if history != 0 && step == lead && samples.is_some() {
                             arrival = Some(readout);
                         } else if sampled {
-                            if history != 0 {
+                            if history != 0 && shot.unit.event.is_some() {
                                 state["orb_first_seen_engine_tick"] =
                                     json!(first_seen.context("No recorded orb arrival")?);
                             }

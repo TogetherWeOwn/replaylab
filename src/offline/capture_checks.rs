@@ -241,6 +241,35 @@ fn history_is_only_for_a_single_original_view() -> Result<()> {
     Ok(())
 }
 #[test]
+fn clock_trials_change_only_the_declared_inputs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut job = request();
+    job.request.demo = dir.path().join("local.dem");
+    File::create_new(&job.request.demo)?;
+    let shot = example_shot();
+    for (trial, pulse, rate, lead) in [
+        (Trial::Control, false, false, 8),
+        (Trial::Pulse, true, false, 8),
+        (Trial::Rate, false, true, 8),
+        (Trial::Both, true, true, 8),
+        (Trial::Early, true, true, 275),
+    ] {
+        assert_eq!(
+            (trial.pulse(), trial.rate(), trial.lead(&shot)),
+            (pulse, rate, lead)
+        );
+        job.effect_trial = trial;
+        job.record_playback = false;
+        assert_eq!(job.validate().is_ok(), trial == Trial::Control);
+        job.record_playback = true;
+        job.validate()?;
+        job.measure = false;
+        assert!(job.validate().is_err());
+        job.measure = true;
+    }
+    Ok(())
+}
+#[test]
 fn two_troopers_and_a_hidden_player_are_valid() -> Result<()> {
     verify_fixture(|_, _| {})
 }

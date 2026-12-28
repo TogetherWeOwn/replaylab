@@ -179,6 +179,7 @@ impl Worker {
             width: 1280,
             measure: true,
             record_playback: false,
+            effect_trial: Default::default(),
             no_spectator_glow: no_glow,
             render_set: self.selection.clone(),
             local: None,

@@ -156,6 +156,7 @@ impl Practice {
             width: 1280,
             measure: true,
             record_playback: false,
+            effect_trial: Default::default(),
             no_spectator_glow: true,
             local: Some(local),
             render_set: None,
