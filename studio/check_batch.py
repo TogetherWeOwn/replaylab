@@ -609,8 +609,12 @@ def check():
         assert dataset.current(active) == revision
         assert list((active / "revisions").iterdir()) == [revision]
         assert read(active / "active-classes.json") == read(expanded_profile)["classes"]
+        (active / "active.json").unlink()
+        run("expand", expanded_profile, active, valid=False)
+        assert not (active / "active.json").exists()
         retained.write_bytes(original_proof)
         run("run", expanded_profile, active)
+        assert dataset.current(active) == revision
         run("platform", revision, root / "restored.zip")
 
         legacy = root / "legacy-capture"
@@ -663,6 +667,7 @@ def check():
         run("platform", legacy, root / "held.zip", valid=False)
         run("filter", revision, root / "held-subset", "hero_1", valid=False)
         assert not (root / "held.zip").exists() and not (root / "held-subset").exists()
+
         mixed = root / "wrong-training-image"
         run("run", profile, mixed)
         filtered = mixed / "dataset"

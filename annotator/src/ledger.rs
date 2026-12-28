@@ -356,6 +356,7 @@ pub fn expand(profile: &Path, job: &Path) -> Result<PathBuf> {
         }
     }
     let dest = if keys == current {
+        crate::mask_check::verify_retained(&dir)?;
         dir
     } else {
         publish(job, Some(&dir), None, &keys)?
@@ -522,10 +523,11 @@ fn publish(
             sha(&dest.join("id-map.json"))? == revision && verify(&dest)? == keys,
             "Revision changed"
         );
+        crate::mask_check::verify_retained(&dest)?;
     } else {
+        crate::mask_check::verify_retained(out)?;
         fs::rename(out, &dest)?;
     }
-    crate::mask_check::verify_retained(&dest)?;
     replace(&job.join("active.json"), &json!({"revision":revision}))?;
     Ok(dest)
 }
