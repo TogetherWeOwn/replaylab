@@ -450,14 +450,18 @@ impl Checked {
             .context("Expected single-channel 16-bit pixel IDs")?;
         let capture = source.join("capture");
         if selection.is_some() || required.is_some() || targeted || capture.try_exists()? {
-            self.hidden.extend(depth_check(
-                &capture,
-                row,
-                study,
-                mask,
-                required,
-                selection.as_ref(),
-            )?);
+            let hidden = std::thread::scope(|scope| -> Result<_> {
+                let pixels = std::thread::Builder::new().spawn_scoped(scope, || {
+                    crate::dataset::training_pixels_match(&capture, &image, w)
+                })?;
+                let depth = depth_check(&capture, row, study, mask, required, selection.as_ref());
+                let matched = pixels
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Training pixel check stopped"))??;
+                ensure!(matched, crate::dataset::WRONG_PIXELS);
+                depth
+            })?;
+            self.hidden.extend(hidden);
             self.depth_frames += 1;
         }
         let text = fs::read_to_string(root.join("labels").join(split).join(format!("{id}.txt")))?;
