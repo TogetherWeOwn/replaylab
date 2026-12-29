@@ -40,6 +40,7 @@ fn omissions(n: usize) -> Result<Vec<Vec<u16>>> {
 #[serde(rename_all = "snake_case")]
 enum Study {
     Unchanged,
+    Swap,
     Forward,
     Reverse,
     Watch,
@@ -59,6 +60,13 @@ impl Study {
     fn passes(self, n: usize) -> Result<Vec<Vec<u16>>> {
         ensure!((1..=248).contains(&n), "Unexpected study population");
         match self {
+            Self::Swap => {
+                ensure!(n >= 4, "Need three pairs of omission groups");
+                let mut sets = omissions(n)?;
+                sets.swap(2, 6);
+                sets.swap(3, 7);
+                Ok(sets)
+            }
             Self::Unchanged => Ok(vec![vec![]; 4 + 2 * (n.ilog2() as usize + 1)]),
             Self::Watch | Self::Shift | Self::Only | Self::Steady | Self::Free => {
                 ensure!(n == 153, "Unexpected control size");
@@ -133,6 +141,7 @@ impl<'a> Probes<'a> {
         trial: Trial,
     ) -> Result<Self> {
         let study = match trial {
+            Trial::HoldSwap => Some(Study::Swap),
             Trial::HoldWatch => Some(Study::Watch),
             Trial::HoldShift => Some(Study::Shift),
             Trial::HoldOnly => Some(Study::Only),
@@ -441,6 +450,23 @@ impl Samples for Probes<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn moved_pair_preserves_all_other_measurements() -> Result<()> {
+        assert!(Study::Swap.passes(3).is_err());
+        let ordinary = omissions(153)?;
+        let swapped = Study::Swap.passes(153)?;
+        assert_eq!(swapped.len(), ordinary.len());
+        for (i, group) in swapped.iter().enumerate() {
+            let expected = match i {
+                2 | 3 => i + 4,
+                6 | 7 => i - 4,
+                _ => i,
+            };
+            assert_eq!(group, &ordinary[expected]);
+        }
+        Ok(())
+    }
+
     #[test]
     fn every_draw_control_repeats_the_same_phase_without_omissions() -> Result<()> {
         for study in [

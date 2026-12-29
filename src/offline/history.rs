@@ -61,6 +61,7 @@ pub(crate) enum Trial {
     HoldFlowOpening,
     HoldFlowFull,
     HoldMatch,
+    HoldSwap,
     HoldMatchOpening,
     HoldMatchFull,
     DemoTimer,
@@ -114,7 +115,7 @@ impl Trial {
         self.demo_timer()
             || matches!(
                 self,
-                Self::HoldMatch | Self::HoldMatchOpening | Self::HoldMatchFull
+                Self::HoldMatch | Self::HoldSwap | Self::HoldMatchOpening | Self::HoldMatchFull
             )
     }
     pub fn held_duration(self, frame: f32) -> f32 {
@@ -207,6 +208,7 @@ impl Trial {
             | Self::HoldStop
             | Self::HoldFlow
             | Self::HoldMatch
+            | Self::HoldSwap
             | Self::DemoTimer
             | Self::HoldLocalIndex
             | Self::HoldLocalTimes
