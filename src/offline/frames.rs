@@ -586,6 +586,7 @@ impl Sequence<'_, '_> {
                                 s.measure(p, step - history, &state, &readout)?;
                             }
                             if final_frame.is_none() {
+                                world.monitor.targets(p)?;
                                 image_step = Some(step);
                                 if let Some(trace) = playback.as_deref_mut() {
                                     trace.image(step, &readout);

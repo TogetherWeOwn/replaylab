@@ -141,7 +141,12 @@ unsafe extern "system" fn create_device(_: P) -> bool {
 }
 
 impl Host {
-    pub fn new(files: Installed) -> Result<&'static Self> {
+    pub fn application_modes(&self) -> [bool; 2] {
+        let app = at(&self.application);
+        [method!(app, 22, P) != 0, method!(app, 25, P) != 0]
+    }
+
+    pub fn new(files: Installed, game_modes: bool) -> Result<&'static Self> {
         super::ffi::prepare(&files)?;
         let mut table = [unsupported as *const () as P; 63];
         for i in [20, 21, 23, 25, 35] {
@@ -149,7 +154,11 @@ impl Host {
         }
         table[13] = obtain_loaded as *const () as P;
         table[18] = game_info as *const () as P;
-        table[22] = enabled as *const () as P;
+        table[22] = if game_modes {
+            disabled as *const () as P
+        } else {
+            enabled as *const () as P
+        };
         table[27] = product as *const () as P;
         table[38] = addons as *const () as P;
         table[42] = find_addon as *const () as P;

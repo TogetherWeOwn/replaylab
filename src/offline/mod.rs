@@ -193,13 +193,20 @@ impl Request {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    Replay,
+    Practice,
+    GameModes,
+}
+
 fn with_client<T>(
     game: &Path,
     width: u32,
-    practice: bool,
+    mode: Launch,
     action: impl FnOnce(&start::Runtime, &mut boundary::Offline) -> Result<T>,
 ) -> Result<T> {
-    with_renderer(game, practice, |host, offline| {
+    with_renderer(game, mode, |host, offline| {
         let mut rt = start::Runtime::bind(host)?;
         stage("starting", "playback");
         let session = rt.start(width as usize).and_then(|_| {
@@ -234,7 +241,7 @@ fn verified_installation(
 
 fn with_renderer<T>(
     game: &Path,
-    practice: bool,
+    mode: Launch,
     action: impl FnOnce(&'static host::Host, &mut boundary::Offline) -> Result<T>,
 ) -> Result<T> {
     use ffi::*;
@@ -245,9 +252,9 @@ fn with_renderer<T>(
         "Use the installed Steam game"
     );
     let mut offline = boundary::Offline::new()?;
-    let files = verified_installation(game, practice, &source)?;
+    let files = verified_installation(game, mode == Launch::Practice, &source)?;
     stage("starting", "renderer");
-    let host = host::Host::new(files)?;
+    let host = host::Host::new(files, mode == Launch::GameModes)?;
     let sdl = host.load("SDL3")?;
     let tier = host.load("tier0")?;
     ensure!(
@@ -357,7 +364,7 @@ impl Request {
 pub(crate) fn device_check() -> Result<()> {
     let request: Request = serde_json::from_value(document(Path::new("job.json"))?)?;
     let (shots, path, recording) = request.scene()?;
-    with_client(&request.game, 1280, false, |rt, endpoints| {
+    with_client(&request.game, 1280, Launch::Replay, |rt, endpoints| {
         let shot = &shots[0];
         ensure!(
             rt.host.files.build == shot.build && rt.host.files.version == shot.version,

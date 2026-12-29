@@ -170,7 +170,7 @@ impl Surface {
 }
 const DEPTH_FORMAT: I = 42;
 impl Surface {
-    fn scene_attachment(&self, scene: P) -> Result<P> {
+    fn scratch(&self, scene: P) -> Result<(P, usize)> {
         ensure!(
             read::<u32>(scene + 0x2b88)
                 == unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
@@ -182,8 +182,25 @@ impl Surface {
             (1..=256).contains(&count) && base != 0,
             "No active scratch targets"
         );
+        Ok((base, count as usize))
+    }
+    pub fn target_descriptions(&self, scene: P) -> Result<Vec<([I; 3], [I; 4], u32)>> {
+        let (base, count) = self.scratch(scene)?;
+        Ok((0..count)
+            .map(|i| {
+                let target = base + i * 0x48;
+                (
+                    read::<[I; 3]>(target + 0x18),
+                    read::<[I; 4]>(target + 0x28),
+                    read::<u32>(target + 0x40),
+                )
+            })
+            .collect())
+    }
+    fn scene_attachment(&self, scene: P) -> Result<P> {
+        let (base, count) = self.scratch(scene)?;
         let mut matched = None;
-        for i in 0..count as usize {
+        for i in 0..count {
             let target = base + i * 0x48;
             if read::<[I; 3]>(target + 0x18) == [DEPTH_FORMAT, 0, 13]
                 && read::<[I; 4]>(target + 0x28) == [self.width as I, self.height as I, 3, 4]

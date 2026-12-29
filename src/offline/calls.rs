@@ -7,6 +7,8 @@ use serde::Serialize;
 #[derive(Default, Serialize)]
 pub(super) struct Calls {
     order: String,
+    application: Option<[bool; 2]>,
+    targets: Vec<([I; 3], [I; 4], u32)>,
     elapsed: Vec<f64>,
     parallel: Vec<(f64, f64, f64, f32, u8)>,
     post: Vec<(f64, f32, f32, u8)>,
@@ -33,6 +35,30 @@ impl Monitor {
         }
     }
 
+    pub fn targets(&self, p: &Player) -> Result<()> {
+        if self.trial.inspect() {
+            let mut d = self
+                .calls
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Missing client log"))?
+                .borrow_mut();
+            ensure!(
+                d.application.is_none() && d.targets.is_empty(),
+                "Source frame already observed"
+            );
+            let host = p.rt.host;
+            let fields = host.application_modes();
+            ensure!(
+                fields == [!self.trial.game_modes(), false],
+                "Unexpected mode responses"
+            );
+            d.application = Some(fields);
+            d.targets =
+                p.rt.target()?
+                    .target_descriptions(host.get("SceneSystem_002")?)?;
+        }
+        Ok(())
+    }
     pub fn value(&self) -> Result<serde_json::Value> {
         let data = self
             .calls

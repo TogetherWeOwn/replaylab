@@ -272,6 +272,7 @@ impl CaptureJob {
                 | Trial::HoldSingles
                 | Trial::HoldReverse
                 | Trial::HoldFull
+                | Trial::HoldGameFull
                 | Trial::HoldIntervalFull
                 | Trial::HoldInspectFull => 810,
                 Trial::Longer => 360,
@@ -677,7 +678,12 @@ impl CaptureJob {
         if let Some(selected) = &mut selection {
             selected.resolve(&path, &shots)?;
         }
-        let pending = with_client(&req.game, width, false, |rt, endpoints| {
+        let mode = if self.effect_trial.game_modes() {
+            super::Launch::GameModes
+        } else {
+            super::Launch::Replay
+        };
+        let pending = with_client(&req.game, width, mode, |rt, endpoints| {
             ensure!(
                 first.build == rt.host.files.build && first.version == rt.host.files.version,
                 "Recording targets another game build"

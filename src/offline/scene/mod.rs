@@ -299,7 +299,7 @@ fn segment(folder: PathBuf, begin: usize, end: usize) -> Result<()> {
     let display = Display::restore(&payload, (task.width * task.width * 9 / 16) as usize)?;
     drop(payload);
     let mut draws = layers::Dispatches::default();
-    let result = super::with_renderer(&task.game, false, |host, offline| {
+    let result = super::with_renderer(&task.game, super::Launch::Replay, |host, offline| {
         let mount = materials.verify(host, &world.world)?;
         let adapter = &host.adapter.get().context("No renderer adapter")?.1;
         lighting::observe_materials(host)?;
