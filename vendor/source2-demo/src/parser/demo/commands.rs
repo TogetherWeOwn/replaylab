@@ -10,6 +10,43 @@ use crate::StringTableRow;
 use crate::{HashMap, Interests};
 use std::rc::Rc;
 
+#[cfg(feature = "deadlock")]
+pub(super) enum TableChange {
+    Message(SvcMessages, Vec<u8>),
+    Rows(CDemoStringTables),
+}
+
+#[cfg(feature = "deadlock")]
+impl TableChange {
+    pub(super) fn apply(
+        self,
+        parser: &mut (impl DemoCommands + DemoMessages),
+    ) -> Result<(), ParserError> {
+        match self {
+            Self::Message(kind, data) => parser.on_svc_message(kind, &data),
+            Self::Rows(tables) => parser.dem_string_tables(tables),
+        }
+    }
+}
+
+#[cfg(feature = "deadlock")]
+pub(super) fn collect_tables(
+    packet: &CDemoPacket,
+    payload: &mut Vec<u8>,
+    changes: &mut Vec<TableChange>,
+) -> Result<(), ParserError> {
+    use SvcMessages::{SvcCreateStringTable, SvcUpdateStringTable};
+    let mut frames = SliceReader::new(packet.data());
+    while let Some(id) = frames.read_packet_message_into(payload)? {
+        if let Ok(kind @ (SvcCreateStringTable | SvcUpdateStringTable)) =
+            SvcMessages::try_from(id as i32)
+        {
+            changes.push(TableChange::Message(kind, std::mem::take(payload)));
+        }
+    }
+    Ok(())
+}
+
 pub trait DemoCommands {
     fn dem_send_tables(&mut self, send_tables: CDemoSendTables) -> Result<(), ParserError>;
 
@@ -237,6 +274,16 @@ where
             #[cfg(feature = "deadlock")]
             {
                 self.seek_requires_rewind = true;
+                if let Some(packet) = full_packet.packet {
+                    let mut tables = Vec::new();
+                    collect_tables(&packet, &mut Vec::new(), &mut tables)?;
+                    if !tables.is_empty() {
+                        let observers = std::mem::take(&mut self.observers);
+                        let result = tables.into_iter().try_for_each(|change| change.apply(self));
+                        self.observers = observers;
+                        result?;
+                    }
+                }
             }
         }
 

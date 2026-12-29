@@ -259,27 +259,9 @@ impl<'a, R: BitsReader + MessageReader> Parser<'a, R> {
 
     #[cfg(feature = "deadlock")]
     fn jump_to_checkpoint(&mut self, target: u32) -> Result<(), ParserError> {
+        use super::commands::{collect_tables, TableChange};
         use crate::parser::demo::DemoCommands;
-        use SvcMessages::{SvcCreateStringTable, SvcUpdateStringTable};
-
-        enum TableChange {
-            Message(SvcMessages, Vec<u8>),
-            Rows(CDemoStringTables),
-        }
-
         let mut payload = Vec::new();
-        let mut collect =
-            |packet: &CDemoPacket, changes: &mut Vec<TableChange>| -> Result<(), ParserError> {
-                let mut frames = SliceReader::new(packet.data());
-                while let Some(id) = frames.read_packet_message_into(&mut payload)? {
-                    if let Ok(kind @ (SvcCreateStringTable | SvcUpdateStringTable)) =
-                        SvcMessages::try_from(id as i32)
-                    {
-                        changes.push(TableChange::Message(kind, mem::take(&mut payload)));
-                    }
-                }
-                Ok(())
-            };
         let mut pending = Vec::new();
         let mut next = self.reader.position();
         let mut end = next;
@@ -292,7 +274,7 @@ impl<'a, R: BitsReader + MessageReader> Parser<'a, R> {
             match message.msg_type {
                 EDemoCommands::DemPacket | EDemoCommands::DemSignonPacket => {
                     let packet = CDemoPacket::decode(message.buf.as_slice())?;
-                    collect(&packet, &mut pending)?;
+                    collect_tables(&packet, &mut payload, &mut pending)?;
                     continue;
                 }
                 EDemoCommands::DemStringTables => {
@@ -311,14 +293,11 @@ impl<'a, R: BitsReader + MessageReader> Parser<'a, R> {
                     self.dem_string_tables(tables)?;
                 }
                 if let Some(packet) = previous.packet {
-                    collect(&packet, &mut embedded)?;
+                    collect_tables(&packet, &mut payload, &mut embedded)?;
                 }
             }
             for change in embedded.into_iter().chain(pending.drain(..)) {
-                match change {
-                    TableChange::Message(kind, data) => self.on_svc_message(kind, &data)?,
-                    TableChange::Rows(tables) => self.dem_string_tables(tables)?,
-                }
+                change.apply(self)?;
             }
             let full = CDemoFullPacket::decode(message.buf.as_slice())?;
             Self::validate_checkpoint(&full)?;

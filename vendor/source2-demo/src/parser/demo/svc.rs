@@ -112,7 +112,13 @@ where
         string_table: CSvcMsgUpdateStringTable,
     ) -> Result<(), ParserError> {
         let modified = {
-            let table = &mut self.context.string_tables.tables[string_table.table_id() as usize];
+            let id = string_table.table_id();
+            let table = self
+                .context
+                .string_tables
+                .tables
+                .get_mut(id as usize)
+                .ok_or(crate::error::StringTableError::TableNotFoundById(id))?;
 
             table.parse(
                 &mut self.context.baselines,
