@@ -45,6 +45,12 @@ jobs:
       - run: rustup toolchain install "$RUST" --profile minimal --component clippy --no-self-update && rustup default "$RUST"
       - run: cargo test --locked --release
       - run: cargo test --locked --release --example replay_roundtrip
+      - name: Deadlock recording reader
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: cargo test --manifest-path vendor/source2-demo/Cargo.toml --release --no-default-features --features deadlock,entity-field-updates --lib
+      - name: Replay timing
+        run: cargo test --manifest-path timing/Cargo.toml --locked --release
       - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: cargo build --locked --release
       - name: Paired dataset tests with the built executable
