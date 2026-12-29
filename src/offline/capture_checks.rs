@@ -61,6 +61,43 @@ fn example_shot() -> Shot {
     }
 }
 
+#[test]
+fn original_cameras_use_game_timing_without_extending_the_seek() -> Result<()> {
+    let shot = example_shot();
+    assert_eq!(shot.lead(), 8);
+    assert!(use_game_timing(std::slice::from_ref(&shot), true)?);
+    let mut other = shot.clone();
+    other.view = Some(37);
+    assert!(use_game_timing(&[shot.clone(), other], true)?);
+    assert!(!use_game_timing(std::slice::from_ref(&shot), false)?);
+    for (build, version) in [(27671643, 6962), (27678042, 6964), (27671643, 6965)] {
+        let mut old = shot.clone();
+        old.build = build;
+        old.version = version;
+        assert!(!use_game_timing(&[old], true)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_long_orb_events_use_game_timing_and_require_one_original_view() -> Result<()> {
+    let mut shot = example_shot();
+    shot.tick = 3000;
+    shot.engine_tick = 5000;
+    shot.unit.event = Some(super::super::plan::Event {
+        identity: "orb_window".into(),
+        tick: shot.tick,
+        engine_tick: shot.engine_tick,
+        seek_tick: None,
+    });
+    assert!(!use_game_timing(std::slice::from_ref(&shot), true)?);
+    shot.unit.event.as_mut().unwrap().seek_tick = Some(2725);
+    assert!(use_game_timing(std::slice::from_ref(&shot), true)?);
+    assert!(use_game_timing(std::slice::from_ref(&shot), false).is_err());
+    assert!(use_game_timing(&[shot.clone(), shot], true).is_err());
+    Ok(())
+}
+
 fn verify_fixture(change: impl FnOnce(&mut Value, &mut Value)) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

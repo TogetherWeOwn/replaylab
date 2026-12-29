@@ -123,6 +123,20 @@ pub(crate) struct CaptureJob {
     #[serde(default)]
     pub(crate) local: Option<CameraSet>,
 }
+fn use_game_timing(shots: &[Shot], public: bool) -> Result<bool> {
+    let first = &shots[0];
+    if first.lead() > WARMUP {
+        ensure!(
+            public && shots.len() == 1,
+            "Orb timing requires one original view"
+        );
+        return Ok(true);
+    }
+    Ok(public
+        && first.unit.event.is_none()
+        && (first.build, first.version) == ReplayTiming::PROFILE)
+}
+
 fn target(dir: &Path, shots: &[Shot], index: usize) -> Result<PathBuf> {
     Ok(if shots.len() == 1 {
         dir.to_owned()
@@ -578,11 +592,7 @@ impl CaptureJob {
                 !self.no_spectator_glow || public || (local.is_some() && rt.host.files.extended),
                 "Unsupported original recording"
             );
-            let mut timing = if first.lead() > WARMUP {
-                ensure!(
-                    public && shots.len() == 1,
-                    "Orb timing requires one original view"
-                );
+            let mut timing = if use_game_timing(&shots, public)? {
                 Some(ReplayTiming::from_game(rt)?)
             } else {
                 None
