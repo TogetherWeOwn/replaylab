@@ -450,22 +450,29 @@ impl Sequence<'_, '_> {
                 );
                 let mut advance = Advance::Held;
                 if trial.held_frames() {
+                    let duration = trial.held_duration(frame_time);
+                    if trial.match_clock() {
+                        ensure!(
+                            p.replay_hold()? == [true, true, false],
+                            "Lost match pause at {step}"
+                        );
+                    }
                     world.replay_fraction(0.)?;
                     if inspect {
                         advance = Advance::Inspect;
                     } else if trial.held_ticks() && step % 2 == 1 {
                         let same = world.sync_recording()?;
-                        world.advance_recording(same, false, 0., true)?;
+                        world.advance_recording(same, false, duration, true)?;
                         advance = Advance::PausedCommand;
                     } else {
-                        world.replay_frame(0.)?;
+                        world.replay_frame(duration)?;
                         advance = Advance::PausedFrame;
                     }
                     ensure!(
                         p.relative() == shot.tick
                             && p.tick() == shot.engine_tick
                             && float(p.local + 0xc0) * 64. == shot.engine_tick as f32
-                            && float(p.local + 0xc4) == 0.,
+                            && float(p.local + 0xc4) == duration,
                         "Pause moved the simulation at frame {step}"
                     );
                 } else if intermediate {

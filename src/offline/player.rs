@@ -863,13 +863,10 @@ impl<'a> World<'a> {
         let (index, durations, clocks) = match self.trial {
             Trial::HoldLocalIndex => (true, false, false),
             Trial::HoldLocalTimes => (false, true, false),
-            Trial::HoldStop
-            | Trial::HoldFlow
-            | Trial::HoldFlowOpening
-            | Trial::HoldFlowFull
-            | Trial::HoldLocalFrame
-            | Trial::HoldLocalOpening
-            | Trial::HoldLocalFull => (true, true, true),
+            trial if trial.hold_demo() => (true, true, true),
+            Trial::HoldLocalFrame | Trial::HoldLocalOpening | Trial::HoldLocalFull => {
+                (true, true, true)
+            }
             _ => return Ok(()),
         };
         p.verify()?;

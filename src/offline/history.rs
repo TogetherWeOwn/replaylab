@@ -60,6 +60,9 @@ pub(crate) enum Trial {
     HoldFlow,
     HoldFlowOpening,
     HoldFlowFull,
+    HoldMatch,
+    HoldMatchOpening,
+    HoldMatchFull,
     HoldLocalIndex,
     HoldLocalTimes,
     HoldLocalFrame,
@@ -98,31 +101,38 @@ impl Trial {
     pub fn hold_demo(self) -> bool {
         self == Self::HoldStop || self.flow()
     }
-    pub fn flow(self) -> bool {
+    pub fn match_clock(self) -> bool {
         matches!(
             self,
-            Self::HoldFlow | Self::HoldFlowOpening | Self::HoldFlowFull
+            Self::HoldMatch | Self::HoldMatchOpening | Self::HoldMatchFull
         )
     }
+    pub fn held_duration(self, frame: f32) -> f32 {
+        if self.match_clock() { frame } else { 0. }
+    }
+    pub fn flow(self) -> bool {
+        self.match_clock()
+            || matches!(
+                self,
+                Self::HoldFlow | Self::HoldFlowOpening | Self::HoldFlowFull
+            )
+    }
     pub fn fixed_interval(self) -> bool {
-        matches!(
-            self,
-            Self::HoldStop
-                | Self::HoldFlow
-                | Self::HoldFlowOpening
-                | Self::HoldFlowFull
-                | Self::HoldLocalIndex
-                | Self::HoldLocalTimes
-                | Self::HoldLocalFrame
-                | Self::HoldLocalFull
-                | Self::HoldLocalOpening
-                | Self::HoldInterval
-                | Self::HoldIntervalOpening
-                | Self::HoldIntervalFull
-                | Self::HoldGame
-                | Self::HoldGameOpening
-                | Self::HoldGameFull
-        )
+        self.hold_demo()
+            || matches!(
+                self,
+                Self::HoldLocalIndex
+                    | Self::HoldLocalTimes
+                    | Self::HoldLocalFrame
+                    | Self::HoldLocalFull
+                    | Self::HoldLocalOpening
+                    | Self::HoldInterval
+                    | Self::HoldIntervalOpening
+                    | Self::HoldIntervalFull
+                    | Self::HoldGame
+                    | Self::HoldGameOpening
+                    | Self::HoldGameFull
+            )
     }
     pub fn keep_frame(self) -> bool {
         matches!(
@@ -186,6 +196,7 @@ impl Trial {
             | Self::HoldGame
             | Self::HoldStop
             | Self::HoldFlow
+            | Self::HoldMatch
             | Self::HoldLocalIndex
             | Self::HoldLocalTimes
             | Self::HoldLocalFrame
@@ -195,6 +206,7 @@ impl Trial {
             | Self::Clocked
             | Self::HoldGameOpening
             | Self::HoldFlowOpening
+            | Self::HoldMatchOpening
             | Self::HoldLocalOpening
             | Self::HoldIntervalOpening
             | Self::HoldInspectOpening
@@ -203,6 +215,7 @@ impl Trial {
             Self::Whole
             | Self::HoldGameFull
             | Self::HoldFlowFull
+            | Self::HoldMatchFull
             | Self::HoldLocalFull
             | Self::HoldIntervalFull
             | Self::HoldInspectFull
@@ -505,7 +518,9 @@ impl Playback {
                     && step.client_ticks
                         == f64::from(step.engine) + f64::from(trial.position(index, lead))
                     && step.effect_seconds.is_finite()
-                    && (!trial.continuous() || step.effect_seconds == 0.)
+                    && (!trial.continuous()
+                        || step.effect_seconds
+                            == trial.held_duration(trial.seconds(self.interval)))
                     && (!matches!(action, Advance::Replay | Advance::Intermediate)
                         || step.effect_seconds == trial.seconds(self.interval))
                     && (action != Advance::Pause || step.effect_seconds == 0.),
