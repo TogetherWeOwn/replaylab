@@ -388,12 +388,36 @@ impl<'a> Player<'a> {
         );
         let mut times = Vec::new();
         let initial = self.tick();
+        let network = self.rt.host.get(NETWORK)?;
+        let observed = || {
+            (
+                method!(network, 57, I),
+                int(self.demo + 0x204),
+                int(self.demo + 0x22c),
+                int(self.local + 0x238),
+                int(self.local + 0x3a0),
+                int(self.local + 0x3a4),
+                self.tick(),
+            )
+        };
+        let startup = observed();
         for n in 1..=2 * (stop - 1) {
             let fraction = if n % 2 == 1 { 0.5 } else { 0. };
             world.replay_fraction(fraction)?;
             if n % 2 == 0 {
-                self.next()
-                    .with_context(|| format!("Opening delivery {n}"))?;
+                let before = observed();
+                let mut packet = self.packet()?;
+                if packet == 0 {
+                    self.pump()?;
+                    packet = self.packet()?;
+                }
+                ensure!(
+                    packet != 0,
+                    "Opening waiting at {n} started {startup:?} before {before:?} after {:?}",
+                    observed()
+                );
+                self.deliver(packet)
+                    .with_context(|| format!("Opening delivery {n} at {before:?}"))?;
                 self.pump()?;
             }
             if n == 1 || n % 2 == 0 {
