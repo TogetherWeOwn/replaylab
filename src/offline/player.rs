@@ -377,20 +377,34 @@ impl<'a> Player<'a> {
         ensure!(method!(self.jobs[5],3,I,I=>0) == 1, "Replay did not resume");
         Ok(names)
     }
-    fn pause_recording(&self) -> Result<()> {
+    fn verify_demo_route(&self) -> Result<()> {
         self.verify()?;
         let demo = self.demo;
         let base = self.rt.base;
         ensure!(
             ptr(demo) == base + 0x4d9ed8
-                && ptr(base + 0x8b3fb0) == self.local
-                && int(demo + 0x10) == 0
                 && slot(demo, 12) == base + 0x34c30
-                && slot(demo, 18) == base + 0x346c0
-                && !flag(self.local + 0x2a5)
-                && !method!(demo, 12, B),
-            "Expected an active offline recording before pause"
+                && slot(demo, 18) == base + 0x346c0,
+            "Unexpected demo player"
         );
+        let local = ptr(base + 0x8b3fb0);
+        let mode = int(demo + 0x10);
+        let flags = [
+            flag(demo + 0x1231),
+            flag(self.local + 0x2a5),
+            method!(demo, 12, B),
+        ];
+        ensure!(
+            local == self.local && mode == 0 && flags == [false; 3],
+            "Unconfirmed demo route (present {}, local {}, mode {mode}, paused {flags:?})",
+            local != 0,
+            local == self.local,
+        );
+        Ok(())
+    }
+    fn pause_recording(&self) -> Result<()> {
+        self.verify_demo_route()?;
+        let demo = self.demo;
         let current = self.tick();
         method!(demo,18,(),f32=>0.);
         self.verify()?;
@@ -440,6 +454,10 @@ impl<'a> Player<'a> {
             trial.history_frames() <= total,
             "Opening shorter than output interval"
         );
+        if trial.hold_demo() {
+            self.verify_demo_route()
+                .context("Unconfirmed recording at the opening")?;
+        }
         world.monitor.opening_boundary(true)?;
         let mut clock = trial
             .host_clock()
