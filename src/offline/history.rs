@@ -56,6 +56,11 @@ pub(crate) enum Trial {
     HoldGame,
     HoldGameOpening,
     HoldGameFull,
+    HoldLocalIndex,
+    HoldLocalTimes,
+    HoldLocalFrame,
+    HoldLocalFull,
+    HoldLocalOpening,
     HoldIntervalOpening,
     HoldIntervalFull,
     HoldInspectOpening,
@@ -89,7 +94,12 @@ impl Trial {
     pub fn fixed_interval(self) -> bool {
         matches!(
             self,
-            Self::HoldInterval
+            Self::HoldLocalIndex
+                | Self::HoldLocalTimes
+                | Self::HoldLocalFrame
+                | Self::HoldLocalFull
+                | Self::HoldLocalOpening
+                | Self::HoldInterval
                 | Self::HoldIntervalOpening
                 | Self::HoldIntervalFull
                 | Self::HoldGame
@@ -157,17 +167,22 @@ impl Trial {
             | Self::HoldFree
             | Self::HoldModes
             | Self::HoldGame
+            | Self::HoldLocalIndex
+            | Self::HoldLocalTimes
+            | Self::HoldLocalFrame
             | Self::HoldInterval
             | Self::HoldOutput => 16,
             Self::OpeningOutput
             | Self::Clocked
             | Self::HoldGameOpening
+            | Self::HoldLocalOpening
             | Self::HoldIntervalOpening
             | Self::HoldInspectOpening
             | Self::HoldOpening => 512,
             Self::ExtendedOutput | Self::Longer => 4095,
             Self::Whole
             | Self::HoldGameFull
+            | Self::HoldLocalFull
             | Self::HoldIntervalFull
             | Self::HoldInspectFull
             | Self::HoldFull => 18405,

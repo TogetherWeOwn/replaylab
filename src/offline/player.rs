@@ -425,8 +425,7 @@ impl<'a> Player<'a> {
         for n in 1..=total {
             if let Some(clock) = clock.as_mut() {
                 let t = clock.sample(n)?;
-                world.monitor.sample_time(t.number, t.elapsed)?;
-                world.timing.set(Some(t));
+                world.begin_frame(t, n.is_multiple_of(2))?;
             }
             let last = n == 2 * stop + 1;
             let fraction = if !last && n % 2 == 1 { 0.5 } else { 0. };
@@ -793,17 +792,70 @@ pub(super) struct World<'a> {
     pub player: Player<'a>,
     pub session: P,
     pub monitor: super::calls::Monitor,
+    trial: super::history::Trial,
     pub timing: std::cell::Cell<Option<LoopTime>>,
     continuation: std::cell::Cell<Option<ElapsedClock>>,
     context: Box<[u64; 12]>,
     pub groups: Vec<String>,
 }
 impl<'a> World<'a> {
+    fn client_time(&self, time: LoopTime, tick: bool) -> Result<()> {
+        use super::history::Trial;
+        let p = &self.player;
+        let (index, durations, clocks) = match self.trial {
+            Trial::HoldLocalIndex => (true, false, false),
+            Trial::HoldLocalTimes => (false, true, false),
+            Trial::HoldLocalFrame | Trial::HoldLocalOpening | Trial::HoldLocalFull => {
+                (true, true, true)
+            }
+            _ => return Ok(()),
+        };
+        p.verify()?;
+        ensure!(
+            p.local.is_multiple_of(8)
+                && ptr(p.rt.client.loop_state) == p.local + 0x90
+                && slot(p.local, 73) == p.rt.base + 0x6a020
+                && slot(p.local, 74) == p.rt.base + 0x6a030
+                && slot(p.local, 11) == p.rt.base + 0x5d670,
+            "Local clock inputs unavailable"
+        );
+        let value = time.elapsed as f32;
+        ensure!(
+            self.monitor.enabled()
+                && time.number > 0
+                && value.is_finite()
+                && value >= 0.
+                && time.duration == 1. / 128.
+                && float(p.local + 0xe4) == 1. / 64.,
+            "Unexpected fixed-rate client frame"
+        );
+        // engine2's frame accumulator populates these inputs in its own local
+        // client before the two fraction setters. Simulation time remains the client's.
+        unsafe {
+            if index {
+                ((p.local + 0x94) as *mut I).write(time.number - 1);
+            }
+            if durations {
+                ((p.local + 0x98) as *mut [f32; 2]).write([time.duration; 2]);
+            }
+            if clocks {
+                ((p.local + 0x90) as *mut f32).write(value);
+                ((p.local + 0xa8) as *mut I).write(I::from(tick));
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_frame(&self, t: LoopTime, tick: bool) -> Result<()> {
+        self.monitor.sample_time(t.number, t.elapsed)?;
+        self.client_time(t, tick)?;
+        self.timing.set(Some(t));
+        Ok(())
+    }
     pub fn paused_time(&self, n: u32) -> Result<()> {
         let mut clock = self.continuation.take().context("Missing opening timer")?;
         let t = clock.sample(n)?;
-        self.monitor.sample_time(t.number, t.elapsed)?;
-        self.timing.set(Some(t));
+        self.begin_frame(t, false)?;
         self.continuation.set(Some(clock));
         Ok(())
     }
@@ -869,6 +921,7 @@ impl<'a> World<'a> {
             session,
             context,
             monitor: super::calls::Monitor::new(entry.trace, entry.trial),
+            trial: entry.trial,
             timing: std::cell::Cell::new(None),
             continuation: std::cell::Cell::new(None),
             groups,
