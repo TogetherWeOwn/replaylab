@@ -2420,3 +2420,32 @@ fn jump_keeps_the_table_defined_inside_the_first_checkpoint() {
     assert_eq!(table.name(), "first");
     assert_eq!(table.get_row(0).unwrap().key(), "a");
 }
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn ordinary_checkpoint_defines_tables_after_playback_has_started() {
+    use crate::proto::CDemoFullPacket;
+    let first = CDemoFullPacket {
+        string_table: None,
+        packet: Some(CDemoPacket::decode(create_table_packet("first").as_slice()).unwrap()),
+    };
+    let demo = replay_with_playback_ticks(
+        12,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (
+                EDemoCommands::DemPacket,
+                1,
+                demo_packet_payload(&[(4090, &[])]),
+            ),
+            (EDemoCommands::DemFullPacket, 2, first.encode_to_vec()),
+            (EDemoCommands::DemPacket, 3, table_key_update(0)),
+        ],
+    );
+    let mut p = Parser::from_slice(&demo).unwrap();
+    p.register_observer::<StringTableStateObserver>();
+    p.run_to_tick(3).unwrap();
+    let table = p.context().string_tables().get_by_name("first").unwrap();
+    assert_eq!(table.index(), 0);
+    assert_eq!(table.iter().next().unwrap().key(), "k");
+}
