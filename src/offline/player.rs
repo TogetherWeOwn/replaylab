@@ -721,6 +721,7 @@ impl<'a> Player<'a> {
 pub(super) struct World<'a> {
     pub player: Player<'a>,
     pub session: P,
+    pub monitor: super::calls::Monitor,
     context: Box<[u64; 12]>,
     pub groups: Vec<String>,
 }
@@ -728,7 +729,7 @@ impl<'a> World<'a> {
     pub fn ctx(&self) -> P {
         at(&*self.context)
     }
-    fn activate(player: Player<'a>, groups: Vec<String>) -> Result<Self> {
+    fn activate(player: Player<'a>, groups: Vec<String>, entry: &Entry) -> Result<Self> {
         let rt = player.rt;
         let target = rt.target()?;
         let ns = rt.host.get(NETWORK)?;
@@ -786,6 +787,7 @@ impl<'a> World<'a> {
             player,
             session,
             context,
+            monitor: super::calls::Monitor::new(entry.trace, entry.trial),
             groups,
         })
     }
@@ -841,7 +843,7 @@ impl<'a> World<'a> {
         ensure!(flag(p.jobs[2] + 0x68), "Missing startup resources");
         stage("loading", "map");
         let groups = p.world_groups(recording.level, shot.build)?;
-        let mut world = Self::activate(p, groups)?;
+        let mut world = Self::activate(p, groups, &entry)?;
         let run = || -> Result<T> {
             ensure!(
                 ptr(rt.loop_obj + 0x60) == world.session

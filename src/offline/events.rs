@@ -18,8 +18,20 @@ macro_rules! event{
         ensure!(call!($world.player.rt.base+$rva,P,P=>data,P=>$world.ctx() $(,$t=>$value)*)==data,"Invalid client event");
     }
 }
+trait Snapshot {
+    fn before(&self) -> Option<[u8; 144]> {
+        None
+    }
+}
+impl Snapshot for Event {
+    fn before(&self) -> Option<[u8; 144]> {
+        Some(self.0)
+    }
+}
+impl Snapshot for bool {}
+impl Snapshot for i32 {}
 impl World<'_> {
-    fn dispatch<T>(&self, rva: P, payload: &mut T, expected: &str) -> Result<()> {
+    fn dispatch<T: Snapshot>(&self, rva: P, payload: &mut T, expected: &str) -> Result<()> {
         let p = &self.player;
         let base = p.rt.base;
         let token = ptr(base + rva);
@@ -27,12 +39,17 @@ impl World<'_> {
             token != 0 && cstring(ptr(base + rva + 8))? == expected,
             "Unregistered event {expected}"
         );
+        let input = if self.monitor.enabled() {
+            payload.before()
+        } else {
+            None
+        };
         ensure!(
             call!(base+0x46b20,B,P=>p.dispatcher,P=>out(payload),P=>0,P=>token)
                 && !shown(p.rt.target()?.hwnd),
             "Client stopped during {expected}"
         );
-        Ok(())
+        self.monitor.accepted(expected, input, p)
     }
     fn advance_event(&self) -> Event {
         let mut event = Event::new();
@@ -124,7 +141,7 @@ impl World<'_> {
         Ok(())
     }
     pub fn simulate_frame(&self, interval: f32) -> Result<()> {
-        event!(simulate,self,0x21d660,f32=>interval,f32=>0.,B=>false);
+        event!(simulate,self,0x21d660,f32=>interval,f32=>self.monitor.duration(interval),B=>false);
         self.dispatch(0x5b8d80, &mut simulate, "EventClientFrameSimulate_t")
     }
     fn time(&self) -> f32 {

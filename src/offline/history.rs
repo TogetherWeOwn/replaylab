@@ -32,6 +32,8 @@ pub(crate) enum Trial {
     Scheduled,
     Opening,
     Continuous,
+    FrameDuration,
+    ScheduledDuration,
     NonRendered,
     Prepared,
     Surface,
@@ -47,12 +49,21 @@ impl Trial {
         matches!(self, Self::Surface | Self::Approach | Self::PacketDraw)
     }
     pub fn continuous(self) -> bool {
-        self.draw_history() || matches!(self, Self::Continuous | Self::NonRendered | Self::Prepared)
+        self.draw_history()
+            || matches!(
+                self,
+                Self::Continuous | Self::FrameDuration | Self::NonRendered | Self::Prepared
+            )
     }
     pub fn simulated_stops(self) -> bool {
         matches!(
             self,
-            Self::Scheduled | Self::Opening | Self::PauseSim | Self::PausePre | Self::PauseBoth
+            Self::Scheduled
+                | Self::ScheduledDuration
+                | Self::Opening
+                | Self::PauseSim
+                | Self::PausePre
+                | Self::PauseBoth
         )
     }
     pub fn repeat_pause(self) -> bool {

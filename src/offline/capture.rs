@@ -729,6 +729,9 @@ impl CaptureJob {
                             let mut row = json!({"schema":1,"use":"review_only","source":shot,"frame":result.frame,"index":meta,"endpoint_checks":endpoints.checks-start+4,
                       "rgba_sha256":digest(&result.pixels),"png_sha256":sha(&image)?,"labels_produced":false,"width":width,"height":height,
                       "pipeline":"Citadel","client_profile":digest(files::PROFILES),"render_profile":digest(files::CORE)});
+                            if self.record_playback {
+                                row["client_calls"] = world.monitor.value()?;
+                            }
                             if self.effect_trial != Trial::Control {
                                 row["effect_trial"] = json!(self.effect_trial);
                             }

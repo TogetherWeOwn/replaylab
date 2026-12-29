@@ -9,6 +9,7 @@ mod practice_server;
 pub(crate) use practice::PracticeCommand;
 pub(crate) use practice::record_worker;
 mod boundary;
+mod calls;
 mod capture;
 mod color;
 mod diagnostics;
