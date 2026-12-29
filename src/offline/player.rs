@@ -529,11 +529,33 @@ impl<'a> Player<'a> {
             .as_ref()
             .is_some_and(|jump| !jump.opening.is_empty())
         {
-            stage("seeking", "after opening");
+            stage(
+                "seeking",
+                &format!(
+                    "after opening {:?}",
+                    (
+                        self.relative(),
+                        int(self.local + 0x238),
+                        int(self.local + 0x3a0),
+                        int(self.local + 0x3a4)
+                    )
+                ),
+            );
         }
         let mut stops = 0u32;
         method!(self.demo,19,(),u32=>target,I=>0);
+        let detailed = entry.trial == super::history::Trial::Opening;
         for i in 0..=recording.last_tick {
+            if detailed && (i < 100 || i % 100 == 0) {
+                stage(
+                    "reading jump packet",
+                    &format!(
+                        "{i} after {} in {}",
+                        self.relative(),
+                        int(self.local + 0x238)
+                    ),
+                );
+            }
             let mut packet = self.packet()?;
             let resource_pause = packet == 0;
             if resource_pause {
@@ -580,6 +602,16 @@ impl<'a> Player<'a> {
                 packet = self.packet()?;
             }
             ensure!(packet != 0, "Ended before the requested frame");
+            if detailed && (i < 100 || i % 100 == 0) {
+                stage(
+                    "delivering jump packet",
+                    &format!(
+                        "{i} after {} in {}",
+                        self.relative(),
+                        int(self.local + 0x238)
+                    ),
+                );
+            }
             self.deliver(packet)?;
             if grouped {
                 ensure!(
