@@ -41,6 +41,10 @@ pub(crate) enum Trial {
     HoldFrames,
     HoldTicks,
     HoldOutput,
+    HoldRender,
+    HoldInspect,
+    HoldInspectOpening,
+    HoldInspectFull,
     HoldOpening,
     HoldFull,
     Clocked,
@@ -61,8 +65,17 @@ pub(crate) enum Trial {
 }
 
 impl Trial {
+    pub fn keep_frame(self) -> bool {
+        matches!(
+            self,
+            Self::HoldInspect | Self::HoldInspectOpening | Self::HoldInspectFull
+        )
+    }
+    pub fn inspect(self) -> bool {
+        self.keep_frame() || self == Self::HoldRender
+    }
     pub fn all_output(self) -> bool {
-        matches!(self, Self::HoldOutput | Self::HoldOpening | Self::HoldFull)
+        self.inspect() || matches!(self, Self::HoldOutput | Self::HoldOpening | Self::HoldFull)
     }
     pub fn held_ticks(self) -> bool {
         self.all_output() || self == Self::HoldTicks
@@ -89,10 +102,14 @@ impl Trial {
             | Self::HoldTime
             | Self::HoldFrames
             | Self::HoldTicks
+            | Self::HoldRender
+            | Self::HoldInspect
             | Self::HoldOutput => 16,
-            Self::OpeningOutput | Self::Clocked | Self::HoldOpening => 512,
+            Self::OpeningOutput | Self::Clocked | Self::HoldInspectOpening | Self::HoldOpening => {
+                512
+            }
             Self::ExtendedOutput | Self::Longer => 4095,
-            Self::Whole | Self::HoldFull => 18405,
+            Self::Whole | Self::HoldInspectFull | Self::HoldFull => 18405,
             _ => 0,
         }
     }
@@ -232,6 +249,7 @@ pub(super) enum Advance {
     Pause,
     PausedFrame,
     PausedCommand,
+    Inspect,
     Held,
 }
 
@@ -368,6 +386,7 @@ impl Playback {
             };
             let intermediate = trial.reuses_packet(index, lead);
             let action = match (index <= lead, shot.lead() > WARMUP || trial.pulse()) {
+                (_, _) if trial.inspect() && index > self.image_step => Advance::Inspect,
                 (_, _) if trial.held_ticks() && index % 2 == 1 => Advance::PausedCommand,
                 (_, _) if trial.held_frames() => Advance::PausedFrame,
                 (_, _) if trial.continuous() => Advance::Held,

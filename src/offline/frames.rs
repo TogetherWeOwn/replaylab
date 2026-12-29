@@ -390,11 +390,14 @@ impl Sequence<'_, '_> {
         let mut arrival = None;
         let mut first_seen = None;
         let mut final_frame = None;
+        let mut image_step = None;
         let mut step = 0;
         let started = playback.as_ref().map(|_| std::time::Instant::now());
         stage("rendering", "settled camera");
         loop {
             endpoints.check()?;
+            let inspect = trial.inspect() && image_step.is_some();
+            let repeat = inspect && trial.keep_frame();
             if trial.held_clock() {
                 ensure!(
                     arrived
@@ -404,7 +407,9 @@ impl Sequence<'_, '_> {
                         && probe_step(history, step) == Some(step),
                     "Expected one fixed pause"
                 );
-                world.paused_time(2 * shot.tick + 2 + step)?;
+                if !repeat {
+                    world.paused_time(2 * shot.tick + 2 + step)?;
+                }
             }
             if let Some(h) = self.held
                 && step == 0
@@ -446,7 +451,9 @@ impl Sequence<'_, '_> {
                 let mut advance = Advance::Held;
                 if trial.held_frames() {
                     world.replay_fraction(0.)?;
-                    if trial.held_ticks() && step % 2 == 1 {
+                    if inspect {
+                        advance = Advance::Inspect;
+                    } else if trial.held_ticks() && step % 2 == 1 {
                         let same = world.sync_recording()?;
                         world.advance_recording(same, false, 0., true)?;
                         advance = Advance::PausedCommand;
@@ -513,7 +520,12 @@ impl Sequence<'_, '_> {
                     } else {
                         offset
                     };
-                    world.pre_output((before + step) as I, duration)?;
+                    let requested = if repeat {
+                        image_step.context("No image to inspect")?
+                    } else {
+                        step
+                    };
+                    world.pre_output((before + requested) as I, duration)?;
                 }
                 if step == pose_start + trial.arrival(3) && !follow {
                     observer.roam(rt, shot.pose)?;
@@ -574,6 +586,7 @@ impl Sequence<'_, '_> {
                                 s.measure(p, step - history, &state, &readout)?;
                             }
                             if final_frame.is_none() {
+                                image_step = Some(step);
                                 if let Some(trace) = playback.as_deref_mut() {
                                     trace.image(step, &readout);
                                 }

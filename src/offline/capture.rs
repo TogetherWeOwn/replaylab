@@ -268,7 +268,7 @@ impl CaptureJob {
             "render-frame-worker",
             &job,
             match self.effect_trial {
-                Trial::Whole | Trial::HoldFull => 810,
+                Trial::Whole | Trial::HoldFull | Trial::HoldInspectFull => 810,
                 Trial::Longer => 360,
                 _ => 210 + (if local.is_some() { 180 } else { 60 }) * (shots.len() - 1) as u32,
             },
