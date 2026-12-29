@@ -2351,9 +2351,11 @@ fn jump_keeps_updates_to_tables_absent_from_partial_snapshots() {
             .collect::<Vec<_>>()
     };
     p.run_to_tick(7).unwrap();
-    assert_eq!(keys(p.context()), ["k", "b"]);
+    assert_eq!(keys(p.context()), ["k", "b", "c"]);
+    assert_eq!(p.context().net_tick(), u32::MAX);
     p.jump_to_tick(7).unwrap();
     assert_eq!(keys(p.context()), ["k", "b", "c"]);
+    assert_eq!(p.context().net_tick(), 203);
     p.jump_to_tick(3).unwrap();
     assert_eq!(keys(p.context()), ["k"]);
 }
@@ -2506,8 +2508,9 @@ fn entity_create_packet_message(entries: &[(u32, u32)]) -> Vec<u8> {
                 let bytes = bits.to_le_bytes();
                 let mut reader = SliceReader::new(&bytes);
                 let op = codec.read_op(&mut reader);
-                (op == FieldOp::FieldPathEncodeFinish && reader.bit_reader.bits_remaining() == Some(32 - len as usize))
-                    .then_some((bits, len))
+                (op == FieldOp::FieldPathEncodeFinish
+                    && reader.bit_reader.bits_remaining() == Some(32 - len as usize))
+                .then_some((bits, len))
             })
         })
         .expect("find FieldPathEncodeFinish code");
@@ -2731,10 +2734,7 @@ fn ordinary_playback_applies_table_changes_from_skipped_checkpoints_and_preserve
         "k"
     );
     assert_eq!(p.context().net_tick(), 102);
-    assert_eq!(
-        p.context().entities().get_by_index(0).unwrap().serial(),
-        11
-    );
+    assert_eq!(p.context().entities().get_by_index(0).unwrap().serial(), 11);
     assert!(p.context().entities().get_by_index(1).is_err());
     assert_eq!(
         obs.borrow().entity_events,
@@ -2743,14 +2743,8 @@ fn ordinary_playback_applies_table_changes_from_skipped_checkpoints_and_preserve
 
     p.jump_to_tick(4).unwrap();
     assert_eq!(p.context().net_tick(), 303);
-    assert_eq!(
-        p.context().entities().get_by_index(0).unwrap().serial(),
-        99
-    );
-    assert_eq!(
-        p.context().entities().get_by_index(1).unwrap().serial(),
-        88
-    );
+    assert_eq!(p.context().entities().get_by_index(0).unwrap().serial(), 99);
+    assert_eq!(p.context().entities().get_by_index(1).unwrap().serial(), 88);
     assert_eq!(
         p.context()
             .string_tables()

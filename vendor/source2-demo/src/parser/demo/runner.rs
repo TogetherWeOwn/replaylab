@@ -305,16 +305,10 @@ impl<'a, R: BitsReader + MessageReader> Parser<'a, R> {
                 _ => continue,
             }
 
-            let mut embedded = Vec::new();
             if let Some((_, previous)) = checkpoint.take() {
-                if let Some(tables) = previous.string_table {
-                    self.dem_string_tables(tables)?;
-                }
-                if let Some(packet) = previous.packet {
-                    collect(&packet, &mut embedded)?;
-                }
+                self.apply_full_packet_table_changes(previous)?;
             }
-            for change in embedded.into_iter().chain(pending.drain(..)) {
+            for change in pending.drain(..) {
                 match change {
                     TableChange::Message(kind, data) => self.on_svc_message(kind, &data)?,
                     TableChange::Rows(tables) => self.dem_string_tables(tables)?,

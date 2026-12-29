@@ -237,6 +237,7 @@ where
             #[cfg(feature = "deadlock")]
             {
                 self.seek_requires_rewind = true;
+                self.apply_full_packet_table_changes(full_packet)?;
             }
         }
 
@@ -276,6 +277,35 @@ where
             self.seek_requires_rewind = true;
         }
         self.on_stop()?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "deadlock")]
+impl<'a, R> Parser<'a, R>
+where
+    R: BitsReader + MessageReader,
+{
+    pub(crate) fn apply_full_packet_table_changes(
+        &mut self,
+        full_packet: CDemoFullPacket,
+    ) -> Result<(), ParserError> {
+        use SvcMessages::{SvcCreateStringTable, SvcUpdateStringTable};
+
+        if let Some(string_tables) = full_packet.string_table {
+            self.dem_string_tables(string_tables)?;
+        }
+        if let Some(packet) = full_packet.packet {
+            let mut frames = SliceReader::new(packet.data());
+            let mut payload = Vec::new();
+            while let Some(id) = frames.read_packet_message_into(&mut payload)? {
+                if let Ok(kind @ (SvcCreateStringTable | SvcUpdateStringTable)) =
+                    SvcMessages::try_from(id as i32)
+                {
+                    self.on_svc_message(kind, &payload)?;
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -28,6 +28,6 @@ ReplayLab also exposes top-level scalar names and types through `Class::scalar_f
 
 Deadlock seeks use the recorded checkpoint ticks. After playback skips a snapshot or a jump fails, the next jump reconstructs state before applying later deltas. A checkpoint can omit tables and carries no table definitions. The reader applies earlier table definitions, updates and row snapshots in recorded order. It checks the next command's tick before reading its payload. An incomplete compressed payload beyond the target fails only when requested.
 
-Ordinary playback retains packet updates. Receiving a shorter list removes stale children, while rewriting a count keeps the original values available to the writer. Tests cover gaps, retries, restored observers, list shrinkage and baseline rewrites.
+Ordinary playback retains packet updates while still applying string-table changes from skipped checkpoints. Receiving a shorter list removes stale children, while rewriting a count keeps the original values available to the writer. Tests cover gaps, retries, restored observers, list shrinkage and baseline rewrites.
 
     cargo test --manifest-path vendor/source2-demo/Cargo.toml --no-default-features --features deadlock,entity-field-updates --lib
