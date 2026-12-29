@@ -267,7 +267,11 @@ impl CaptureJob {
             scratch.path(),
             "render-frame-worker",
             &job,
-            210 + (if local.is_some() { 180 } else { 60 }) * (shots.len() - 1) as u32,
+            match self.effect_trial {
+                Trial::Whole => 810,
+                Trial::Longer => 360,
+                _ => 210 + (if local.is_some() { 180 } else { 60 }) * (shots.len() - 1) as u32,
+            },
         )?;
         super::boundary::closed()?;
         let installed = files::Installed::verify(&job.request.game, false)?;
@@ -319,7 +323,38 @@ impl CaptureJob {
                     "Mismatched retry camera"
                 );
             } else {
-                self.verify(&folder, shot, &installed, selection.as_ref())?;
+                if let Err(failure) = self.verify(&folder, shot, &installed, selection.as_ref()) {
+                    if self.record_playback
+                        && self.effect_trial.opening_frames() != 0
+                        && std::env::var_os("REPLAYLAB_DIAGNOSTICS").is_some()
+                    {
+                        let rejected = tempfile::Builder::new()
+                            .prefix("rejected-")
+                            .tempdir_in(parent)?;
+                        for part in [
+                            "frame.json",
+                            "playback.json",
+                            "visibility.json",
+                            "depth",
+                            "frame.png",
+                        ] {
+                            let path = folder.join(part);
+                            if path.try_exists()? {
+                                fs::rename(path, rejected.path().join(format!("check-{part}")))?;
+                            }
+                        }
+                        save(
+                            &rejected.path().join("rejected.json"),
+                            &json!({
+                                "outcome":"rejected","reason":format!("{failure:#}"),"trial":self.effect_trial,
+                                "job":out.file_name().and_then(|n|n.to_str()),"labels_produced":false
+                            }),
+                        )?;
+                        let saved = rejected.keep();
+                        eprintln!("Rejected diagnostics {}", saved.display());
+                    }
+                    return Err(failure);
+                }
                 if let Some((source, _)) = &local {
                     let row = document(&folder.join("frame.json"))?;
                     ensure!(

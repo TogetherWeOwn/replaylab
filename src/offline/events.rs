@@ -141,17 +141,24 @@ impl World<'_> {
         Ok(())
     }
     pub fn simulate_frame(&self, interval: f32) -> Result<()> {
-        event!(simulate,self,0x21d660,f32=>interval,f32=>self.monitor.duration(interval),B=>false);
+        let real = self.timing.get().map_or(interval, |t| t.elapsed as f32);
+        event!(simulate,self,0x21d660,f32=>real,f32=>self.monitor.duration(interval),B=>false);
         self.dispatch(0x5b8d80, &mut simulate, "EventClientFrameSimulate_t")
     }
     fn time(&self) -> f32 {
         float(self.player.local + 0xc0)
     }
     pub fn pre_output(&self, step: I, interval: f32) -> Result<()> {
-        let dt = f64::from(interval);
-        event!(time,self,0x21d500,I=>step+1,f64=>dt,f64=>self.time().into(),f64=>dt,f64=>dt,f64=>0.,f64=>0.);
+        let timing = self.timing.get();
+        let dt = f64::from(timing.map_or(interval, |t| t.duration));
+        let elapsed = timing.map_or(dt, |t| t.elapsed);
+        ensure!(
+            timing.is_none_or(|t| t.number == step + 1),
+            "Output frame number shifted"
+        );
+        event!(time,self,0x21d500,I=>step+1,f64=>elapsed,f64=>self.time().into(),f64=>dt,f64=>dt,f64=>0.,f64=>0.);
         self.dispatch(0x5b85a0, &mut time, "EventSetTime_t")?;
-        event!(pre,self,0x21d590,f64=>self.time().into(),f64=>dt,f64=>dt,f32=>interval,B=>false);
+        event!(pre,self,0x21d590,f64=>self.time().into(),f64=>dt,f64=>dt,f32=>elapsed as f32,B=>false);
         self.dispatch(0x5b83e0, &mut pre, "EventClientPreOutput_t")?;
         self.dispatch(
             0x5b8290,
@@ -168,9 +175,12 @@ impl World<'_> {
     }
     pub fn output(&self, interval: f32) -> Result<()> {
         self.change_thread(true)?;
-        event!(frame,self,0x21d5e0,f32=>self.time(),f32=>interval,f32=>interval,B=>false);
+        let timing = self.timing.get();
+        let elapsed = timing.map_or(interval, |t| t.elapsed as f32);
+        let duration = timing.map_or(interval, |t| t.duration);
+        event!(frame,self,0x21d5e0,f32=>self.time(),f32=>elapsed,f32=>duration,B=>false);
         self.dispatch(0x5b8df0, &mut frame, "EventClientOutput_t")?;
-        event!(post,self,0x21d620,f64=>self.time().into(),f32=>interval,f32=>interval,B=>false);
+        event!(post,self,0x21d620,f64=>self.time().into(),f32=>duration,f32=>duration,B=>false);
         self.dispatch(0x5b8e60, &mut post, "EventClientPostOutput_t")
     }
     pub fn advance_without_drawing(&self) -> Result<()> {

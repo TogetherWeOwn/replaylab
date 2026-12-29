@@ -249,7 +249,8 @@ impl Sequence<'_, '_> {
                     camera().with_context(|| format!("Approach camera at {step}"))?;
                     gfx.request(step as I, step == first_draw, world.session)?;
                 }
-                world.pre_output(step as I - I::from(prefix), dt)?;
+                let raw_index = prefix && trial != Trial::Numbered && !trial.host_clock();
+                world.pre_output(step as I - I::from(raw_index), dt)?;
                 if step == 3 && !prefix {
                     observer
                         .context("No free camera")?

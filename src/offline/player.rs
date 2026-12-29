@@ -418,7 +418,16 @@ impl<'a> Player<'a> {
             "Opening shorter than output interval"
         );
         world.monitor.opening_boundary(true)?;
+        let mut clock = trial
+            .host_clock()
+            .then(|| ElapsedClock::begin(self.rt))
+            .transpose()?;
         for n in 1..=total {
+            if let Some(clock) = clock.as_mut() {
+                let t = clock.sample(n)?;
+                world.monitor.sample_time(t.number, t.elapsed)?;
+                world.timing.set(Some(t));
+            }
             let last = n == 2 * stop + 1;
             let fraction = if !last && n % 2 == 1 { 0.5 } else { 0. };
             world.replay_fraction(fraction)?;
@@ -503,6 +512,7 @@ impl<'a> Player<'a> {
             );
             times.push(t);
         }
+        world.timing.set(None);
         world.monitor.opening_boundary(false)?;
         Ok(times)
     }
@@ -734,10 +744,49 @@ impl<'a> Player<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct LoopTime {
+    pub number: I,
+    pub elapsed: f64,
+    pub duration: f32,
+}
+
+struct ElapsedClock {
+    now: P,
+    origin: f64,
+    previous: f64,
+}
+impl ElapsedClock {
+    fn begin(rt: &Runtime) -> Result<Self> {
+        let now = rt.host.module("tier0")?.symbol(c"Plat_FloatTime")?;
+        let origin = call!(now, f64);
+        ensure!(origin.is_finite() && origin >= 0., "Missing playback clock");
+        Ok(Self {
+            now,
+            origin,
+            previous: 0.,
+        })
+    }
+    fn sample(&mut self, n: u32) -> Result<LoopTime> {
+        let elapsed = call!(self.now, f64) - self.origin;
+        ensure!(
+            elapsed.is_finite() && elapsed >= self.previous,
+            "Playback timer moved backward"
+        );
+        self.previous = elapsed;
+        Ok(LoopTime {
+            number: n as I,
+            elapsed,
+            duration: 1. / 128.,
+        })
+    }
+}
+
 pub(super) struct World<'a> {
     pub player: Player<'a>,
     pub session: P,
     pub monitor: super::calls::Monitor,
+    pub timing: std::cell::Cell<Option<LoopTime>>,
     context: Box<[u64; 12]>,
     pub groups: Vec<String>,
 }
@@ -804,6 +853,7 @@ impl<'a> World<'a> {
             session,
             context,
             monitor: super::calls::Monitor::new(entry.trace, entry.trial),
+            timing: std::cell::Cell::new(None),
             groups,
         })
     }

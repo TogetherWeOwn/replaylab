@@ -35,6 +35,11 @@ pub(crate) enum Trial {
     FrameDuration,
     StartOnly,
     InitialOutput,
+    Numbered,
+    Elapsed,
+    Clocked,
+    Longer,
+    Whole,
     OpeningOutput,
     ExtendedOutput,
     FullPrep,
@@ -50,11 +55,18 @@ pub(crate) enum Trial {
 }
 
 impl Trial {
+    pub fn host_clock(self) -> bool {
+        matches!(
+            self,
+            Self::Elapsed | Self::Clocked | Self::Longer | Self::Whole
+        )
+    }
     pub fn opening_frames(self) -> u32 {
         match self {
-            Self::StartOnly | Self::InitialOutput => 16,
-            Self::OpeningOutput => 512,
-            Self::ExtendedOutput => 4095,
+            Self::StartOnly | Self::InitialOutput | Self::Elapsed | Self::Numbered => 16,
+            Self::OpeningOutput | Self::Clocked => 512,
+            Self::ExtendedOutput | Self::Longer => 4095,
+            Self::Whole => 18405,
             _ => 0,
         }
     }

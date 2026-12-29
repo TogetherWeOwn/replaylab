@@ -7,6 +7,10 @@ use serde::Serialize;
 #[derive(Default, Serialize)]
 pub(super) struct Calls {
     order: String,
+    elapsed: Vec<f64>,
+    parallel: Vec<(f64, f64, f64, f32, u8)>,
+    post: Vec<(f64, f32, f32, u8)>,
+    extra: Vec<(f64, f64)>,
     opening_start: Option<(usize, usize)>,
     opening_end: Option<(usize, usize)>,
     ticks: Vec<([I; 4], I, I)>,
@@ -64,6 +68,20 @@ impl Monitor {
         Ok(())
     }
 
+    pub fn sample_time(&self, number: I, elapsed: f64) -> Result<()> {
+        let mut d = self
+            .calls
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Missing playback measurement"))?
+            .borrow_mut();
+        ensure!(
+            number as usize == d.elapsed.len() + 1,
+            "Missing timer sample"
+        );
+        d.elapsed.push(elapsed);
+        Ok(())
+    }
+
     pub fn duration(&self, interval: f32) -> f32 {
         if self.trial == Trial::ScheduledDuration {
             return interval;
@@ -116,6 +134,7 @@ impl Monitor {
             }
             "EventSetTime_t" => {
                 let d = Fields(data.ok_or_else(|| anyhow::anyhow!("Missing time payload"))?);
+                calls.extra.push((d.double(80), d.double(88)));
                 calls.time.push((
                     d.i(40),
                     d.double(48),
@@ -136,13 +155,23 @@ impl Monitor {
                 ));
                 'V'
             }
-            "EventClientPreOutputParallelWithServer_t" => 'O',
+            "EventClientPreOutputParallelWithServer_t" => {
+                let d = Fields(data.ok_or_else(|| anyhow::anyhow!("Missing parallel payload"))?);
+                calls
+                    .parallel
+                    .push((d.double(40), d.double(48), d.double(56), d.f(64), d.0[68]));
+                'O'
+            }
             "EventClientOutput_t" => {
                 let d = Fields(data.ok_or_else(|| anyhow::anyhow!("Missing output payload"))?);
                 calls.output.push((d.f(40), d.f(44), d.f(48), d.0[52]));
                 'U'
             }
-            "EventClientPostOutput_t" => 'u',
+            "EventClientPostOutput_t" => {
+                let d = Fields(data.ok_or_else(|| anyhow::anyhow!("Missing post-output payload"))?);
+                calls.post.push((d.double(40), d.f(48), d.f(52), d.0[56]));
+                'u'
+            }
             "EventClientAdvanceNonRenderedFrame_t" => 'N',
             "EventClientSceneSystemThreadStateChange_t" => 'r',
             other => anyhow::bail!("Unmapped dispatch {other}"),
