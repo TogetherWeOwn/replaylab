@@ -513,6 +513,12 @@ impl<'a> Player<'a> {
             times.push(t);
         }
         world.timing.set(None);
+        if trial.held_clock() {
+            ensure!(
+                world.continuation.replace(clock).is_none(),
+                "Opening clock already exists"
+            );
+        }
         world.monitor.opening_boundary(false)?;
         Ok(times)
     }
@@ -751,6 +757,7 @@ pub(super) struct LoopTime {
     pub duration: f32,
 }
 
+#[derive(Clone, Copy)]
 struct ElapsedClock {
     now: P,
     origin: f64,
@@ -787,10 +794,19 @@ pub(super) struct World<'a> {
     pub session: P,
     pub monitor: super::calls::Monitor,
     pub timing: std::cell::Cell<Option<LoopTime>>,
+    continuation: std::cell::Cell<Option<ElapsedClock>>,
     context: Box<[u64; 12]>,
     pub groups: Vec<String>,
 }
 impl<'a> World<'a> {
+    pub fn paused_time(&self, n: u32) -> Result<()> {
+        let mut clock = self.continuation.take().context("Missing opening timer")?;
+        let t = clock.sample(n)?;
+        self.monitor.sample_time(t.number, t.elapsed)?;
+        self.timing.set(Some(t));
+        self.continuation.set(Some(clock));
+        Ok(())
+    }
     pub fn ctx(&self) -> P {
         at(&*self.context)
     }
@@ -854,6 +870,7 @@ impl<'a> World<'a> {
             context,
             monitor: super::calls::Monitor::new(entry.trace, entry.trial),
             timing: std::cell::Cell::new(None),
+            continuation: std::cell::Cell::new(None),
             groups,
         })
     }

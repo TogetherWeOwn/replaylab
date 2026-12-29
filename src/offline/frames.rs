@@ -395,6 +395,17 @@ impl Sequence<'_, '_> {
         stage("rendering", "settled camera");
         loop {
             endpoints.check()?;
+            if trial.held_clock() {
+                ensure!(
+                    arrived
+                        && !held
+                        && !follow
+                        && !self.advance_free
+                        && probe_step(history, step) == Some(step),
+                    "Expected one fixed pause"
+                );
+                world.paused_time(2 * shot.tick + 2 + step)?;
+            }
             if let Some(h) = self.held
                 && step == 0
             {
@@ -433,7 +444,24 @@ impl Sequence<'_, '_> {
                     "Missing client tick"
                 );
                 let mut advance = Advance::Held;
-                if intermediate {
+                if trial.held_frames() {
+                    world.replay_fraction(0.)?;
+                    if trial.held_ticks() && step % 2 == 1 {
+                        let same = world.sync_recording()?;
+                        world.advance_recording(same, false, 0., true)?;
+                        advance = Advance::PausedCommand;
+                    } else {
+                        world.replay_frame(0.)?;
+                        advance = Advance::PausedFrame;
+                    }
+                    ensure!(
+                        p.relative() == shot.tick
+                            && p.tick() == shot.engine_tick
+                            && float(p.local + 0xc0) * 64. == shot.engine_tick as f32
+                            && float(p.local + 0xc4) == 0.,
+                        "Pause moved the simulation at frame {step}"
+                    );
+                } else if intermediate {
                     world.replay_frame(frame_time)?;
                     advance = Advance::Intermediate;
                 } else if !arrived && (!held || continuing) && step <= lead {
@@ -460,6 +488,7 @@ impl Sequence<'_, '_> {
                     world.simulate_frame(dt)?;
                 }
                 let draw = step >= first_draw;
+                let present = draw || trial.all_output();
                 let probe = probe_step(history, step);
                 if draw {
                     self.camera(observer, samples.as_deref()).with_context(|| {
@@ -473,10 +502,18 @@ impl Sequence<'_, '_> {
                         s.begin(p, n)?;
                     }
                 }
-                let pre_time =
-                    (step >= 3 || continuing).then_some(trial.pre_time(frame_time, step > lead));
+                if present && !draw {
+                    gfx.request((offset + step) as I, step == 0, world.session)?;
+                }
+                let pre_time = (trial.all_output() || step >= 3 || continuing)
+                    .then_some(trial.pre_time(frame_time, step > lead));
                 if let Some(duration) = pre_time {
-                    world.pre_output((offset + step) as I, duration)?;
+                    let before = if trial.held_clock() {
+                        2 * shot.tick + 1
+                    } else {
+                        offset
+                    };
+                    world.pre_output((before + step) as I, duration)?;
                 }
                 if step == pose_start + trial.arrival(3) && !follow {
                     observer.roam(rt, shot.pose)?;
@@ -488,6 +525,8 @@ impl Sequence<'_, '_> {
                             p.relative()
                         )
                     })?;
+                }
+                if present {
                     gfx.check("pre-output")?;
                     method!(gfx.gpu,171,(),I=>1);
                     world.output(frame_time)?;
@@ -496,7 +535,7 @@ impl Sequence<'_, '_> {
                     method!(gfx.scene, 144, ());
                     method!(gfx.gpu,171,(),I=>1);
                 }
-                gfx.flush(world, draw)?;
+                gfx.flush(world, present)?;
                 if draw {
                     if let Some(s) = samples.as_deref_mut()
                         && probe.is_some()
@@ -545,9 +584,9 @@ impl Sequence<'_, '_> {
                     }
                     gfx.check("readback")?;
                 }
-                gfx.present(rt, frame_time, draw, endpoints)?;
+                gfx.present(rt, frame_time, present, endpoints)?;
                 if let (Some(trace), Some(start)) = (playback.as_deref_mut(), started) {
-                    trace.presented(p, dt, advance, draw, pre_time, start.elapsed())?;
+                    trace.presented(p, dt, advance, present, pre_time, start.elapsed())?;
                 }
                 Ok(())
             })?;
@@ -558,6 +597,7 @@ impl Sequence<'_, '_> {
             }
             step += 1;
         }
+        world.timing.set(None);
         gfx.check("finished")?;
         let frame = final_frame.context("No recorded image")?;
         ensure!(

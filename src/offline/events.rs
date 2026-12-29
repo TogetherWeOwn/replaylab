@@ -142,7 +142,7 @@ impl World<'_> {
     }
     pub fn simulate_frame(&self, interval: f32) -> Result<()> {
         let real = self.timing.get().map_or(interval, |t| t.elapsed as f32);
-        event!(simulate,self,0x21d660,f32=>real,f32=>self.monitor.duration(interval),B=>false);
+        event!(simulate,self,0x21d660,f32=>real,f32=>self.timing.get().map_or_else(||self.monitor.duration(interval),|t|t.duration),B=>false);
         self.dispatch(0x5b8d80, &mut simulate, "EventClientFrameSimulate_t")
     }
     fn time(&self) -> f32 {

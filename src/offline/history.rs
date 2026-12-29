@@ -37,6 +37,12 @@ pub(crate) enum Trial {
     InitialOutput,
     Numbered,
     Elapsed,
+    HoldTime,
+    HoldFrames,
+    HoldTicks,
+    HoldOutput,
+    HoldOpening,
+    HoldFull,
     Clocked,
     Longer,
     Whole,
@@ -55,18 +61,38 @@ pub(crate) enum Trial {
 }
 
 impl Trial {
+    pub fn all_output(self) -> bool {
+        matches!(self, Self::HoldOutput | Self::HoldOpening | Self::HoldFull)
+    }
+    pub fn held_ticks(self) -> bool {
+        self.all_output() || self == Self::HoldTicks
+    }
+    pub fn held_frames(self) -> bool {
+        self.held_ticks() || self == Self::HoldFrames
+    }
+    pub fn held_clock(self) -> bool {
+        self.held_frames() || self == Self::HoldTime
+    }
     pub fn host_clock(self) -> bool {
-        matches!(
-            self,
-            Self::Elapsed | Self::Clocked | Self::Longer | Self::Whole
-        )
+        self.held_clock()
+            || matches!(
+                self,
+                Self::Elapsed | Self::Clocked | Self::Longer | Self::Whole
+            )
     }
     pub fn opening_frames(self) -> u32 {
         match self {
-            Self::StartOnly | Self::InitialOutput | Self::Elapsed | Self::Numbered => 16,
-            Self::OpeningOutput | Self::Clocked => 512,
+            Self::StartOnly
+            | Self::InitialOutput
+            | Self::Elapsed
+            | Self::Numbered
+            | Self::HoldTime
+            | Self::HoldFrames
+            | Self::HoldTicks
+            | Self::HoldOutput => 16,
+            Self::OpeningOutput | Self::Clocked | Self::HoldOpening => 512,
             Self::ExtendedOutput | Self::Longer => 4095,
-            Self::Whole => 18405,
+            Self::Whole | Self::HoldFull => 18405,
             _ => 0,
         }
     }
@@ -204,6 +230,8 @@ pub(super) enum Advance {
     Replay,
     Intermediate,
     Pause,
+    PausedFrame,
+    PausedCommand,
     Held,
 }
 
@@ -340,6 +368,8 @@ impl Playback {
             };
             let intermediate = trial.reuses_packet(index, lead);
             let action = match (index <= lead, shot.lead() > WARMUP || trial.pulse()) {
+                (_, _) if trial.held_ticks() && index % 2 == 1 => Advance::PausedCommand,
+                (_, _) if trial.held_frames() => Advance::PausedFrame,
                 (_, _) if trial.continuous() => Advance::Held,
                 (true, _) if intermediate => Advance::Intermediate,
                 (true, false) => Advance::Tick,
@@ -351,10 +381,10 @@ impl Playback {
                 step.tick.checked_add(remaining) == Some(shot.tick)
                     && step.engine.checked_add(remaining) == Some(shot.engine_tick)
                     && step.advance == action
-                    && step.drawn == (index >= trial.arrival(WARMUP - 2))
+                    && step.drawn == (trial.all_output() || index >= trial.arrival(WARMUP - 2))
                     && step.elapsed_us >= last_us
                     && step.pre_output_seconds
-                        == (index >= 3)
+                        == (trial.all_output() || index >= 3)
                             .then_some(trial.pre_time(trial.seconds(self.interval), index > lead))
                     && step.client_ticks
                         == f64::from(step.engine) + f64::from(trial.position(index, lead))
