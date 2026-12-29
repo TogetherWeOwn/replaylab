@@ -44,6 +44,8 @@ pub(crate) enum Trial {
     HoldRender,
     HoldInspect,
     HoldRepeat,
+    HoldSingles,
+    HoldReverse,
     HoldInterval,
     HoldIntervalOpening,
     HoldIntervalFull,
@@ -78,7 +80,12 @@ impl Trial {
     pub fn keep_frame(self) -> bool {
         matches!(
             self,
-            Self::HoldInspect | Self::HoldRepeat | Self::HoldInspectOpening | Self::HoldInspectFull
+            Self::HoldInspect
+                | Self::HoldRepeat
+                | Self::HoldSingles
+                | Self::HoldReverse
+                | Self::HoldInspectOpening
+                | Self::HoldInspectFull
         ) || self.fixed_interval()
     }
     pub fn inspect(self) -> bool {
@@ -115,6 +122,8 @@ impl Trial {
             | Self::HoldRender
             | Self::HoldInspect
             | Self::HoldRepeat
+            | Self::HoldSingles
+            | Self::HoldReverse
             | Self::HoldInterval
             | Self::HoldOutput => 16,
             Self::OpeningOutput

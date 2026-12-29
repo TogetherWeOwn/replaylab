@@ -269,6 +269,8 @@ impl CaptureJob {
             &job,
             match self.effect_trial {
                 Trial::Whole
+                | Trial::HoldSingles
+                | Trial::HoldReverse
                 | Trial::HoldFull
                 | Trial::HoldIntervalFull
                 | Trial::HoldInspectFull => 810,
@@ -773,7 +775,7 @@ impl CaptureJob {
                                         selection.as_ref(),
                                         public.then_some(&shot.pose),
                                         local.is_some(),
-                                        self.effect_trial == Trial::HoldRepeat,
+                                        self.effect_trial,
                                     )
                                 })
                                 .transpose()?;

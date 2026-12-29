@@ -6,6 +6,7 @@ use super::{
     display::{Display, GLOW},
     files::Component,
     frames::Samples,
+    history::Trial,
     player::Player,
     view::require_view,
 };
@@ -35,6 +36,33 @@ fn omissions(n: usize) -> Result<Vec<Vec<u16>>> {
     result.push(vec![]);
     Ok(result)
 }
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Study {
+    Unchanged,
+    Forward,
+    Reverse,
+}
+
+impl Study {
+    fn passes(self, n: usize) -> Result<Vec<Vec<u16>>> {
+        ensure!((1..=248).contains(&n), "Unexpected study population");
+        match self {
+            Self::Unchanged => Ok(vec![vec![]; 4 + 2 * (n.ilog2() as usize + 1)]),
+            Self::Forward | Self::Reverse => {
+                let mut sets = vec![vec![], vec![]];
+                for i in 1..=n {
+                    let member = if self == Self::Forward { i } else { n + 1 - i };
+                    sets.push(vec![member as u16]);
+                    sets.push(vec![]);
+                }
+                sets.extend([vec![], vec![]]);
+                Ok(sets)
+            }
+        }
+    }
+}
+
 pub(super) struct Probes<'a> {
     root: PathBuf,
     component: Component,
@@ -47,7 +75,7 @@ pub(super) struct Probes<'a> {
     first: u32,
     extended: bool,
     practice: bool,
-    repeat_only: bool,
+    study: Option<Study>,
     pub inventory: Vec<Actor>,
     enabled: Vec<Actor>,
     hidden: Vec<Actor>,
@@ -67,10 +95,16 @@ impl<'a> Probes<'a> {
         selection: Option<&'a Selection>,
         camera: Option<&'a [f64; 6]>,
         practice: bool,
-        repeat_only: bool,
+        trial: Trial,
     ) -> Result<Self> {
+        let study = match trial {
+            Trial::HoldRepeat => Some(Study::Unchanged),
+            Trial::HoldSingles => Some(Study::Forward),
+            Trial::HoldReverse => Some(Study::Reverse),
+            _ => None,
+        };
         ensure!(
-            !repeat_only
+            study.is_none()
                 || (selection.is_none()
                     && !practice
                     && camera.is_some()
@@ -96,7 +130,7 @@ impl<'a> Probes<'a> {
             first,
             extended: p.rt.host.files.extended,
             practice,
-            repeat_only,
+            study,
             inventory: vec![],
             enabled: vec![],
             hidden: vec![],
@@ -118,7 +152,7 @@ impl<'a> Probes<'a> {
     pub fn write(&self, width: usize) -> Result<String> {
         self.check()?;
         ensure!(
-            !self.repeat_only
+            self.study.is_none()
                 && self.primary.is_some()
                 && self.hidden.is_empty()
                 && self.plan.len() == self.passes.len(),
@@ -196,10 +230,10 @@ impl Samples for Probes<'_> {
                     .filter(|a| a.drawable)
                     .cloned()
                     .collect();
-                self.plan = omissions(self.enabled.len())?;
-                if self.repeat_only {
-                    self.plan.iter_mut().for_each(Vec::clear);
-                }
+                self.plan = match self.study {
+                    Some(study) => study.passes(self.enabled.len())?,
+                    None => omissions(self.enabled.len())?,
+                };
                 if let (Some(filter), Some(hits)) = (&self.filter, hits) {
                     self.excluded = self
                         .enabled
@@ -281,27 +315,35 @@ impl Samples for Probes<'_> {
                     &self.root.join("unstable.json"),
                     &json!({
                         "status":"held","frame":frame,"passes":self.passes,"step":step,"actors":self.enabled,
-                        "repeat_only":self.repeat_only,"last":{"step":step,"removed":self.plan[i],"z_sha256":sha(&path)?,"d24s8_sha256":digest(&raw)},
+                        "study":self.study,"last":{"step":step,"removed":self.plan[i],"z_sha256":sha(&path)?,"d24s8_sha256":digest(&raw)},
                         "labels_produced":false
                     }),
                 )?;
             }
             require_view(same, "Scene depth did not repeat")?;
         }
-        self.colors.push(pixels.to_vec());
+        if self.study.is_none() {
+            self.colors.push(pixels.to_vec());
+        }
         let path = self.root.join("depth").join(format!("{i}.z"));
         let mut compressor = ZlibEncoder::new(File::create_new(&path)?, Compression::fast());
         compressor.write_all(&data)?;
         compressor.finish()?;
-        self.passes.push(json!({"step":step,"removed":self.plan[i],"z_sha256":sha(&path)?,"d24s8_sha256":digest(&raw)}));
-        if self.repeat_only && self.passes.len() == self.plan.len() {
+        let mut sample = json!({"step":step,"removed":self.plan[i],"z_sha256":sha(&path)?,"d24s8_sha256":digest(&raw)});
+        if self.study.is_some() {
+            sample["color_sha256"] = json!(digest(pixels));
+        }
+        self.passes.push(sample);
+        if let Some(study) = self.study
+            && self.passes.len() == self.plan.len()
+        {
             ensure!(
-                self.passes.iter().all(|row| row["removed"] == json!([])),
-                "Actors removed during control"
+                self.plan == study.passes(self.enabled.len())?,
+                "Changed study sequence"
             );
             save(
                 &self.root.join("unstable.json"),
-                &json!({"status":"held","frame":frame,"passes":self.passes,"step":step,"actors":self.enabled,"labels_produced":false,"repeat_only":true}),
+                &json!({"status":"held","frame":frame,"passes":self.passes,"step":step,"actors":self.enabled,"labels_produced":false,"study":study}),
             )?;
             require_view(false, "Repeated scene control only")?;
         }
