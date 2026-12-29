@@ -5,6 +5,7 @@ use super::{
     diagnostics::Listener,
     document, files,
     frames::Sequence,
+    history::Playback,
     plan::{confirm_pose, vector},
     player::{WARMUP, World},
     run_isolated,
@@ -110,6 +111,10 @@ pub(crate) struct CaptureJob {
     pub width: u32,
     #[arg(long)]
     pub measure: bool,
+    /// Record every simulation and presentation step in playback.json for one original view.
+    #[arg(long)]
+    #[serde(default)]
+    pub record_playback: bool,
     #[arg(long)]
     pub no_spectator_glow: bool,
     #[arg(long)]
@@ -137,6 +142,11 @@ fn target(dir: &Path, shots: &[Shot], index: usize) -> Result<PathBuf> {
 impl CaptureJob {
     fn validate(&self) -> Result<()> {
         let req = &self.request;
+        ensure!(
+            !self.record_playback
+                || (self.local.is_none() && req.also.is_empty() && req.rewrite.is_none()),
+            "Playback history requires a single original replay view"
+        );
         ensure!(
             !req.device
                 && req.demo.is_file()
@@ -395,6 +405,10 @@ impl CaptureJob {
             vector::<3>(&actor["scene_origin"])?;
         }
         let mut files = vec!["frame.json".to_owned(), "frame.png".to_owned()];
+        if self.record_playback {
+            Playback::check_file(folder, shot, &row, self.measure)?;
+            files.push("playback.json".into());
+        }
         if self.measure {
             let path = folder.join("visibility.json");
             ensure!(
@@ -624,8 +638,12 @@ impl CaptureJob {
                                 )
                             })
                             .transpose()?;
-                        let result = sequence
-                            .capture(endpoints, probes.as_mut().map(|p| p as &mut dyn Samples))?;
+                        let mut history = self.record_playback.then(Playback::default);
+                        let result = sequence.capture(
+                            endpoints,
+                            probes.as_mut().map(|p| p as &mut dyn Samples),
+                            history.as_mut(),
+                        )?;
                         log.check()?;
                         held = Some(result.held);
                         draw_checks += endpoints.checks - start;
@@ -651,7 +669,7 @@ impl CaptureJob {
                             );
                             inventory = Some(probes.inventory);
                         }
-                        rows.push((folder, row));
+                        rows.push((folder, row, history));
                     }
                     endpoints.check()?;
                     ensure!(
@@ -666,7 +684,7 @@ impl CaptureJob {
             }
             let modules = rt.host.verify_loaded()?;
             let errors = log.snapshot()?;
-            for (_, row) in &mut rows {
+            for (_, row, _) in &mut rows {
                 row["loaded_modules"] = json!(modules);
                 row["warnings"] = json!(errors.warnings);
                 row["missing_resources"] = json!(errors.missing);
@@ -679,8 +697,11 @@ impl CaptureJob {
                 && sha(&req.demo)? == first.recording,
             "Recording or client changed during capture"
         );
-        for (folder, row) in pending {
+        for (folder, row, history) in pending {
             save(&folder.join("frame.json"), &row)?;
+            if let Some(history) = history {
+                history.save(&folder)?;
+            }
         }
         Ok(())
     }
@@ -707,6 +728,7 @@ mod tests {
             output: "new".into(),
             width: 1280,
             measure: true,
+            record_playback: false,
             no_spectator_glow: true,
             render_set: None,
             local: None,

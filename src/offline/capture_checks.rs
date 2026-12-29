@@ -39,18 +39,14 @@ fn orb_history_checks_the_arrival_image_and_all_extra_draws() -> Result<()> {
     Ok(())
 }
 
-fn verify_fixture(change: impl FnOnce(&mut Value, &mut Value)) -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let mut job = request();
-    job.width = 640;
+fn example_shot() -> Shot {
     let subject = |entity| Subject {
         entity,
         serial: 7,
         origin: [1., 2., 3.],
         event: None,
     };
-    let shot = Shot {
+    Shot {
         match_id: Some(1),
         view: Some(36),
         tick: 100,
@@ -62,7 +58,15 @@ fn verify_fixture(change: impl FnOnce(&mut Value, &mut Value)) -> Result<()> {
         recording: "e".repeat(64),
         version: 6965,
         build: 27678042,
-    };
+    }
+}
+
+fn verify_fixture(change: impl FnOnce(&mut Value, &mut Value)) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut job = request();
+    job.width = 640;
+    let shot = example_shot();
     let profile: Value = serde_json::from_slice(files::PROFILES)?;
     let installed = files::Installed {
         game: job.request.game.clone(),
@@ -153,6 +157,90 @@ fn verify_fixture(change: impl FnOnce(&mut Value, &mut Value)) -> Result<()> {
     row["visibility_sha256"] = json!(sha(&path)?);
     save(&root.join("frame.json"), &row)?;
     job.verify(root, &shot, &installed, Some(&selection))
+}
+#[test]
+fn history_binds_every_step_to_this_image_and_launch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("result");
+    fs::create_dir(&folder)?;
+    let shot = example_shot();
+    let image = [0, 1, 2, 255];
+    let steps: Vec<_> = (0..=8)
+        .map(|i| {
+            json!({"tick":92+i,"engine":193+i,"client_ticks":193+i,"effect_seconds":0.,
+            "advance":"tick","drawn":i>=6,"elapsed_us":i*100})
+        })
+        .collect();
+    let mut trace: Playback = serde_json::from_value(json!({
+        "interval":0.015625,"steps":steps,"image_step":0,"rgba_sha256":""
+    }))?;
+    trace.image(8, &image);
+    let row = json!({"source":shot,"endpoint_checks":22,"rgba_sha256":digest(&image)});
+    let file = folder.join("frame.json");
+    save(&file, &row)?;
+    trace.save(&folder)?;
+    let path = folder.join("playback.json");
+    let original = document(&path)?;
+    let original_frame = fs::read(&file)?;
+    let check = || Playback::check_file(&folder, &shot, &document(&file)?, false);
+    check()?;
+    let replace = |p: &Path, value: &Value| -> Result<()> {
+        fs::write(p, serde_json::to_vec_pretty(value)?)?;
+        Ok(())
+    };
+    for (field, bad) in [
+        ("/launch", json!("another-launch")),
+        ("/playback/steps/2/tick", json!(93)),
+        ("/playback/steps/2/engine", json!(196)),
+        ("/playback/steps/2/client_ticks", json!(195.5)),
+        ("/playback/steps/6/drawn", json!(false)),
+        ("/playback/steps/3/elapsed_us", json!(0)),
+        ("/playback/steps/7/advance", json!("held")),
+        ("/playback/image_step", json!(7)),
+        ("/playback/rgba_sha256", json!(digest(&[2, 1, 0, 255]))),
+    ] {
+        let mut bad_record = original.clone();
+        *bad_record.pointer_mut(field).unwrap() = bad;
+        replace(&path, &bad_record)?;
+        assert!(check().is_err(), "{field}");
+    }
+    let mut shorter = original.clone();
+    shorter["playback"]["steps"]
+        .as_array_mut()
+        .unwrap()
+        .remove(2);
+    replace(&path, &shorter)?;
+    assert!(check().is_err());
+    replace(&path, &original)?;
+    for (field, bad) in [
+        ("/source/recording", json!("f".repeat(64))),
+        ("/source/view", json!(37)),
+        ("/rgba_sha256", json!(digest(&[2, 1, 0, 255]))),
+    ] {
+        let mut other = row.clone();
+        *other.pointer_mut(field).unwrap() = bad;
+        replace(&file, &other)?;
+        assert!(check().is_err(), "{field}");
+    }
+    replace(&file, &row)?;
+    assert_eq!(fs::read(&file)?, original_frame);
+    check()
+}
+
+#[test]
+fn history_is_only_for_a_single_original_view() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut job = request();
+    job.record_playback = true;
+    job.request.demo = dir.path().join("local.dem");
+    File::create_new(&job.request.demo)?;
+    job.validate()?;
+    job.request.also.push(10);
+    assert!(job.validate().is_err());
+    job.request.also.clear();
+    job.request.rewrite = Some("rewrite.json".into());
+    assert!(job.validate().is_err());
+    Ok(())
 }
 #[test]
 fn two_troopers_and_a_hidden_player_are_valid() -> Result<()> {

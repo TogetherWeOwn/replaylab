@@ -1,0 +1,171 @@
+//! A measured single-view history starts after the worker's seek, at the first simulation.
+use super::{
+    Shot,
+    capture::{digest, save},
+    document,
+    ffi::float,
+    player::{Player, WARMUP},
+};
+use crate::install::sha;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{path::Path, time::Duration};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Advance {
+    Tick,
+    Replay,
+    Pause,
+    Held,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Step {
+    tick: u32,
+    engine: u32,
+    client_ticks: f64,
+    effect_seconds: f32,
+    advance: Advance,
+    drawn: bool,
+    elapsed_us: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Playback {
+    interval: f32,
+    steps: Vec<Step>,
+    image_step: u32,
+    rgba_sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    schema: u32,
+    launch: String,
+    worker: u32,
+    program_sha256: String,
+    frame_sha256: String,
+    playback: Playback,
+}
+
+fn launch(folder: &Path) -> Result<String> {
+    std::path::absolute(folder)?
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+        .context("Missing playback launch")
+}
+
+impl Playback {
+    pub fn presented(
+        &mut self,
+        player: &Player,
+        interval: f32,
+        advance: Advance,
+        drawn: bool,
+        elapsed: Duration,
+    ) -> Result<()> {
+        self.interval = interval;
+        self.steps.push(Step {
+            tick: player.relative(),
+            engine: player.tick(),
+            client_ticks: f64::from(float(player.local + 0xc0)) / f64::from(interval),
+            effect_seconds: float(player.local + 0xc4),
+            advance,
+            drawn,
+            elapsed_us: elapsed.as_micros().try_into()?,
+        });
+        Ok(())
+    }
+
+    pub fn image(&mut self, step: u32, rgba: &[u8]) {
+        self.image_step = step;
+        self.rgba_sha256 = digest(rgba);
+    }
+
+    pub fn save(self, folder: &Path) -> Result<()> {
+        let record = Record {
+            schema: 1,
+            launch: launch(folder)?,
+            worker: std::process::id(),
+            program_sha256: sha(&std::env::current_exe()?)?,
+            frame_sha256: sha(&folder.join("frame.json"))?,
+            playback: self,
+        };
+        save(&folder.join("playback.json"), &record)
+    }
+
+    pub fn check_file(folder: &Path, shot: &Shot, row: &Value, measured: bool) -> Result<()> {
+        let record: Record = serde_json::from_value(document(&folder.join("playback.json"))?)?;
+        ensure!(
+            record.schema == 1
+                && record.launch == launch(folder)?
+                && record.worker != 0
+                && record.program_sha256 == sha(&std::env::current_exe()?)?
+                && record.frame_sha256 == sha(&folder.join("frame.json"))?,
+            "Playback record belongs to another launch or image"
+        );
+        let first = if measured {
+            let proof = document(&folder.join("visibility.json"))?;
+            serde_json::from_value(proof["passes"][0]["step"].clone())?
+        } else {
+            WARMUP
+        };
+        record.playback.check(shot, row, first)
+    }
+
+    fn check(&self, shot: &Shot, row: &Value, first: u32) -> Result<()> {
+        let lead = shot.lead();
+        let history = lead - WARMUP;
+        ensure!(
+            self.interval > 0.
+                && self.interval < 0.1
+                && (1..=4097).contains(&self.steps.len())
+                && row["endpoint_checks"] == 4 + 2 * self.steps.len()
+                && self.rgba_sha256 == row["rgba_sha256"]
+                && first.checked_add(history) == Some(self.image_step)
+                && self.image_step >= lead
+                && self.image_step < self.steps.len() as u32,
+            "Wrong playback length, interval or image step"
+        );
+        let mut last_us = 0;
+        for (i, step) in self.steps.iter().enumerate() {
+            let index = i as u32;
+            let remaining = lead.saturating_sub(index);
+            let action = match (index <= lead, history > 0) {
+                (true, false) => Advance::Tick,
+                (true, true) => Advance::Replay,
+                (false, true) if index == lead + 1 => Advance::Pause,
+                _ => Advance::Held,
+            };
+            ensure!(
+                step.tick.checked_add(remaining) == Some(shot.tick)
+                    && step.engine.checked_add(remaining) == Some(shot.engine_tick)
+                    && step.advance == action
+                    && step.drawn == (index >= WARMUP - 2)
+                    && step.elapsed_us >= last_us
+                    && step.client_ticks == f64::from(step.engine)
+                    && step.effect_seconds.is_finite()
+                    && (action != Advance::Replay || step.effect_seconds == self.interval)
+                    && (action != Advance::Pause || step.effect_seconds == 0.),
+                "Playback step {i} expected {}/{} {action:?}, got {}/{} {:?} (client {}, effect {}s, drawn {})",
+                shot.tick.saturating_sub(remaining),
+                shot.engine_tick.saturating_sub(remaining),
+                step.tick,
+                step.engine,
+                step.advance,
+                step.client_ticks,
+                step.effect_seconds,
+                step.drawn
+            );
+            last_us = step.elapsed_us;
+        }
+        Ok(())
+    }
+}

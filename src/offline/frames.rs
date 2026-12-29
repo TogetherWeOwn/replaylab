@@ -4,6 +4,7 @@ use super::{
     boundary::Offline,
     diagnostics::Listener,
     ffi::*,
+    history::{Advance, Playback},
     host::RS,
     player::{Player, WARMUP, World},
     stage,
@@ -214,6 +215,7 @@ impl Sequence<'_, '_> {
         &self,
         endpoints: &mut Offline,
         mut samples: Option<&mut dyn Samples>,
+        mut playback: Option<&mut Playback>,
     ) -> Result<Capture> {
         let world = self.world;
         let p = &world.player;
@@ -266,6 +268,7 @@ impl Sequence<'_, '_> {
         let mut first_seen = None;
         let mut final_frame = None;
         let mut step = 0;
+        let started = playback.as_ref().map(|_| std::time::Instant::now());
         stage("rendering", "settled camera");
         loop {
             endpoints.check()?;
@@ -301,8 +304,14 @@ impl Sequence<'_, '_> {
                         && p.tick() + lead - advancing == shot.engine_tick,
                     "Missing client tick"
                 );
+                let mut advance = Advance::Held;
                 if (!held || continuing) && step <= lead {
                     world.simulate(dt, history != 0)?;
+                    advance = if history == 0 {
+                        Advance::Tick
+                    } else {
+                        Advance::Replay
+                    };
                     if history != 0
                         && first_seen.is_none()
                         && p.members()?.has(shot.unit.entity)
@@ -312,6 +321,7 @@ impl Sequence<'_, '_> {
                     }
                 } else if history != 0 && step == lead + 1 {
                     world.replay_frame(0.)?;
+                    advance = Advance::Pause;
                 } else if held && !follow && (pose_start + 4..=pose_start + 5).contains(&step) {
                     world.simulate_frame(dt)?;
                 }
@@ -369,6 +379,9 @@ impl Sequence<'_, '_> {
                                 s.measure(p, step - history, &state, &readout)?;
                             }
                             if final_frame.is_none() {
+                                if let Some(trace) = playback.as_deref_mut() {
+                                    trace.image(step, &readout);
+                                }
                                 pixels = readout;
                             }
                             final_frame = Some(state);
@@ -376,7 +389,11 @@ impl Sequence<'_, '_> {
                     }
                     gfx.check("readback")?;
                 }
-                gfx.present(rt, dt, draw, endpoints)
+                gfx.present(rt, dt, draw, endpoints)?;
+                if let (Some(trace), Some(start)) = (playback.as_deref_mut(), started) {
+                    trace.presented(p, dt, advance, draw, start.elapsed())?;
+                }
+                Ok(())
             })?;
             let last = history + samples.as_ref().map_or(WARMUP, |s| s.last_step());
             ensure!(step <= last && last <= 4096, "Invalid capture sequence");

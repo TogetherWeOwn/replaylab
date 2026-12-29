@@ -178,6 +178,7 @@ impl Worker {
             output: capture.to_owned(),
             width: 1280,
             measure: true,
+            record_playback: false,
             no_spectator_glow: no_glow,
             render_set: self.selection.clone(),
             local: None,

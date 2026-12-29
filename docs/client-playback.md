@@ -39,6 +39,21 @@ For an original public match on client 6961 (Steam 27669078), 6962 (Steam 276716
 
 The standalone host advances Valve's replay, simulation, scene and output events. At the end of each step it runs the registered script, body, physics, shadow, job and spawn callbacks in the order the client supplies, followed by the render service. It omits the general peer startup, coordinator and controller callbacks. An unrecognized frame listener or a changed table stops playback. A full desktop client can run additional systems.
 
+## Inspect one offline frame
+
+Add `--record-playback` to a single original `replay-frame` invocation. Use the same build, recording, view, display flags, resolution and measurement settings on every repeat. Supply a new output directory each time. This option rejects rewritten recordings, shared views and practice captures.
+
+The worker writes `playback.json` beside `frame.json`. The latter identifies the recording, camera, loaded modules and PNG. The history identifies the launch, executable and frame receipt by their original values or SHA-256 digests. The saved pixel digest identifies the first color sample. A depth run can continue for many draws after that sample.
+
+Steps start at zero after the seek and end after the last presentation. Each contains the relative demo tick, engine tick, client clock in ticks, last effect interval in seconds, action, draw status and elapsed microseconds since capture began. The interval field records seconds per demo tick. The wall time includes checks and readback. It excludes process startup and the seek.
+
+* `tick` simulates a demo tick without requesting a separate effect clock advance.
+* `replay` also advances the replay frame clock.
+* `pause` sends a zero interval to that clock.
+* `held` presents without a new simulation. A previous effect interval can remain visible during a hold.
+
+Compare the first differing step in runs that entered playback the same way. Keep color arrival, the first measured image and later visibility passes separate. These observations cannot establish which effect drew a pixel. A valid history establishes consistency with the requested capture. Comparing it with original replay playback is a separate check.
+
 ## After a Steam update
 
 Before starting the client, ReplayLab checks the installed libraries against `profile.json` and `client_modules.json`. The second file selects one layout from the hashes of the client, server and two Panorama DLLs. It covers 6957, 6959, 6960, 6961 and 6962. The observer pawn changed its method order in 6960, so ReplayLab checks its type before requesting the spectator view. For 6961 and 6962 the same catalog entry also records the Steam build and client version that support extended visibility checks. A partial update or an older library pair under a newer Steam build fails before playback. Rebuild the Rust reviewer after updating the catalog. Completed captures still require matching saved definitions and a catalog that recognized the original libraries.
