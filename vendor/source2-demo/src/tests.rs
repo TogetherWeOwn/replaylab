@@ -2420,3 +2420,388 @@ fn jump_keeps_the_table_defined_inside_the_first_checkpoint() {
     assert_eq!(table.name(), "first");
     assert_eq!(table.get_row(0).unwrap().key(), "a");
 }
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn ordinary_playback_keeps_table_created_in_first_checkpoint_after_packet() {
+    use crate::proto::CDemoFullPacket;
+
+    #[derive(Default)]
+    struct EntityStateObserver;
+    impl Observer for EntityStateObserver {
+        fn interests(&self) -> Interests {
+            Interests::ENTITY_STATE
+        }
+    }
+
+    let packet = CDemoPacket::decode(create_table_packet("first").as_slice()).unwrap();
+    let full = CDemoFullPacket {
+        string_table: None,
+        packet: Some(packet),
+    };
+    let demo = replay_with_playback_ticks(
+        12,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (
+                EDemoCommands::DemPacket,
+                1,
+                demo_packet_payload(&[(4090, &[])]),
+            ),
+            (EDemoCommands::DemFullPacket, 2, full.encode_to_vec()),
+            (EDemoCommands::DemPacket, 3, table_key_update(0)),
+            (EDemoCommands::DemStop, 12, vec![]),
+        ],
+    );
+
+    let mut p = Parser::from_reader(Cursor::new(&demo)).unwrap();
+    p.register_observer::<StringTableStateObserver>();
+    p.run_to_tick(3).unwrap();
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(0)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+
+    p.jump_to_tick(3).unwrap();
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(0)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+
+    let mut entity_parser = Parser::from_reader(Cursor::new(&demo)).unwrap();
+    entity_parser.register_observer::<EntityStateObserver>();
+    entity_parser.run_to_tick(3).unwrap();
+    assert_eq!(
+        entity_parser
+            .context()
+            .string_tables()
+            .get_by_name("first")
+            .unwrap()
+            .index(),
+        0
+    );
+}
+
+#[cfg(feature = "deadlock")]
+fn entity_create_packet_message(entries: &[(u32, u32)]) -> Vec<u8> {
+    use crate::proto::CSvcMsgPacketEntities;
+    use crate::stream::field_path::{FieldOp, FieldPathCodec};
+
+    let codec = FieldPathCodec::default();
+    let (finish_bits, finish_len) = (1_u32..=8)
+        .find_map(|len| {
+            (0..(1_u32 << len)).find_map(|bits| {
+                let bytes = bits.to_le_bytes();
+                let mut reader = SliceReader::new(&bytes);
+                let op = codec.read_op(&mut reader);
+                (op == FieldOp::FieldPathEncodeFinish && reader.bit_reader.bits_remaining() == Some(32 - len as usize))
+                    .then_some((bits, len))
+            })
+        })
+        .expect("find FieldPathEncodeFinish code");
+
+    let mut entity_data = Vec::new();
+    {
+        let mut writer = BitstreamWriter::new(&mut entity_data);
+        let mut prev_index: i64 = -1;
+        for &(index, serial) in entries {
+            let delta = (index as i64 - prev_index - 1) as u32;
+            writer.write_ubit_var(delta).unwrap();
+            writer.write_bits(2, 2).unwrap(); // EntityEvents::Created
+            writer.write_bits(1, 0).unwrap(); // class_id = 0 (class_id_size = 1)
+            writer.write_bits(17, serial as u64).unwrap();
+            writer.write_var_u32(0).unwrap();
+            writer.write_bits(finish_len, finish_bits as u64).unwrap();
+            prev_index = index as i64;
+        }
+        writer.flush().unwrap();
+    }
+
+    CSvcMsgPacketEntities {
+        updated_entries: Some(entries.len() as i32),
+        entity_data: Some(entity_data),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn ordinary_playback_applies_table_changes_from_skipped_checkpoints_and_preserves_entities() {
+    use crate::proto::{
+        c_demo_class_info::ClassT, CDemoClassInfo, CDemoFullPacket, CDemoSendTables,
+        CSvcMsgCreateStringTable, CSvcMsgFlattenedSerializer, CSvcMsgUpdateStringTable,
+        ProtoFlattenedSerializerT,
+    };
+
+    #[derive(Default)]
+    struct PlaybackObserver {
+        entity_events: Vec<(u32, EntityEvents, u32, u32)>,
+    }
+
+    impl Observer for PlaybackObserver {
+        fn interests(&self) -> Interests {
+            Interests::ENTITY_STATE | Interests::ENTITY_EVENTS | Interests::STRING_TABLE_STATE
+        }
+
+        fn on_entity(
+            &mut self,
+            ctx: &Context,
+            event: EntityEvents,
+            entity: &Entity,
+        ) -> ObserverResult {
+            self.entity_events
+                .push((ctx.tick(), event, entity.index(), entity.serial()));
+            Ok(())
+        }
+    }
+
+    let send_tables = {
+        let fs = CSvcMsgFlattenedSerializer {
+            serializers: vec![ProtoFlattenedSerializerT {
+                serializer_name_sym: Some(0),
+                ..Default::default()
+            }],
+            symbols: vec!["TestUnit".into()],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut data = write_var_u64_to_vec(fs.len() as u64);
+        data.extend_from_slice(&fs);
+        CDemoSendTables { data: Some(data) }.encode_to_vec()
+    };
+    let class_info = CDemoClassInfo {
+        classes: vec![ClassT {
+            class_id: Some(0),
+            network_name: Some("TestUnit".into()),
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec();
+    let server_info = CSvcMsgServerInfo {
+        max_classes: Some(1),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let net_tick = |tick| {
+        CNetMsgTick {
+            tick: Some(tick),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let create_table_msg = |name: &str| {
+        CSvcMsgCreateStringTable {
+            name: Some(name.into()),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let update_table_msg = |id: i32| {
+        CSvcMsgUpdateStringTable {
+            table_id: Some(id),
+            num_changed_entries: Some(1),
+            string_data: Some(vec![0x5b, 0x03, 0x00]),
+        }
+        .encode_to_vec()
+    };
+
+    let bootstrap = CDemoFullPacket {
+        string_table: None,
+        packet: Some(CDemoPacket::decode(create_table_packet("first").as_slice()).unwrap()),
+    }
+    .encode_to_vec();
+    let skipped_checkpoint_1 = CDemoFullPacket {
+        string_table: Some(table_rows("first", "a", &[1])),
+        packet: Some(CDemoPacket {
+            data: Some(packet_data(&[
+                (NetMessages::NetTick as i32, &net_tick(303)),
+                (
+                    SvcMessages::SvcPacketEntities as i32,
+                    &entity_create_packet_message(&[(0, 99), (1, 88)]),
+                ),
+                (
+                    SvcMessages::SvcCreateStringTable as i32,
+                    &create_table_msg("second"),
+                ),
+            ])),
+        }),
+    }
+    .encode_to_vec();
+    let skipped_checkpoint_2 = CDemoFullPacket {
+        string_table: Some(table_rows("first", "b", &[2])),
+        packet: Some(CDemoPacket {
+            data: Some(packet_data(&[
+                (NetMessages::NetTick as i32, &net_tick(505)),
+                (
+                    SvcMessages::SvcCreateStringTable as i32,
+                    &create_table_msg("third"),
+                ),
+                (
+                    SvcMessages::SvcUpdateStringTable as i32,
+                    &update_table_msg(2),
+                ),
+            ])),
+        }),
+    }
+    .encode_to_vec();
+
+    let demo = replay_with_playback_ticks(
+        12,
+        &[
+            (EDemoCommands::DemSendTables, u32::MAX, send_tables),
+            (EDemoCommands::DemClassInfo, u32::MAX, class_info),
+            (
+                EDemoCommands::DemSignonPacket,
+                u32::MAX,
+                demo_packet_payload(&[(SvcMessages::SvcServerInfo as i32, &server_info)]),
+            ),
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (EDemoCommands::DemFullPacket, 1, bootstrap),
+            (
+                EDemoCommands::DemPacket,
+                2,
+                demo_packet_payload(&[
+                    (NetMessages::NetTick as i32, &net_tick(102)),
+                    (
+                        SvcMessages::SvcPacketEntities as i32,
+                        &entity_create_packet_message(&[(0, 11)]),
+                    ),
+                ]),
+            ),
+            (EDemoCommands::DemFullPacket, 3, skipped_checkpoint_1),
+            (EDemoCommands::DemPacket, 4, table_key_update(1)),
+            (EDemoCommands::DemFullPacket, 5, skipped_checkpoint_2),
+            (EDemoCommands::DemPacket, 6, demo_packet_payload(&[])),
+            (EDemoCommands::DemStop, 12, vec![]),
+        ],
+    );
+
+    let mut p = Parser::from_reader(Cursor::new(&demo)).unwrap();
+    let obs = p.register_observer::<PlaybackObserver>();
+    p.run_to_tick(6).unwrap();
+
+    let names: Vec<_> = p
+        .context()
+        .string_tables()
+        .iter()
+        .map(|table| table.name())
+        .collect();
+    assert_eq!(names, ["first", "second", "third"]);
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(0)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "b"
+    );
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(1)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(2)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+    assert_eq!(p.context().net_tick(), 102);
+    assert_eq!(
+        p.context().entities().get_by_index(0).unwrap().serial(),
+        11
+    );
+    assert!(p.context().entities().get_by_index(1).is_err());
+    assert_eq!(
+        obs.borrow().entity_events,
+        vec![(2, EntityEvents::Created, 0, 11)]
+    );
+
+    p.jump_to_tick(4).unwrap();
+    assert_eq!(p.context().net_tick(), 303);
+    assert_eq!(
+        p.context().entities().get_by_index(0).unwrap().serial(),
+        99
+    );
+    assert_eq!(
+        p.context().entities().get_by_index(1).unwrap().serial(),
+        88
+    );
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(0)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "a"
+    );
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(1)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+
+    p.jump_to_tick(6).unwrap();
+    assert_eq!(p.context().net_tick(), 505);
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(0)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "b"
+    );
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(1)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(2)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+}
