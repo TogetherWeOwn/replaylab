@@ -120,13 +120,35 @@ fn index(client: P, demo: P, recording: &Recording) -> Result<Value> {
 }
 
 fn deliver_next(
-    _build: (u64, u32),
-    _local: P,
-    _demo: P,
-    _loop_state: P,
+    build: (u64, u32),
+    local: P,
+    demo: P,
+    loop_state: P,
     deliver: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    deliver()
+    if build != (27678042, 6965) {
+        return deliver();
+    }
+    let previous = int(local + 0x3a4);
+    let interval = float(local + 0xe4);
+    ensure!(
+        int(local + 0x244) == -1
+            && int(local + 0x238) == 6
+            && int(demo + 0x208) == -1
+            && ptr(loop_state) == local + 0x90
+            && !flag(local + 0x2a5)
+            && (0..I::MAX).contains(&previous)
+            && int(local + 0x254) == previous,
+        "Missing preceding DEMO tick"
+    );
+    // The packet handler subtracts this tick before the frame update replaces its interval.
+    unsafe { ((local + 0x2c356c) as *mut I).write_unaligned(previous) };
+    deliver()?;
+    ensure!(
+        int(local + 0x3a4) == previous + 1 && float(local + 0xc4) == interval,
+        "Unexpected DEMO packet interval after tick {previous}"
+    );
+    Ok(())
 }
 
 pub(super) struct Player<'a> {
@@ -180,6 +202,7 @@ impl<'a> Player<'a> {
         Ok(())
     }
     pub fn next(&self) -> Result<()> {
+        self.verify()?;
         let files = &self.rt.host.files;
         deliver_next(
             (files.build, files.version),
