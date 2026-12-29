@@ -265,6 +265,7 @@ fn clock_trials_change_only_the_declared_inputs() -> Result<()> {
         (Trial::Aligned, true, true, 275),
         (Trial::Scheduled, true, true, 275),
         (Trial::Opening, true, true, 275),
+        (Trial::Continuous, false, true, 8),
         (Trial::PauseSim, true, true, 275),
         (Trial::PausePre, true, true, 275),
         (Trial::PauseBoth, true, true, 275),

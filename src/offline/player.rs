@@ -379,7 +379,7 @@ impl<'a> Player<'a> {
     }
     fn opening(&self, world: &World, stop: u32) -> Result<Vec<f32>> {
         ensure!(
-            self.relative() == 1 && (3..=4096).contains(&stop),
+            self.relative() == 1 && (3..=16384).contains(&stop),
             "Unsupported opening"
         );
         ensure!(
@@ -488,6 +488,25 @@ impl<'a> Player<'a> {
             "Recording clock does not match the camera"
         );
         let start = Instant::now();
+        if entry.trial == super::history::Trial::Continuous {
+            ensure!(entry.trace && shot.tick == 9202, "Unplanned full playback");
+            let opening = self.opening(world, shot.tick)?;
+            ensure!(
+                self.relative() == shot.tick && self.tick() == shot.engine_tick,
+                "Incomplete full playback"
+            );
+            stage("finished", "full playback");
+            return Ok(Some(Jump {
+                opening,
+                origin: 1,
+                requested: shot.tick,
+                checkpoint: 1,
+                interval: float(self.local + 0xe4),
+                signon: recording.signon,
+                delivered: Vec::new(),
+                stops: Vec::new(),
+            }));
+        }
         let opening = if entry.trial == super::history::Trial::Opening {
             ensure!(entry.trace && target > 2047, "Need a traced forward jump");
             self.opening(world, 2047)?

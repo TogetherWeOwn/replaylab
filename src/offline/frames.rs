@@ -225,6 +225,7 @@ impl Sequence<'_, '_> {
         let shot = self.shot;
         let follow = self.follow.is_some();
         let held = self.held.is_some();
+        let arrived = trial == Trial::Continuous;
         ensure!(
             !self.advance_free || (held && samples.is_some() && !follow),
             "Invalid free camera continuation"
@@ -301,10 +302,10 @@ impl Sequence<'_, '_> {
                 if count == 2 && step <= lead {
                     world.replay_fraction(phase)?;
                 }
-                if (!held || continuing) && step > 0 && step <= lead && !intermediate {
+                if !arrived && (!held || continuing) && step > 0 && step <= lead && !intermediate {
                     p.next()?;
                 }
-                let advancing = if held && !continuing {
+                let advancing = if arrived || (held && !continuing) {
                     ticks
                 } else {
                     trial.advances(step).min(ticks)
@@ -318,7 +319,7 @@ impl Sequence<'_, '_> {
                 if intermediate {
                     world.replay_frame(frame_time)?;
                     advance = Advance::Intermediate;
-                } else if (!held || continuing) && step <= lead {
+                } else if !arrived && (!held || continuing) && step <= lead {
                     world.simulate(frame_time, pulse)?;
                     advance = if !pulse {
                         Advance::Tick
