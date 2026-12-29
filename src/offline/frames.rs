@@ -225,7 +225,7 @@ impl Sequence<'_, '_> {
         let shot = self.shot;
         let follow = self.follow.is_some();
         let held = self.held.is_some();
-        let arrived = trial == Trial::Continuous;
+        let arrived = trial.continuous();
         ensure!(
             !self.advance_free || (held && samples.is_some() && !follow),
             "Invalid free camera continuation"

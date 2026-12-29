@@ -377,7 +377,7 @@ impl<'a> Player<'a> {
         ensure!(method!(self.jobs[5],3,I,I=>0) == 1, "Replay did not resume");
         Ok(names)
     }
-    fn opening(&self, world: &World, stop: u32) -> Result<Vec<f32>> {
+    fn opening(&self, world: &World, stop: u32, trial: super::history::Trial) -> Result<Vec<f32>> {
         ensure!(
             self.relative() == 1 && (3..=16384).contains(&stop),
             "Unsupported opening"
@@ -448,6 +448,17 @@ impl<'a> Player<'a> {
             } else {
                 world.replay_frame(dt)?;
             }
+            if n + 550 > 2 * stop + 1
+                && matches!(
+                    trial,
+                    super::history::Trial::NonRendered | super::history::Trial::Prepared
+                )
+            {
+                if trial == super::history::Trial::Prepared {
+                    world.pre_output(n as I, dt)?;
+                }
+                world.advance_without_drawing()?;
+            }
             let after = observed();
             let recorded = ((n - 1) / 2).max(1);
             let expected = if n <= 4 {
@@ -488,9 +499,9 @@ impl<'a> Player<'a> {
             "Recording clock does not match the camera"
         );
         let start = Instant::now();
-        if entry.trial == super::history::Trial::Continuous {
+        if entry.trial.continuous() {
             ensure!(entry.trace && shot.tick == 9202, "Unplanned full playback");
-            let opening = self.opening(world, shot.tick)?;
+            let opening = self.opening(world, shot.tick, entry.trial)?;
             ensure!(
                 self.relative() == shot.tick && self.tick() == shot.engine_tick,
                 "Incomplete full playback"
@@ -509,7 +520,7 @@ impl<'a> Player<'a> {
         }
         let opening = if entry.trial == super::history::Trial::Opening {
             ensure!(entry.trace && target > 2047, "Need a traced forward jump");
-            self.opening(world, 2047)?
+            self.opening(world, 2047, entry.trial)?
         } else {
             Vec::new()
         };

@@ -32,12 +32,17 @@ pub(crate) enum Trial {
     Scheduled,
     Opening,
     Continuous,
+    NonRendered,
+    Prepared,
     PauseSim,
     PausePre,
     PauseBoth,
 }
 
 impl Trial {
+    pub fn continuous(self) -> bool {
+        matches!(self, Self::Continuous | Self::NonRendered | Self::Prepared)
+    }
     pub fn simulated_stops(self) -> bool {
         matches!(
             self,
@@ -90,7 +95,7 @@ impl Trial {
     }
 
     pub fn seconds(self, tick: f32) -> f32 {
-        if self.presentations() == 2 || matches!(self, Self::ShortInterval | Self::Continuous) {
+        if self.presentations() == 2 || self == Self::ShortInterval || self.continuous() {
             tick / 2.
         } else {
             tick
@@ -111,10 +116,8 @@ impl Trial {
 
     pub fn rate(self) -> bool {
         self.long_clock()
-            || matches!(
-                self,
-                Self::Rate | Self::Both | Self::Early | Self::PreRate | Self::Continuous
-            )
+            || self.continuous()
+            || matches!(self, Self::Rate | Self::Both | Self::Early | Self::PreRate)
     }
 
     pub fn pulse(self) -> bool {
@@ -278,14 +281,14 @@ impl Playback {
         let mut last_us = 0;
         for (i, step) in self.steps.iter().enumerate() {
             let index = i as u32;
-            let remaining = if trial == Trial::Continuous {
+            let remaining = if trial.continuous() {
                 0
             } else {
                 ticks.saturating_sub(trial.advances(index))
             };
             let intermediate = trial.reuses_packet(index, lead);
             let action = match (index <= lead, shot.lead() > WARMUP || trial.pulse()) {
-                (_, _) if trial == Trial::Continuous => Advance::Held,
+                (_, _) if trial.continuous() => Advance::Held,
                 (true, _) if intermediate => Advance::Intermediate,
                 (true, false) => Advance::Tick,
                 (true, true) => Advance::Replay,
@@ -304,7 +307,7 @@ impl Playback {
                     && step.client_ticks
                         == f64::from(step.engine) + f64::from(trial.position(index, lead))
                     && step.effect_seconds.is_finite()
-                    && (trial != Trial::Continuous || step.effect_seconds == 0.)
+                    && (!trial.continuous() || step.effect_seconds == 0.)
                     && (!matches!(action, Advance::Replay | Advance::Intermediate)
                         || step.effect_seconds == trial.seconds(self.interval))
                     && (action != Advance::Pause || step.effect_seconds == 0.),
