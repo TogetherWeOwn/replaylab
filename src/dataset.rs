@@ -1,12 +1,12 @@
 use crate::*;
 use anyhow::Context;
-use image::{
-    GenericImageView, Rgb, RgbImage,
-    imageops::{FilterType, replace},
-};
+use image::GenericImageView;
+#[path = "training_view.rs"]
+mod training;
 use install::sha;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::io::Write;
+pub(crate) use training::{letter, training_view};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -329,26 +329,6 @@ pub(crate) fn validate(s: &Sample, wh: (u32, u32), size: u32) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn letter(w: u32, h: u32, size: u32) -> (u32, u32, u32, u32) {
-    let scale = size as f64 / w.max(h) as f64;
-    let nw = ((w as f64 * scale).round() as u32).max(1);
-    let nh = ((h as f64 * scale).round() as u32).max(1);
-    (nw, nh, (size - nw) / 2, (size - nh) / 2)
-}
-// Review diagnostics and export must see exactly the same resized pixels.
-pub(crate) fn training_view(im: &image::DynamicImage, size: u32) -> RgbImage {
-    let (w, h) = im.dimensions();
-    let (nw, nh, x, y) = letter(w, h, size);
-    let mut rgb = RgbImage::from_pixel(size, size, Rgb([114; 3]));
-    replace(
-        &mut rgb,
-        &im.resize_exact(nw, nh, FilterType::Lanczos3).to_rgb8(),
-        x.into(),
-        y.into(),
-    );
-    rgb
-}
-
 fn yolo(b: [u32; 4], w: u32, h: u32, size: u32) -> Result<[f64; 4]> {
     let (nw, nh, x, y) = letter(w, h, size);
     let [l, t, r, d] = b.map(f64::from);
@@ -899,7 +879,7 @@ fn filter_resolves_indices() -> Result<()> {
 #[cfg(test)]
 mod export_contract {
     use super::*;
-    use image::{GrayImage, ImageBuffer, Luma};
+    use image::{GrayImage, ImageBuffer, Luma, Rgb, RgbImage};
     #[test]
     fn rejects_partial_mask_and_preserves_audit() -> Result<()> {
         let d = tempfile::tempdir()?;
