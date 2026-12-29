@@ -46,6 +46,11 @@ pub(crate) enum Trial {
     HoldRepeat,
     HoldSingles,
     HoldReverse,
+    HoldWatch,
+    HoldShift,
+    HoldOnly,
+    HoldSteady,
+    HoldFree,
     HoldInterval,
     HoldModes,
     HoldGame,
@@ -100,6 +105,11 @@ impl Trial {
                 | Self::HoldRepeat
                 | Self::HoldSingles
                 | Self::HoldReverse
+                | Self::HoldWatch
+                | Self::HoldShift
+                | Self::HoldOnly
+                | Self::HoldSteady
+                | Self::HoldFree
                 | Self::HoldInspectOpening
                 | Self::HoldInspectFull
         ) || self.fixed_interval()
@@ -140,6 +150,11 @@ impl Trial {
             | Self::HoldRepeat
             | Self::HoldSingles
             | Self::HoldReverse
+            | Self::HoldWatch
+            | Self::HoldShift
+            | Self::HoldOnly
+            | Self::HoldSteady
+            | Self::HoldFree
             | Self::HoldModes
             | Self::HoldGame
             | Self::HoldInterval

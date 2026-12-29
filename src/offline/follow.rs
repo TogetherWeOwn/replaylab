@@ -181,8 +181,8 @@ pub(crate) fn follow_worker() -> Result<()> {
         fs::create_dir(result.join(pass.name()))?;
         records.insert(pass, Vec::new());
     }
-    let mode = super::Launch::Replay;
-    let (groups, modules, checks, messages) = with_client(&game, width, mode, |rt, endpoints| {
+    let boot = super::Launch::Replay;
+    let (groups, modules, checks, messages) = with_client(&game, width, boot, |rt, endpoints| {
         ensure!(
             rt.host.files.build == build
                 && rt.host.files.version == h.client

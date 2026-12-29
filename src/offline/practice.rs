@@ -289,8 +289,8 @@ pub(crate) fn record_worker() -> Result<()> {
     );
     let engine = build_identity(&game)?;
     let settings = profile(&game)?;
-    let mode = super::Launch::Practice;
-    let (tick_zero, samples, loaded, checks) = with_client(&game, 640, mode, |rt, endpoints| {
+    let boot = super::Launch::Practice;
+    let (tick_zero, samples, loaded, checks) = with_client(&game, 640, boot, |rt, endpoints| {
         let run = simulate(rt, endpoints, &settings, &dir, seconds);
         let (first, samples) = match run {
             Ok(data) => data,

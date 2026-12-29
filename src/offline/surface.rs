@@ -248,6 +248,9 @@ impl Surface {
         ensure!(tex != 0 && ptr(tex) != 0, "Absent depth texture");
         Ok(tex)
     }
+    pub(super) fn depth_handle(&self, host: &Host) -> Result<P> {
+        self.scene_texture(self.scene_attachment(host.get("SceneSystem_002")?)?)
+    }
     pub fn depth(&self, host: &Host) -> Result<Vec<u8>> {
         let scene = host.get("SceneSystem_002")?;
         let (w, h) = (self.width as I, self.height as I);

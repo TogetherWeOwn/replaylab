@@ -42,13 +42,39 @@ enum Study {
     Unchanged,
     Forward,
     Reverse,
+    Watch,
+    Shift,
+    Only,
+    Steady,
+    Free,
 }
 
 impl Study {
+    fn every(self) -> bool {
+        matches!(
+            self,
+            Self::Watch | Self::Shift | Self::Only | Self::Steady | Self::Free
+        )
+    }
     fn passes(self, n: usize) -> Result<Vec<Vec<u16>>> {
         ensure!((1..=248).contains(&n), "Unexpected study population");
         match self {
             Self::Unchanged => Ok(vec![vec![]; 4 + 2 * (n.ilog2() as usize + 1)]),
+            Self::Watch | Self::Shift | Self::Only | Self::Steady | Self::Free => {
+                ensure!(n == 153, "Unexpected control size");
+                let mut sets = vec![vec![]; 153];
+                let actors: &[(usize, u16)] = match self {
+                    Self::Only => &[(48, 3)],
+                    Self::Steady => &[],
+                    Self::Free => &[(16, 1), (32, 2)],
+                    _ => &[(16, 1), (32, 2), (48, 3), (64, 4), (96, 7)],
+                };
+                for &(step, id) in actors {
+                    let pos = if self == Self::Shift { step + 21 } else { step };
+                    sets[pos].push(id);
+                }
+                Ok(sets)
+            }
             Self::Forward | Self::Reverse => {
                 let mut sets = vec![vec![], vec![]];
                 for i in 1..=n {
@@ -76,6 +102,7 @@ pub(super) struct Probes<'a> {
     extended: bool,
     practice: bool,
     study: Option<Study>,
+    seen_textures: Vec<usize>,
     pub inventory: Vec<Actor>,
     enabled: Vec<Actor>,
     hidden: Vec<Actor>,
@@ -98,6 +125,11 @@ impl<'a> Probes<'a> {
         trial: Trial,
     ) -> Result<Self> {
         let study = match trial {
+            Trial::HoldWatch => Some(Study::Watch),
+            Trial::HoldShift => Some(Study::Shift),
+            Trial::HoldOnly => Some(Study::Only),
+            Trial::HoldSteady => Some(Study::Steady),
+            Trial::HoldFree => Some(Study::Free),
             Trial::HoldRepeat => Some(Study::Unchanged),
             Trial::HoldSingles => Some(Study::Forward),
             Trial::HoldReverse => Some(Study::Reverse),
@@ -131,6 +163,7 @@ impl<'a> Probes<'a> {
             extended: p.rt.host.files.extended,
             practice,
             study,
+            seen_textures: vec![],
             inventory: vec![],
             enabled: vec![],
             hidden: vec![],
@@ -142,6 +175,13 @@ impl<'a> Probes<'a> {
             depth: vec![],
             background: vec![],
         })
+    }
+    fn stride(&self) -> u32 {
+        if self.study.is_some_and(Study::every) {
+            1
+        } else {
+            STRIDE
+        }
     }
     fn check(&self) -> Result<()> {
         if let Some(display) = self.display {
@@ -186,10 +226,10 @@ impl<'a> Probes<'a> {
 }
 impl Samples for Probes<'_> {
     fn last_step(&self) -> u32 {
-        self.first + STRIDE * self.plan.len().saturating_sub(1) as u32
+        self.first + self.stride() * self.plan.len().saturating_sub(1) as u32
     }
     fn sampled(&self, step: u32) -> bool {
-        step >= self.first && (step - self.first).is_multiple_of(STRIDE)
+        step >= self.first && (step - self.first).is_multiple_of(self.stride())
     }
     fn is_hidden(&self, id: u16) -> bool {
         self.hidden.iter().any(|a| a.entity == id)
@@ -273,7 +313,7 @@ impl Samples for Probes<'_> {
         let i = self.passes.len();
         ensure!(
             self.sampled(step)
-                && step == self.first + i as u32 * STRIDE
+                && step == self.first + i as u32 * self.stride()
                 && self.hidden.is_empty()
                 && actors::cast(p, self.camera, true)? == self.inventory,
             "Probe identity changed"
@@ -297,6 +337,40 @@ impl Samples for Probes<'_> {
         if i == 1 {
             self.background = data.clone();
         }
+        let view = if self.study.is_some_and(Study::every) {
+            let id = p.rt.target()?.depth_handle(p.rt.host)?;
+            let index = if let Some(i) = self.seen_textures.iter().position(|v| *v == id) {
+                i
+            } else {
+                self.seen_textures.push(id);
+                self.seen_textures.len() - 1
+            };
+            if i == 0 {
+                self.colors.push(pixels.to_vec());
+            }
+            let initial = &self.colors[0];
+            ensure!(
+                initial.len() == pixels.len() && pixels.len() == raw.len(),
+                "Unexpected readback size"
+            );
+            let mut buckets = [[0u64; 4]; 2];
+            for (((base, next), d), f) in initial
+                .chunks_exact(4)
+                .zip(pixels.chunks_exact(4))
+                .zip(raw.chunks_exact(4))
+                .zip(self.depth.chunks_exact(4))
+            {
+                let k = usize::from(d[..3] != f[..3]);
+                let strongest = (0..3).map(|i| base[i].abs_diff(next[i])).max().unwrap();
+                buckets[k][0] += 1;
+                buckets[k][1] += u64::from(strongest > 0);
+                buckets[k][2] += u64::from(strongest > 16);
+                buckets[k][3] += u64::from(strongest);
+            }
+            Some(json!({"surface":index,"color":digest(pixels),"groups":buckets}))
+        } else {
+            None
+        };
         if i >= self.plan.len() - 2 {
             let same = if i + 1 == self.plan.len() {
                 data.chunks_exact(4).all(|d| d[..3] == [0; 3])
@@ -315,7 +389,7 @@ impl Samples for Probes<'_> {
                     &self.root.join("unstable.json"),
                     &json!({
                         "status":"held","frame":frame,"passes":self.passes,"step":step,"actors":self.enabled,
-                        "study":self.study,"last":{"step":step,"removed":self.plan[i],"z_sha256":sha(&path)?,"d24s8_sha256":digest(&raw)},
+                        "study":self.study,"last":{"view":view,"step":step,"removed":self.plan[i],"z_sha256":sha(&path)?,"d24s8_sha256":digest(&raw)},
                         "labels_produced":false
                     }),
                 )?;
@@ -331,7 +405,11 @@ impl Samples for Probes<'_> {
         compressor.finish()?;
         let mut sample = json!({"step":step,"removed":self.plan[i],"z_sha256":sha(&path)?,"d24s8_sha256":digest(&raw)});
         if self.study.is_some() {
-            sample["color_sha256"] = json!(digest(pixels));
+            if let Some(view) = view {
+                sample["view"] = view;
+            } else {
+                sample["color_sha256"] = json!(digest(pixels));
+            }
         }
         self.passes.push(sample);
         if let Some(study) = self.study
