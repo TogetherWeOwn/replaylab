@@ -411,7 +411,14 @@ impl<'a> Player<'a> {
             startup.0 == 0 && startup.1 == 0 && startup.3 == 6,
             "Unexpected first state {startup:?}"
         );
-        for n in 1..=2 * stop + 1 {
+        let prefix = trial.opening_frames();
+        let total = 2 * stop + 1;
+        ensure!(
+            trial.history_frames() <= total,
+            "Opening shorter than output interval"
+        );
+        world.monitor.opening_boundary(true)?;
+        for n in 1..=total {
             let last = n == 2 * stop + 1;
             let fraction = if !last && n % 2 == 1 { 0.5 } else { 0. };
             world.replay_fraction(fraction)?;
@@ -465,8 +472,16 @@ impl<'a> Player<'a> {
                 }
                 world.advance_without_drawing()?;
             }
-            if trial.draw_history() && n + 550 > 2 * stop + 1 {
-                prepare(n + 550 - 2 * stop - 2, dt)?;
+            if trial == super::history::Trial::FullPrep {
+                world.pre_output(n as I - 2, dt)?;
+                world.advance_without_drawing()?;
+            }
+            if prefix > 0 {
+                if n <= prefix {
+                    prepare(n - 1, dt)?;
+                }
+            } else if trial.draw_history() && n > total - trial.history_frames() {
+                prepare(n - 1 - (total - trial.history_frames()), dt)?;
             }
             let after = observed();
             let recorded = ((n - 1) / 2).max(1);
@@ -488,6 +503,7 @@ impl<'a> Player<'a> {
             );
             times.push(t);
         }
+        world.monitor.opening_boundary(false)?;
         Ok(times)
     }
     fn seek(

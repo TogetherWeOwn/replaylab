@@ -7,6 +7,8 @@ use serde::Serialize;
 #[derive(Default, Serialize)]
 pub(super) struct Calls {
     order: String,
+    opening_start: Option<(usize, usize)>,
+    opening_end: Option<(usize, usize)>,
     ticks: Vec<([I; 4], I, I)>,
     simulation: Vec<(f32, f32, u8, I, I, f32, f32)>,
     time: Vec<(I, f64, f64, f64, f64)>,
@@ -44,11 +46,39 @@ impl Monitor {
         self.calls.is_some()
     }
 
+    pub fn opening_boundary(&self, start: bool) -> Result<()> {
+        let Some(calls) = &self.calls else {
+            return Ok(());
+        };
+        let mut calls = calls.borrow_mut();
+        let cursor = (calls.order.len(), calls.simulation.len());
+        ensure!(
+            calls.opening_start.is_none() == start && calls.opening_end.is_none(),
+            "Unbalanced opening"
+        );
+        if start {
+            calls.opening_start = Some(cursor)
+        } else {
+            calls.opening_end = Some(cursor)
+        }
+        Ok(())
+    }
+
     pub fn duration(&self, interval: f32) -> f32 {
-        match self.trial {
-            Trial::FrameDuration => 1. / 128.,
-            Trial::ScheduledDuration => interval,
-            _ => 0.,
+        if self.trial == Trial::ScheduledDuration {
+            return interval;
+        }
+        let fixed = self.trial.opening_frames() != 0
+            || matches!(self.trial, Trial::FrameDuration | Trial::FullPrep);
+        if fixed
+            && self.calls.as_ref().is_some_and(|c| {
+                let c = c.borrow();
+                c.opening_start.is_some() && c.opening_end.is_none()
+            })
+        {
+            1. / 128.
+        } else {
+            0.
         }
     }
 

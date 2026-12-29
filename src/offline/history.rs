@@ -33,6 +33,11 @@ pub(crate) enum Trial {
     Opening,
     Continuous,
     FrameDuration,
+    StartOnly,
+    InitialOutput,
+    OpeningOutput,
+    ExtendedOutput,
+    FullPrep,
     ScheduledDuration,
     NonRendered,
     Prepared,
@@ -45,14 +50,32 @@ pub(crate) enum Trial {
 }
 
 impl Trial {
+    pub fn opening_frames(self) -> u32 {
+        match self {
+            Self::StartOnly | Self::InitialOutput => 16,
+            Self::OpeningOutput => 512,
+            Self::ExtendedOutput => 4095,
+            _ => 0,
+        }
+    }
+    pub fn history_frames(self) -> u32 {
+        match self {
+            Self::Surface | Self::Approach | Self::PacketDraw => 550,
+            _ => self.opening_frames(),
+        }
+    }
     pub fn draw_history(self) -> bool {
-        matches!(self, Self::Surface | Self::Approach | Self::PacketDraw)
+        self.history_frames() != 0
     }
     pub fn continuous(self) -> bool {
         self.draw_history()
             || matches!(
                 self,
-                Self::Continuous | Self::FrameDuration | Self::NonRendered | Self::Prepared
+                Self::Continuous
+                    | Self::FrameDuration
+                    | Self::FullPrep
+                    | Self::NonRendered
+                    | Self::Prepared
             )
     }
     pub fn simulated_stops(self) -> bool {

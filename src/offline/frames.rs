@@ -198,6 +198,8 @@ impl Sequence<'_, '_> {
             "Unplanned playback history"
         );
         let gfx = Graphics::new(rt, self.messages)?;
+        let prefix = trial.opening_frames() > 0;
+        let count = trial.history_frames();
         let mut observer = None;
         let mut arrived = Vec::new();
         let start = endpoints.checks;
@@ -207,13 +209,30 @@ impl Sequence<'_, '_> {
                 "Unexpected preparation step"
             );
             endpoints.check()?;
-            if step == 0 {
+            if step == 0 && !prefix {
                 observer = Some(Observer::new(p, self.shot)?);
             }
-            let view = observer.context("No free camera")?;
-            let draw = step >= 6
-                && (trial == Trial::Approach || trial == Trial::PacketDraw && step % 2 == 1);
-            let first_draw = if trial == Trial::PacketDraw { 7 } else { 6 };
+            let draw = if prefix {
+                trial != Trial::StartOnly
+            } else {
+                step >= 6
+                    && (trial == Trial::Approach || trial == Trial::PacketDraw && step % 2 == 1)
+            };
+            let first_draw = if prefix {
+                0
+            } else if trial == Trial::PacketDraw {
+                7
+            } else {
+                6
+            };
+            let camera = || -> Result<()> {
+                if !prefix {
+                    observer
+                        .context("No free camera")?
+                        .approach_camera(world, self.shot, step)?;
+                }
+                Ok(())
+            };
             let stationary = dt == 0.;
             let current = float(p.local + 0xc0) * 64.;
             let initial = p.relative();
@@ -227,16 +246,17 @@ impl Sequence<'_, '_> {
                 core_call!(host, RS, 14, ());
                 core_call!(host, "VMaterialSystem2_001", 20, ());
                 if draw {
-                    view.approach_camera(world, self.shot, step)
-                        .with_context(|| format!("Approach camera at {step}"))?;
+                    camera().with_context(|| format!("Approach camera at {step}"))?;
                     gfx.request(step as I, step == first_draw, world.session)?;
                 }
-                world.pre_output(step as I, dt)?;
-                if step == 3 {
-                    view.roam(rt, self.shot.pose)?;
+                world.pre_output(step as I - I::from(prefix), dt)?;
+                if step == 3 && !prefix {
+                    observer
+                        .context("No free camera")?
+                        .roam(rt, self.shot.pose)?;
                 }
                 if draw {
-                    view.approach_camera(world, self.shot, step)?;
+                    camera()?;
                     gfx.check("before approach output")?;
                     method!(gfx.gpu,171,(),I=>1);
                     world.output(dt)?;
@@ -248,8 +268,8 @@ impl Sequence<'_, '_> {
                 gfx.flush(world, draw)?;
                 let mut digest = None;
                 if draw {
-                    view.approach_camera(world, self.shot, step)?;
-                    if stationary || step >= 546 {
+                    camera()?;
+                    if stationary || step >= count - 4 {
                         digest = Some(super::capture::digest(&rt.target()?.rgba()?));
                     }
                 }
@@ -272,9 +292,9 @@ impl Sequence<'_, '_> {
         })?;
         let checks = endpoints.checks - start;
         ensure!(
-            checks == 1100
-                && arrived.len() == 550
-                && int(gfx.gpu + 0x20) == 550
+            checks == 2 * count as usize
+                && arrived.len() == count as usize
+                && int(gfx.gpu + 0x20) == count as I
                 && p.relative() == self.shot.tick
                 && p.tick() == self.shot.engine_tick,
             "Incomplete approach"
@@ -350,10 +370,7 @@ impl Sequence<'_, '_> {
         }
         let (observer, offset) = match self.held {
             Some(h) => (h.observer, h.last_step),
-            None => (
-                Observer::new(p, shot)?,
-                if trial.draw_history() { 550 } else { 0 },
-            ),
+            None => (Observer::new(p, shot)?, trial.history_frames()),
         };
         let dt = float(p.local + 0xe4);
         ensure!(dt > 0. && dt < 0.1, "Invalid client tick interval");
