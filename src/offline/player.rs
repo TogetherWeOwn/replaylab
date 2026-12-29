@@ -119,6 +119,38 @@ fn index(client: P, demo: P, recording: &Recording) -> Result<Value> {
     )
 }
 
+fn deliver_next(
+    build: (u64, u32),
+    local: P,
+    demo: P,
+    loop_state: P,
+    deliver: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if build != (27678042, 6965) {
+        return deliver();
+    }
+    let previous = int(local + 0x3a4);
+    let interval = float(local + 0xe4);
+    ensure!(
+        int(local + 0x244) == -1
+            && int(local + 0x238) == 6
+            && int(demo + 0x208) == -1
+            && ptr(loop_state) == local + 0x90
+            && !flag(local + 0x2a5)
+            && (0..I::MAX).contains(&previous)
+            && int(local + 0x254) == previous,
+        "Missing preceding DEMO tick"
+    );
+    // The packet handler subtracts this tick before the frame update replaces its interval.
+    unsafe { ((local + 0x2c356c) as *mut I).write_unaligned(previous) };
+    deliver()?;
+    ensure!(
+        int(local + 0x3a4) == previous + 1 && float(local + 0xc4) == interval,
+        "Unexpected DEMO packet interval after tick {previous}"
+    );
+    Ok(())
+}
+
 pub(super) struct Player<'a> {
     pub rt: &'a Runtime,
     jobs: [P; 6],
@@ -170,7 +202,15 @@ impl<'a> Player<'a> {
         Ok(())
     }
     pub fn next(&self) -> Result<()> {
-        self.deliver(self.packet()?)
+        self.verify()?;
+        let files = &self.rt.host.files;
+        deliver_next(
+            (files.build, files.version),
+            self.local,
+            self.demo,
+            self.rt.client.loop_state,
+            || self.deliver(self.packet()?),
+        )
     }
     fn pump(&self) -> Result<()> {
         core_call!(self.rt.host, RS, 14, ());
@@ -526,4 +566,59 @@ impl<'a> World<'a> {
         world.finish()?;
         result
     }
+}
+
+#[test]
+fn ordinary_packets_measure_one_tick_after_a_seek() -> Result<()> {
+    let mut client = vec![0u8; 0x2c3570];
+    let mut demo = [0u8; 0x20c];
+    write(&mut demo, 0x208, -1i32);
+    write(&mut client, 0x238, 6i32);
+    write(&mut client, 0x244, -1i32);
+    write(&mut client, 0xe4, 1f32 / 64.);
+    for incoming in [12991i32, 12992] {
+        write(&mut client, 0x254, incoming - 1);
+        write(&mut client, 0x3a4, incoming - 1);
+        let local = client.as_mut_ptr() as P;
+        let state = local + 0x90;
+        let mut elapsed = None;
+        deliver_next((27678042, 6965), local, at(&demo), at(&state), || {
+            let ticks = incoming - int(local + 0x2c356c);
+            let duration = ticks as f32 * float(local + 0xe4);
+            elapsed = Some(duration);
+            unsafe {
+                ((local + 0x3a4) as *mut I).write_unaligned(incoming);
+                ((local + 0xc4) as *mut f32).write_unaligned(duration);
+            }
+            Ok(())
+        })?;
+        assert_eq!(elapsed, Some(0.015625));
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_delivery_requires_a_finished_seek_only_on_the_verified_build() -> Result<()> {
+    let mut client = vec![0u8; 0x2c3570];
+    let mut demo = [0u8; 0x20c];
+    write(&mut demo, 0x208, 51i32);
+    write(&mut client, 0x238, 6i32);
+    write(&mut client, 0x244, -1i32);
+    write(&mut client, 0xe4, 1f32 / 64.);
+    write(&mut client, 0x254, 12990i32);
+    write(&mut client, 0x3a4, 12990i32);
+    let local = client.as_mut_ptr() as P;
+    let state = local + 0x90;
+    let mut calls = 0;
+    let mut send = |build| {
+        deliver_next(build, local, at(&demo), at(&state), || {
+            calls += 1;
+            Ok(())
+        })
+    };
+    send((27671643, 6962))?;
+    assert!(send((27678042, 6965)).is_err());
+    assert_eq!(calls, 1);
+    assert_eq!(int(local + 0x2c356c), 0);
+    Ok(())
 }
