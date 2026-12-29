@@ -336,7 +336,10 @@ impl Sequence<'_, '_> {
                 } else if pulse && (step == lead + 1 || trial.repeat_pause()) {
                     world.replay_frame(0.)?;
                     advance = Advance::Pause;
-                } else if held && !follow && (pose_start + 4..=pose_start + 5).contains(&step) {
+                } else if (held || arrived)
+                    && !follow
+                    && (pose_start + 4..=pose_start + 5).contains(&step)
+                {
                     world.simulate_frame(dt)?;
                 }
                 let draw = step >= first_draw;
