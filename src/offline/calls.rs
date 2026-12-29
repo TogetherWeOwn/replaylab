@@ -12,6 +12,7 @@ struct ClientClock {
     ticks: I,
     fractions: [f32; 2],
     interval: f32,
+    paused: [bool; 2],
 }
 impl ClientClock {
     fn sample(p: &Player) -> Result<Self> {
@@ -19,7 +20,8 @@ impl ClientClock {
             ptr(p.rt.client.loop_state) == p.local + 0x90
                 && slot(p.local, 73) == p.rt.base + 0x6a020
                 && slot(p.local, 74) == p.rt.base + 0x6a030
-                && slot(p.local, 11) == p.rt.base + 0x5d670,
+                && slot(p.local, 11) == p.rt.base + 0x5d670
+                && ptr(p.demo) == p.rt.base + 0x4d9ed8,
             "Unexpected local client clock"
         );
         let at = p.local;
@@ -30,6 +32,7 @@ impl ClientClock {
             ticks: int(at + 0xa8),
             fractions: [float(at + 0x2c355c), float(at + 0x2c3560)],
             interval: float(at + 0x2c3564),
+            paused: [flag(p.demo + 0x1231), flag(p.local + 0x2a5)],
         })
     }
 }

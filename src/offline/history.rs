@@ -56,6 +56,10 @@ pub(crate) enum Trial {
     HoldGame,
     HoldGameOpening,
     HoldGameFull,
+    HoldStop,
+    HoldFlow,
+    HoldFlowOpening,
+    HoldFlowFull,
     HoldLocalIndex,
     HoldLocalTimes,
     HoldLocalFrame,
@@ -91,10 +95,23 @@ impl Trial {
             Self::HoldModes | Self::HoldGame | Self::HoldGameOpening | Self::HoldGameFull
         )
     }
+    pub fn hold_demo(self) -> bool {
+        self == Self::HoldStop || self.flow()
+    }
+    pub fn flow(self) -> bool {
+        matches!(
+            self,
+            Self::HoldFlow | Self::HoldFlowOpening | Self::HoldFlowFull
+        )
+    }
     pub fn fixed_interval(self) -> bool {
         matches!(
             self,
-            Self::HoldLocalIndex
+            Self::HoldStop
+                | Self::HoldFlow
+                | Self::HoldFlowOpening
+                | Self::HoldFlowFull
+                | Self::HoldLocalIndex
                 | Self::HoldLocalTimes
                 | Self::HoldLocalFrame
                 | Self::HoldLocalFull
@@ -167,6 +184,8 @@ impl Trial {
             | Self::HoldFree
             | Self::HoldModes
             | Self::HoldGame
+            | Self::HoldStop
+            | Self::HoldFlow
             | Self::HoldLocalIndex
             | Self::HoldLocalTimes
             | Self::HoldLocalFrame
@@ -175,6 +194,7 @@ impl Trial {
             Self::OpeningOutput
             | Self::Clocked
             | Self::HoldGameOpening
+            | Self::HoldFlowOpening
             | Self::HoldLocalOpening
             | Self::HoldIntervalOpening
             | Self::HoldInspectOpening
@@ -182,6 +202,7 @@ impl Trial {
             Self::ExtendedOutput | Self::Longer => 4095,
             Self::Whole
             | Self::HoldGameFull
+            | Self::HoldFlowFull
             | Self::HoldLocalFull
             | Self::HoldIntervalFull
             | Self::HoldInspectFull

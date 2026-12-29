@@ -377,6 +377,29 @@ impl<'a> Player<'a> {
         ensure!(method!(self.jobs[5],3,I,I=>0) == 1, "Replay did not resume");
         Ok(names)
     }
+    fn pause_recording(&self) -> Result<()> {
+        self.verify()?;
+        let demo = self.demo;
+        let base = self.rt.base;
+        ensure!(
+            ptr(demo) == base + 0x4d9ed8
+                && ptr(base + 0x8b3fb0) == self.local
+                && int(demo + 0x10) == 0
+                && slot(demo, 12) == base + 0x34c30
+                && slot(demo, 18) == base + 0x346c0
+                && !flag(self.local + 0x2a5)
+                && !method!(demo, 12, B),
+            "Expected an active offline recording before pause"
+        );
+        let current = self.tick();
+        method!(demo,18,(),f32=>0.);
+        self.verify()?;
+        ensure!(
+            method!(demo, 12, B) && flag(self.local + 0x2a5) && self.tick() == current,
+            "Demo player did not hold the current tick"
+        );
+        Ok(())
+    }
     pub(super) fn opening(
         &self,
         world: &World,
@@ -453,7 +476,7 @@ impl<'a> Player<'a> {
                         .with_context(|| format!("Opening delivery {n} at {before:?}"))?;
                 }
             }
-            let dt = if last { 0. } else { 1. / 128. };
+            let dt = if last && !trial.flow() { 0. } else { 1. / 128. };
             if n <= 12 || n.is_multiple_of(32) || last {
                 stage("simulating opening", &format!("{n} {:?}", observed()));
             }
@@ -519,6 +542,9 @@ impl<'a> Player<'a> {
             );
         }
         world.monitor.opening_boundary(false)?;
+        if trial.hold_demo() {
+            self.pause_recording()?;
+        }
         Ok(times)
     }
     fn seek(
@@ -792,7 +818,7 @@ pub(super) struct World<'a> {
     pub player: Player<'a>,
     pub session: P,
     pub monitor: super::calls::Monitor,
-    trial: super::history::Trial,
+    pub trial: super::history::Trial,
     pub timing: std::cell::Cell<Option<LoopTime>>,
     continuation: std::cell::Cell<Option<ElapsedClock>>,
     context: Box<[u64; 12]>,
@@ -805,9 +831,13 @@ impl<'a> World<'a> {
         let (index, durations, clocks) = match self.trial {
             Trial::HoldLocalIndex => (true, false, false),
             Trial::HoldLocalTimes => (false, true, false),
-            Trial::HoldLocalFrame | Trial::HoldLocalOpening | Trial::HoldLocalFull => {
-                (true, true, true)
-            }
+            Trial::HoldStop
+            | Trial::HoldFlow
+            | Trial::HoldFlowOpening
+            | Trial::HoldFlowFull
+            | Trial::HoldLocalFrame
+            | Trial::HoldLocalOpening
+            | Trial::HoldLocalFull => (true, true, true),
             _ => return Ok(()),
         };
         p.verify()?;

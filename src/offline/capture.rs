@@ -273,6 +273,7 @@ impl CaptureJob {
                 | Trial::HoldReverse
                 | Trial::HoldFull
                 | Trial::HoldGameFull
+                | Trial::HoldFlowFull
                 | Trial::HoldLocalFull
                 | Trial::HoldIntervalFull
                 | Trial::HoldInspectFull => 810,
