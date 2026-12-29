@@ -294,7 +294,7 @@ impl CaptureJob {
                 let review = tempfile::Builder::new()
                     .prefix("stopped-")
                     .tempdir_in(parent)?;
-                for part in ["incomplete.json", "unstable.json", "depth"] {
+                for part in ["incomplete.json", "unstable.json", "depth", "held.rgba"] {
                     if root.join(part).try_exists()? {
                         fs::rename(root.join(part), review.path().join(part))?;
                     }
@@ -803,6 +803,12 @@ impl CaptureJob {
                                 && failure.downcast_ref::<Held>().is_some()
                             {
                                 let launch = std::env::current_dir()?;
+                                if let (Some(trace), Some(pixels)) = (
+                                    history.as_ref(),
+                                    probes.as_ref().and_then(Probes::source_pixels),
+                                ) {
+                                    trace.save_held_image(&folder, pixels)?;
+                                }
                                 save(
                                     &folder.join("incomplete.json"),
                                     &json!({

@@ -449,6 +449,16 @@ impl Playback {
         self.rgba_sha256 = digest(rgba);
     }
 
+    pub fn save_held_image(&self, folder: &Path, pixels: &[u8]) -> Result<()> {
+        use std::{fs::File, io::Write};
+        ensure!(
+            digest(pixels) == self.rgba_sha256,
+            "Held image differs from playback"
+        );
+        File::create_new(folder.join("held.rgba"))?.write_all(pixels)?;
+        Ok(())
+    }
+
     pub fn save(self, folder: &Path) -> Result<()> {
         let record = Record {
             schema: 1,
@@ -597,4 +607,22 @@ fn travel_after_an_odd_series_of_blocks() {
         (1..=lead).filter(|&i| !v.reuses_packet(i, lead)).count(),
         275
     );
+}
+
+#[test]
+fn held_image_is_only_the_recorded_draw() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut trace = Playback::default();
+    let source = [10, 20, 30, 255];
+    trace.image(72, &source);
+    assert!(
+        trace
+            .save_held_image(dir.path(), &[10, 20, 31, 255])
+            .is_err()
+    );
+    assert!(dir.path().read_dir()?.next().is_none());
+    trace.save_held_image(dir.path(), &source)?;
+    assert_eq!(std::fs::read(dir.path().join("held.rgba"))?, source);
+    assert!(trace.save_held_image(dir.path(), &source).is_err());
+    Ok(())
 }

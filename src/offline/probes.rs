@@ -206,6 +206,9 @@ impl<'a> Probes<'a> {
         }
         Ok(())
     }
+    pub fn source_pixels(&self) -> Option<&[u8]> {
+        self.colors.first().map(Vec::as_slice)
+    }
     pub fn write(&self, width: usize) -> Result<String> {
         self.check()?;
         ensure!(
@@ -354,6 +357,9 @@ impl Samples for Probes<'_> {
         if i == background_sample(self.study, self.plan.len()) {
             self.background = data.clone();
         }
+        if i == 0 || self.study.is_none() {
+            self.colors.push(pixels.to_vec());
+        }
         let view = if self.study.is_some_and(Study::every) {
             let id = p.rt.target()?.depth_handle(p.rt.host)?;
             let index = if let Some(i) = self.seen_textures.iter().position(|v| *v == id) {
@@ -362,9 +368,6 @@ impl Samples for Probes<'_> {
                 self.seen_textures.push(id);
                 self.seen_textures.len() - 1
             };
-            if i == 0 {
-                self.colors.push(pixels.to_vec());
-            }
             let initial = &self.colors[0];
             ensure!(
                 initial.len() == pixels.len() && pixels.len() == raw.len(),
@@ -414,9 +417,6 @@ impl Samples for Probes<'_> {
                 )?;
             }
             require_view(same, "Scene depth did not repeat")?;
-        }
-        if self.study.is_none() {
-            self.colors.push(pixels.to_vec());
         }
         let path = self.root.join("depth").join(format!("{i}.z"));
         let mut compressor = ZlibEncoder::new(File::create_new(&path)?, Compression::fast());
