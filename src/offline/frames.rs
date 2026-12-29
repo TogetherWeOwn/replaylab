@@ -597,6 +597,13 @@ impl Sequence<'_, '_> {
                                 image_step = Some(step);
                                 if let Some(trace) = playback.as_deref_mut() {
                                     trace.image(step, &readout);
+                                    if trial.match_clock()
+                                        && samples.is_some()
+                                        && std::env::var_os("REPLAYLAB_DIAGNOSTICS").is_some()
+                                        && std::env::var_os("REPLAYLAB_EFFECT_REPORT").is_some()
+                                    {
+                                        trace.effects = Some(self.messages.effects(rt)?);
+                                    }
                                 }
                                 pixels = readout;
                             }

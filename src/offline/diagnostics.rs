@@ -1,5 +1,5 @@
 //! Collect a bounded list of resource errors without exporting the client's log.
-use super::{ffi::*, start::Runtime};
+use super::{effect_report::EffectReport, ffi::*, start::Runtime};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
@@ -34,6 +34,7 @@ pub(super) struct Messages {
     critical: BTreeSet<&'static str>,
     pub warnings: BTreeMap<String, usize>,
     pub missing: BTreeSet<String>,
+    report: Option<EffectReport>,
 }
 fn component(s: &str) -> bool {
     s.bytes()
@@ -47,6 +48,9 @@ fn extension<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
 }
 impl Messages {
     fn record(&mut self, s: &str) {
+        if let Some(report) = &mut self.report {
+            report.record(s);
+        }
         for code in CRITICAL {
             if s.contains(code) {
                 self.critical.insert(code);
@@ -112,6 +116,45 @@ pub(super) struct Listener {
     unregister: P,
 }
 impl Listener {
+    pub fn effects(&self, rt: &Runtime) -> Result<EffectReport> {
+        let files = &rt.host.files;
+        ensure!(
+            files.build == 27678042
+                && files.version == 6965
+                && files.hashes.get("particles").map(String::as_str)
+                    == Some("028a5a15072e59d17b9699497e8a84bdd737029906609ef2572f2d914bffc859"),
+            "Unexpected particle library"
+        );
+        let module = rt.host.module("particles")?;
+        let list = module.base + 0xb4c90;
+        ensure!(
+            module.has(list)
+                && module.has(list + 16)
+                && copy::<17>(list)
+                    == [
+                        0x45, 0x33, 0xc0, 0x48, 0x8d, 0x0d, 0xa6, 0x74, 0x55, 0x00, 0x33, 0xd2,
+                        0xe9, 0x7f, 0xf4, 0xff, 0xff
+                    ],
+            "Unexpected particle diagnostic"
+        );
+        let lock = || {
+            self.log
+                .messages
+                .lock()
+                .ok()
+                .context("Unusable renderer diagnostics")
+        };
+        {
+            let mut messages = lock()?;
+            ensure!(messages.report.is_none(), "Repeated particle query");
+            messages.report = Some(EffectReport::default());
+        }
+        call!(list, ());
+        let report = lock()?.report.take().context("No particle report")?;
+        ensure!(report.valid(), "Invalid particle report");
+        Ok(report)
+    }
+
     pub fn start(rt: &Runtime) -> Result<Self> {
         let module = rt.host.module("tier0")?;
         let register = module.symbol(c"LoggingSystem_RegisterLoggingListener")?;

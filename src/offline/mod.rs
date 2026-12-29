@@ -15,6 +15,7 @@ mod color;
 mod demo_timer;
 mod diagnostics;
 mod display;
+mod effect_report;
 mod events;
 mod files;
 mod follow;

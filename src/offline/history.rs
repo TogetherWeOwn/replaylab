@@ -398,6 +398,8 @@ pub(super) struct Playback {
     steps: Vec<Step>,
     image_step: u32,
     rgba_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<super::effect_report::EffectReport>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -487,12 +489,21 @@ impl Playback {
         } else {
             WARMUP
         };
-        let trial = row
+        let trial: Trial = row
             .get("effect_trial")
             .cloned()
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        let requested = trial.match_clock()
+            && measured
+            && std::env::var_os("REPLAYLAB_DIAGNOSTICS").is_some()
+            && std::env::var_os("REPLAYLAB_EFFECT_REPORT").is_some();
+        ensure!(
+            matches!((requested, &record.playback.effects), (false, None))
+                || requested && record.playback.effects.as_ref().is_some_and(|r| r.valid()),
+            "Unexpected or incomplete effect report"
+        );
         record.playback.check(shot, row, first, trial)
     }
 
