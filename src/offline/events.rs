@@ -121,7 +121,7 @@ impl World<'_> {
         );
         method!(p.local,73,(),f32=>phase);
         method!(p.local,74,(),f32=>phase);
-        Ok(())
+        self.monitor.incoming(p)
     }
     pub fn replay_frame(&self, elapsed: f32) -> Result<()> {
         let p = &self.player;

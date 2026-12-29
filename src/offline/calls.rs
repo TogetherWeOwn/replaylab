@@ -4,8 +4,41 @@ use super::{ffi::*, history::Trial, player::Player};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
+#[derive(Serialize)]
+struct ClientClock {
+    frame: I,
+    real: f32,
+    times: [f32; 2],
+    ticks: I,
+    fractions: [f32; 2],
+    interval: f32,
+}
+impl ClientClock {
+    fn sample(p: &Player) -> Result<Self> {
+        ensure!(
+            ptr(p.rt.client.loop_state) == p.local + 0x90
+                && slot(p.local, 73) == p.rt.base + 0x6a020
+                && slot(p.local, 74) == p.rt.base + 0x6a030
+                && slot(p.local, 11) == p.rt.base + 0x5d670,
+            "Unexpected local client clock"
+        );
+        let at = p.local;
+        Ok(Self {
+            frame: int(at + 0x94),
+            real: float(at + 0x90),
+            times: [float(at + 0x98), float(at + 0x9c)],
+            ticks: int(at + 0xa8),
+            fractions: [float(at + 0x2c355c), float(at + 0x2c3560)],
+            interval: float(at + 0x2c3564),
+        })
+    }
+}
+
 #[derive(Default, Serialize)]
 pub(super) struct Calls {
+    incoming: Vec<ClientClock>,
+    simulated: Vec<ClientClock>,
+    after_time: Vec<ClientClock>,
     order: String,
     application: Option<[bool; 2]>,
     targets: Vec<([I; 3], [I; 4], u32)>,
@@ -105,6 +138,15 @@ impl Monitor {
             "Missing timer sample"
         );
         d.elapsed.push(elapsed);
+        Ok(())
+    }
+
+    pub fn incoming(&self, p: &Player) -> Result<()> {
+        if self.trial.inspect()
+            && let Some(c) = &self.calls
+        {
+            c.borrow_mut().incoming.push(ClientClock::sample(p)?);
+        }
         Ok(())
     }
 
@@ -210,6 +252,13 @@ impl Monitor {
             "EventClientSceneSystemThreadStateChange_t" => 'r',
             other => anyhow::bail!("Unmapped dispatch {other}"),
         };
+        if self.trial.inspect() {
+            match symbol {
+                'M' => calls.simulated.push(ClientClock::sample(p)?),
+                'S' => calls.after_time.push(ClientClock::sample(p)?),
+                _ => (),
+            }
+        }
         calls.order.push(symbol);
         Ok(())
     }
