@@ -36,6 +36,7 @@ pub(crate) enum Trial {
     Prepared,
     Surface,
     Approach,
+    PacketDraw,
     PauseSim,
     PausePre,
     PauseBoth,
@@ -43,7 +44,7 @@ pub(crate) enum Trial {
 
 impl Trial {
     pub fn draw_history(self) -> bool {
-        matches!(self, Self::Surface | Self::Approach)
+        matches!(self, Self::Surface | Self::Approach | Self::PacketDraw)
     }
     pub fn continuous(self) -> bool {
         self.draw_history() || matches!(self, Self::Continuous | Self::NonRendered | Self::Prepared)

@@ -211,7 +211,9 @@ impl Sequence<'_, '_> {
                 observer = Some(Observer::new(p, self.shot)?);
             }
             let view = observer.context("No free camera")?;
-            let draw = trial == Trial::Approach && step >= 6;
+            let draw = step >= 6
+                && (trial == Trial::Approach || trial == Trial::PacketDraw && step % 2 == 1);
+            let first_draw = if trial == Trial::PacketDraw { 7 } else { 6 };
             let stationary = dt == 0.;
             let current = float(p.local + 0xc0) * 64.;
             let initial = p.relative();
@@ -225,16 +227,16 @@ impl Sequence<'_, '_> {
                 core_call!(host, RS, 14, ());
                 core_call!(host, "VMaterialSystem2_001", 20, ());
                 if draw {
-                    view.camera(world, self.shot, None)
+                    view.approach_camera(world, self.shot, step)
                         .with_context(|| format!("Approach camera at {step}"))?;
-                    gfx.request(step as I, step == 6, world.session)?;
+                    gfx.request(step as I, step == first_draw, world.session)?;
                 }
                 world.pre_output(step as I, dt)?;
                 if step == 3 {
                     view.roam(rt, self.shot.pose)?;
                 }
                 if draw {
-                    view.camera(world, self.shot, None)?;
+                    view.approach_camera(world, self.shot, step)?;
                     gfx.check("before approach output")?;
                     method!(gfx.gpu,171,(),I=>1);
                     world.output(dt)?;
@@ -246,7 +248,7 @@ impl Sequence<'_, '_> {
                 gfx.flush(world, draw)?;
                 let mut digest = None;
                 if draw {
-                    view.camera(world, self.shot, None)?;
+                    view.approach_camera(world, self.shot, step)?;
                     if stationary || step >= 546 {
                         digest = Some(super::capture::digest(&rt.target()?.rgba()?));
                     }
@@ -256,7 +258,15 @@ impl Sequence<'_, '_> {
                     initial == p.relative() && float(p.local + 0xc0) * 64. == current,
                     "Preparation shifted the replay"
                 );
-                arrived.push((initial, current, dt, draw, digest));
+                arrived.push((
+                    initial,
+                    current,
+                    dt,
+                    draw,
+                    digest,
+                    int(p.local + 0x3a0),
+                    int(p.local + 0x3a4),
+                ));
                 Ok(())
             })
         })?;

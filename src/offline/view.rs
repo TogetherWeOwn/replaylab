@@ -270,6 +270,44 @@ impl Observer {
         Ok(())
     }
     pub fn camera(&self, world: &World, shot: &Shot, follow: Option<(u32, u8)>) -> Result<Camera> {
+        let p = &world.player;
+        let view = self.checked_view(world, shot, follow)?;
+        ensure!(
+            read::<u32>(p.local + 0x3a0) == p.tick(),
+            "Camera still simulating"
+        );
+        Ok(view)
+    }
+    pub(super) fn approach_camera(&self, world: &World, shot: &Shot, step: u32) -> Result<Camera> {
+        ensure!(shot.tick == 9202 && step < 550, "Unexpected moving camera");
+        let p = &world.player;
+        let view = self.checked_view(world, shot, None)?;
+        let recorded = shot.engine_tick - 275 + (step + 1) / 2;
+        let simulated = recorded + u32::from(step % 2 == 0);
+        let phase = if step % 2 == 1 && step != 549 {
+            0.5
+        } else {
+            0.
+        };
+        let now = read::<u32>(p.local + 0x3a0);
+        let time = float(p.local + 0xc0) * 64.;
+        let delta = float(p.local + 0xc4);
+        ensure!(
+            p.tick() == recorded
+                && now == simulated
+                && time == simulated as f32 + phase
+                && delta == if step == 549 { 0. } else { 1. / 128. },
+            "Camera at {step} requires {recorded}/{simulated}+{phase}, saw {}/{now} at {time} with delta {delta}",
+            p.tick()
+        );
+        Ok(view)
+    }
+    fn checked_view(
+        &self,
+        world: &World,
+        shot: &Shot,
+        follow: Option<(u32, u8)>,
+    ) -> Result<Camera> {
         let Self { pawn, service } = *self;
         let p = &world.player;
         let rt = p.rt;
@@ -333,10 +371,7 @@ impl Observer {
             !flag(ptr(c.director_state) + 0x58),
             "Client changed spectator director"
         );
-        ensure!(
-            read::<u32>(p.local + 0x3a0) == p.tick() && !flag(ptr(c.loop_state) + 0x40),
-            "Camera still simulating"
-        );
+        ensure!(!flag(ptr(c.loop_state) + 0x40), "Camera still simulating");
         p.verify()?;
         Ok(values)
     }
