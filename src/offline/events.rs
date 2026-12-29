@@ -41,15 +41,35 @@ impl World<'_> {
         event
     }
     pub fn simulate(&self, interval: f32, advance_effects: bool) -> Result<()> {
+        let tick = self.sync_recording()?;
+        self.advance_recording(tick, true, interval, advance_effects)
+    }
+    pub fn sync_recording(&self) -> Result<I> {
         let p = &self.player;
         let base = p.rt.base;
-        let ns = p.rt.host.get("NetworkClientService_001")?;
         p.verify()?;
         ensure!(slot(p.local, 75) == base + 0x67010, "Tick binding changed");
         let synced = method!(p.local,75,I,I=>int(p.local+0x3a0),I=>0);
         ensure!(synced as u32 == p.tick(), "Clock mismatch");
+        Ok(synced)
+    }
+    pub fn advance_recording(
+        &self,
+        tick: I,
+        elapsed: bool,
+        interval: f32,
+        advance_effects: bool,
+    ) -> Result<()> {
+        let p = &self.player;
+        p.verify()?;
+        let base = p.rt.base;
+        let ns = p.rt.host.get("NetworkClientService_001")?;
         let mut advance = self.advance_event();
-        write(&mut advance.0, 48, [synced, 0, 1, method!(ns, 57, I) + 1]);
+        write(
+            &mut advance.0,
+            48,
+            [tick, 0, 1, method!(ns, 57, I) + I::from(elapsed)],
+        );
         self.dispatch(0x5b88b0, &mut advance, "EventClientAdvanceTick_t")?;
         let mut sim = self.advance_event();
         self.dispatch(0x5b9410, &mut sim, "EventClientPreSimulate_t")?;

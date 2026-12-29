@@ -401,49 +401,64 @@ impl<'a> Player<'a> {
             )
         };
         let startup = observed();
-        for n in 1..=2 * (stop - 1) {
-            let fraction = if n % 2 == 1 { 0.5 } else { 0. };
+        ensure!(
+            startup.0 == 0 && startup.1 == 0 && startup.3 == 6,
+            "Unexpected first state {startup:?}"
+        );
+        for n in 1..=2 * stop + 1 {
+            let last = n == 2 * stop + 1;
+            let fraction = if !last && n % 2 == 1 { 0.5 } else { 0. };
             world.replay_fraction(fraction)?;
-            if n % 2 == 0 {
-                let before = observed();
-                let mut packet = self.packet()?;
-                if packet == 0 {
-                    self.pump()?;
-                    packet = self.packet()?;
-                }
+            let before = observed();
+            let elapsed = n % 2 == 0;
+            let mut arrived = n == 1;
+            if n > 1 {
+                self.pump()?;
+                let packet = self.packet()?;
+                arrived = packet != 0;
                 ensure!(
-                    packet != 0,
-                    "Opening waiting at {n} started {startup:?} before {before:?} after {:?}",
+                    arrived == (n >= 5 && !elapsed),
+                    "Opening packet at {n} present {arrived} before {before:?} after {:?}",
                     observed()
                 );
-                self.deliver(packet)
-                    .with_context(|| format!("Opening delivery {n} at {before:?}"))?;
-                self.pump()?;
+                if arrived {
+                    self.deliver(packet)
+                        .with_context(|| format!("Opening delivery {n} at {before:?}"))?;
+                }
             }
-            if n == 1 || n % 2 == 0 {
-                world.simulate(1. / 128., true)?;
+            let dt = if last { 0. } else { 1. / 128. };
+            if arrived || elapsed {
+                let step = if arrived {
+                    world.sync_recording()?
+                } else {
+                    int(self.local + 0x3a0)
+                        .checked_add(1)
+                        .context("Replay overflow")?
+                };
+                world.advance_recording(step, elapsed, dt, true)?;
             } else {
-                world.replay_frame(1. / 128.)?;
+                world.replay_frame(dt)?;
             }
+            let after = observed();
+            let recorded = ((n - 1) / 2).max(1);
+            let expected = if n <= 4 {
+                initial as f32 + n as f32 / 2.
+            } else if last {
+                (initial + stop - 1) as f32
+            } else {
+                initial as f32 + (n - 2) as f32 / 2.
+            };
             let t = float(self.local + 0xc0) * 64.;
             ensure!(
-                self.relative() == 1 + n / 2
-                    && self.tick() == initial + n / 2
-                    && t == initial as f32 + n as f32 / 2.
-                    && float(self.local + 0xc4) == 1. / 128.,
-                "Opening sample {n} at {}/{}: {t}, starting from {initial}",
-                self.relative(),
-                self.tick()
+                self.relative() == recorded
+                    && self.tick() == initial + recorded - 1
+                    && t == expected
+                    && float(self.local + 0xc4) == dt
+                    && after.0 == (n / 2) as I,
+                "Opening sample {n} at {before:?} -> {after:?}, time {t}, want {expected}"
             );
             times.push(t);
         }
-        world.replay_frame(0.)?;
-        let t = float(self.local + 0xc0) * 64.;
-        ensure!(
-            t == self.tick() as f32 && self.relative() == stop,
-            "Opening did not stop"
-        );
-        times.push(t);
         Ok(times)
     }
     fn seek(
