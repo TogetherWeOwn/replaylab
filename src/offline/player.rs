@@ -410,6 +410,9 @@ impl<'a> Player<'a> {
             let fraction = if !last && n % 2 == 1 { 0.5 } else { 0. };
             world.replay_fraction(fraction)?;
             let before = observed();
+            if n <= 12 || n.is_multiple_of(32) || last {
+                stage("reading opening", &format!("{n} {before:?}"));
+            }
             let elapsed = n % 2 == 0;
             let mut arrived = n == 1;
             if n > 1 {
@@ -422,11 +425,17 @@ impl<'a> Player<'a> {
                     observed()
                 );
                 if arrived {
+                    if n <= 12 || n % 32 == 1 || last {
+                        stage("delivering opening", &format!("{n} {before:?}"));
+                    }
                     self.deliver(packet)
                         .with_context(|| format!("Opening delivery {n} at {before:?}"))?;
                 }
             }
             let dt = if last { 0. } else { 1. / 128. };
+            if n <= 12 || n.is_multiple_of(32) || last {
+                stage("simulating opening", &format!("{n} {:?}", observed()));
+            }
             if arrived || elapsed {
                 let step = if arrived {
                     world.sync_recording()?
@@ -516,6 +525,12 @@ impl<'a> Player<'a> {
                 "Expected a grouped jump with an odd number of stops"
             );
         }
+        if observed
+            .as_ref()
+            .is_some_and(|jump| !jump.opening.is_empty())
+        {
+            stage("seeking", "after opening");
+        }
         let mut stops = 0u32;
         method!(self.demo,19,(),u32=>target,I=>0);
         for i in 0..=recording.last_tick {
@@ -523,6 +538,12 @@ impl<'a> Player<'a> {
             let resource_pause = packet == 0;
             if resource_pause {
                 if grouped {
+                    if observed
+                        .as_ref()
+                        .is_some_and(|jump| !jump.opening.is_empty())
+                    {
+                        stage("servicing jump", &format!("{} {}", i, self.relative()));
+                    }
                     ensure!(
                         i > 0 && i.is_multiple_of(100) && self.relative() == checkpoint + i - 1,
                         "Unexpected packet stop"
