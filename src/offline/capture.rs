@@ -124,14 +124,17 @@ pub(crate) struct CaptureJob {
     pub(crate) local: Option<CameraSet>,
 }
 fn use_game_timing(shots: &[Shot], public: bool) -> Result<bool> {
-    if shots[0].lead() > WARMUP {
+    let first = &shots[0];
+    if first.lead() > WARMUP {
         ensure!(
             public && shots.len() == 1,
             "Orb timing requires one original view"
         );
         return Ok(true);
     }
-    Ok(false)
+    Ok(public
+        && first.unit.event.is_none()
+        && (first.build, first.version) == ReplayTiming::PROFILE)
 }
 
 fn target(dir: &Path, shots: &[Shot], index: usize) -> Result<PathBuf> {

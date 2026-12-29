@@ -154,10 +154,12 @@ impl Drop for Display {
 pub(super) struct ReplayTiming(Vec<(Setting, f32, f32)>);
 
 impl ReplayTiming {
+    pub(super) const PROFILE: (u64, u32) = (27678042, 6965);
+
     pub fn from_game(rt: &Runtime) -> Result<Self> {
         let host = rt.host;
         ensure!(
-            (host.files.build, host.files.version) == (27678042, 6965),
+            (host.files.build, host.files.version) == Self::PROFILE,
             "Unverified replay clock"
         );
         let kv = host.config.load(Ordering::Acquire);
