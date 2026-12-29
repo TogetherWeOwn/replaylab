@@ -472,6 +472,17 @@ impl<'a> Player<'a> {
             self.verify_demo_route()
                 .context("Unconfirmed recording at the opening")?;
         }
+        if trial.demo_timer() {
+            ensure!(
+                world.monitor.enabled() && stop == 9202,
+                "Unplanned demo timer"
+            );
+            let timer = super::demo_timer::DemoTimer::schedule(self, stop)?;
+            ensure!(
+                world.demo_timer.replace(Some(timer)).is_none(),
+                "Repeated demo setup"
+            );
+        }
         world.monitor.opening_boundary(true)?;
         let mut clock = trial
             .host_clock()
@@ -574,7 +585,12 @@ impl<'a> Player<'a> {
             );
         }
         world.monitor.opening_boundary(false)?;
-        if trial.hold_demo() {
+        if trial.demo_timer() {
+            ensure!(
+                self.replay_hold()? == [false; 3],
+                "Match stopped before frame boundary"
+            );
+        } else if trial.hold_demo() {
             self.pause_recording()?;
         }
         Ok(times)
@@ -809,6 +825,7 @@ impl<'a> Player<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct LoopTime {
+    pub demo: Option<super::demo_timer::Sample>,
     pub number: I,
     pub elapsed: f64,
     pub duration: f32,
@@ -839,6 +856,7 @@ impl ElapsedClock {
         );
         self.previous = elapsed;
         Ok(LoopTime {
+            demo: None,
             number: n as I,
             elapsed,
             duration: 1. / 128.,
@@ -853,6 +871,7 @@ pub(super) struct World<'a> {
     pub trial: super::history::Trial,
     pub timing: std::cell::Cell<Option<LoopTime>>,
     continuation: std::cell::Cell<Option<ElapsedClock>>,
+    demo_timer: std::cell::Cell<Option<super::demo_timer::DemoTimer>>,
     context: Box<[u64; 12]>,
     pub groups: Vec<String>,
 }
@@ -899,15 +918,46 @@ impl<'a> World<'a> {
             }
             if clocks {
                 ((p.local + 0x90) as *mut f32).write(value);
-                ((p.local + 0xa8) as *mut I).write(I::from(tick));
+                if time.demo.is_none() {
+                    ((p.local + 0xa8) as *mut I).write(I::from(tick));
+                }
             }
         }
         Ok(())
     }
 
-    fn begin_frame(&self, t: LoopTime, tick: bool) -> Result<()> {
+    fn begin_frame(&self, mut t: LoopTime, tick: bool) -> Result<()> {
         self.monitor.sample_time(t.number, t.elapsed)?;
+        if self.trial.demo_timer() {
+            let mut timer = self
+                .demo_timer
+                .take()
+                .context("Missing native frame timer")?;
+            let result = timer.step(&self.player, t.duration)?;
+            let commands = if t.number <= 18405 {
+                I::from(tick)
+            } else {
+                t.number % 2
+            };
+            ensure!(
+                result.simulation == I::from(tick) && result.commands == commands,
+                "Game clock disagrees at {}: {result:?}",
+                t.number
+            );
+            self.monitor.timer_step(t.number, result)?;
+            t.demo = Some(result);
+            self.demo_timer.set(Some(timer));
+        }
         self.client_time(t, tick)?;
+        if let Some(result) = t.demo {
+            result.submit(&self.player, t.duration)?;
+            let stopped = t.number > 18405;
+            ensure!(
+                self.player.replay_hold()? == [stopped, stopped, false],
+                "Engine pause disagrees at {}: {result:?}",
+                t.number
+            );
+        }
         self.timing.set(Some(t));
         Ok(())
     }
@@ -983,6 +1033,7 @@ impl<'a> World<'a> {
             trial: entry.trial,
             timing: std::cell::Cell::new(None),
             continuation: std::cell::Cell::new(None),
+            demo_timer: std::cell::Cell::new(None),
             groups,
         })
     }

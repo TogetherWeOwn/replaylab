@@ -12,6 +12,7 @@ mod boundary;
 mod calls;
 mod capture;
 mod color;
+mod demo_timer;
 mod diagnostics;
 mod display;
 mod events;

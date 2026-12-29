@@ -63,6 +63,9 @@ pub(crate) enum Trial {
     HoldMatch,
     HoldMatchOpening,
     HoldMatchFull,
+    DemoTimer,
+    DemoTimerOpening,
+    DemoTimerFull,
     HoldLocalIndex,
     HoldLocalTimes,
     HoldLocalFrame,
@@ -101,11 +104,18 @@ impl Trial {
     pub fn hold_demo(self) -> bool {
         self == Self::HoldStop || self.flow()
     }
-    pub fn match_clock(self) -> bool {
+    pub fn demo_timer(self) -> bool {
         matches!(
             self,
-            Self::HoldMatch | Self::HoldMatchOpening | Self::HoldMatchFull
+            Self::DemoTimer | Self::DemoTimerOpening | Self::DemoTimerFull
         )
+    }
+    pub fn match_clock(self) -> bool {
+        self.demo_timer()
+            || matches!(
+                self,
+                Self::HoldMatch | Self::HoldMatchOpening | Self::HoldMatchFull
+            )
     }
     pub fn held_duration(self, frame: f32) -> f32 {
         if self.match_clock() { frame } else { 0. }
@@ -197,6 +207,7 @@ impl Trial {
             | Self::HoldStop
             | Self::HoldFlow
             | Self::HoldMatch
+            | Self::DemoTimer
             | Self::HoldLocalIndex
             | Self::HoldLocalTimes
             | Self::HoldLocalFrame
@@ -207,6 +218,7 @@ impl Trial {
             | Self::HoldGameOpening
             | Self::HoldFlowOpening
             | Self::HoldMatchOpening
+            | Self::DemoTimerOpening
             | Self::HoldLocalOpening
             | Self::HoldIntervalOpening
             | Self::HoldInspectOpening
@@ -216,6 +228,7 @@ impl Trial {
             | Self::HoldGameFull
             | Self::HoldFlowFull
             | Self::HoldMatchFull
+            | Self::DemoTimerFull
             | Self::HoldLocalFull
             | Self::HoldIntervalFull
             | Self::HoldInspectFull

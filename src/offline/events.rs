@@ -119,6 +119,21 @@ impl World<'_> {
                 && slot(p.local, 74) == p.rt.base + 0x6a030,
             "Unsupported replay interpolation"
         );
+        if self.trial.demo_timer() {
+            let result = self
+                .timing
+                .get()
+                .and_then(|t| t.demo)
+                .ok_or_else(|| anyhow::anyhow!("No timer step"))?;
+            ensure!(
+                result.fraction == phase
+                    && float(p.local + 0x2c355c) == result.fraction
+                    && float(p.local + 0x2c3560) == result.command_fraction
+                    && float(p.local + 0x2c3564) == 1. / 128.,
+                "Incorrect native fractions at {phase}: {result:?}"
+            );
+            return self.monitor.incoming(p);
+        }
         method!(p.local,73,(),f32=>phase);
         method!(p.local,74,(),f32=>phase);
         if self.trial.flow() {
@@ -176,7 +191,10 @@ impl World<'_> {
             timing.is_none_or(|t| t.number == step + 1),
             "Output frame number shifted"
         );
-        event!(time,self,0x21d500,I=>step+1,f64=>elapsed,f64=>self.time().into(),f64=>dt,f64=>dt,f64=>self.monitor.fixed_interval(dt),f64=>0.);
+        let fraction_seconds = timing
+            .and_then(|t| t.demo)
+            .map_or(0., |part| part.remainder);
+        event!(time,self,0x21d500,I=>step+1,f64=>elapsed,f64=>self.time().into(),f64=>dt,f64=>dt,f64=>self.monitor.fixed_interval(dt),f64=>fraction_seconds);
         self.dispatch(0x5b85a0, &mut time, "EventSetTime_t")?;
         event!(pre,self,0x21d590,f64=>self.time().into(),f64=>dt,f64=>dt,f32=>elapsed as f32,B=>false);
         self.dispatch(0x5b83e0, &mut pre, "EventClientPreOutput_t")?;

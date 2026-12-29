@@ -268,6 +268,7 @@ impl CaptureJob {
             "render-frame-worker",
             &job,
             match self.effect_trial {
+                Trial::DemoTimerFull => 865,
                 Trial::Whole
                 | Trial::HoldSingles
                 | Trial::HoldReverse

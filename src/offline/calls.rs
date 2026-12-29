@@ -48,6 +48,8 @@ pub(super) struct Calls {
     application: Option<[bool; 2]>,
     targets: Vec<([I; 3], [I; 4], u32)>,
     elapsed: Vec<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    demo_ticks: Vec<super::demo_timer::Sample>,
     parallel: Vec<(f64, f64, f64, f32, u8)>,
     post: Vec<(f64, f32, f32, u8)>,
     extra: Vec<(f64, f64)>,
@@ -146,6 +148,19 @@ impl Monitor {
         Ok(())
     }
 
+    pub fn timer_step(&self, frame: I, value: super::demo_timer::Sample) -> Result<()> {
+        let mut calls = self
+            .calls
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("No local clock measurement"))?
+            .borrow_mut();
+        ensure!(
+            calls.demo_ticks.len() + 1 == frame as usize,
+            "Unpaired timer sample"
+        );
+        calls.demo_ticks.push(value);
+        Ok(())
+    }
     pub fn incoming(&self, p: &Player) -> Result<()> {
         if self.trial.inspect()
             && let Some(c) = &self.calls
