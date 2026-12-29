@@ -89,6 +89,10 @@ impl Study {
     }
 }
 
+fn background_sample(_study: Option<Study>, _passes: usize) -> usize {
+    1
+}
+
 pub(super) struct Probes<'a> {
     root: PathBuf,
     component: Component,
@@ -334,7 +338,7 @@ impl Samples for Probes<'_> {
                 .map(|(x, y)| x ^ y)
                 .collect::<Vec<_>>()
         };
-        if i == 1 {
+        if i == background_sample(self.study, self.plan.len()) {
             self.background = data.clone();
         }
         let view = if self.study.is_some_and(Study::every) {
@@ -375,9 +379,11 @@ impl Samples for Probes<'_> {
             let same = if i + 1 == self.plan.len() {
                 data.chunks_exact(4).all(|d| d[..3] == [0; 3])
             } else {
-                data.chunks_exact(4)
-                    .zip(self.background.chunks_exact(4))
-                    .all(|(a, b)| a[..3] == b[..3])
+                data.len() == self.background.len()
+                    && data
+                        .chunks_exact(4)
+                        .zip(self.background.chunks_exact(4))
+                        .all(|(a, b)| a[..3] == b[..3])
             };
             if !same && std::env::var_os("REPLAYLAB_DIAGNOSTICS").is_some() {
                 let path = self.root.join("depth").join(format!("{i}.z"));
@@ -432,10 +438,34 @@ impl Samples for Probes<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn every_draw_control_repeats_the_same_phase_without_omissions() -> Result<()> {
+        for study in [
+            Study::Watch,
+            Study::Shift,
+            Study::Only,
+            Study::Steady,
+            Study::Free,
+        ] {
+            let plan = study.passes(153)?;
+            let reference = background_sample(Some(study), plan.len());
+            for (start, end) in [(reference, plan.len() - 2), (0, plan.len() - 1)] {
+                assert!(start < 8 && start < end);
+                assert_eq!(start % 8, end % 8);
+                assert!(plan[start].is_empty() && plan[end].is_empty());
+            }
+        }
+        for study in [Study::Unchanged, Study::Forward, Study::Reverse] {
+            assert_eq!(background_sample(Some(study), study.passes(153)?.len()), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn every_drawable_body_gets_one_code_and_two_controls() -> Result<()> {
         for n in [1usize, 2, 3, 4, 5, 12, 16, 63, 64, 127, 254, 1024] {
             let plan = omissions(n)?;
             assert_eq!(plan[0], plan[plan.len() - 1]);
+            assert_eq!(background_sample(None, plan.len()), 1);
             assert_eq!(plan[1], plan[plan.len() - 2]);
             for id in 1..=n as u16 {
                 let mut code = 0;
