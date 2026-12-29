@@ -2449,3 +2449,74 @@ fn ordinary_checkpoint_defines_tables_after_playback_has_started() {
     assert_eq!(table.index(), 0);
     assert_eq!(table.iter().next().unwrap().key(), "k");
 }
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn ordinary_checkpoint_preserves_table_order_without_publishing_entity_snapshots() {
+    use crate::proto::CDemoFullPacket;
+    let skip = CDemoFullPacket {
+        string_table: None,
+        packet: Some(CDemoPacket::decode(create_table_packet("second").as_slice()).unwrap()),
+    };
+    let demo = replay_with_playback_ticks(
+        12,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (EDemoCommands::DemPacket, 1, create_table_packet("first")),
+            (EDemoCommands::DemFullPacket, 1, skip.encode_to_vec()),
+            (EDemoCommands::DemPacket, 2, table_key_update(1)),
+            (EDemoCommands::DemPacket, 3, create_table_packet("third")),
+            (EDemoCommands::DemPacket, 4, table_key_update(2)),
+        ],
+    );
+    let mut p = Parser::from_reader(Cursor::new(&demo)).unwrap();
+    p.register_observer::<StringTableStateObserver>();
+    p.run_to_tick(1).unwrap();
+    p.run_to_tick(4).unwrap();
+    for again in [false, true] {
+        if again {
+            p.jump_to_tick(4).unwrap();
+        }
+        let tables = p.context().string_tables();
+        assert_eq!(tables.iter().count(), 3);
+        assert!(tables.get_by_id(0).unwrap().iter().next().is_none());
+        for (id, name) in [(1, "second"), (2, "third")] {
+            let table = tables.get_by_id(id).unwrap();
+            assert_eq!(table.name(), name);
+            assert_eq!(table.iter().next().unwrap().key(), "k");
+        }
+    }
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn unknown_table_update_returns_an_error_in_both_playback_modes() {
+    #[derive(Default)]
+    struct EntityObserver;
+    impl Observer for EntityObserver {
+        fn interests(&self) -> Interests {
+            Interests::ENTITY_STATE
+        }
+    }
+    for id in [-1, 0, 1] {
+        let demo = replay_with_playback_ticks(
+            12,
+            &[
+                (EDemoCommands::DemSyncTick, 0, sync_payload()),
+                (EDemoCommands::DemPacket, 1, table_key_update(id)),
+            ],
+        );
+        for with_tables in [false, true] {
+            let mut p = Parser::from_slice(&demo).unwrap();
+            if with_tables {
+                p.register_observer::<StringTableStateObserver>();
+            } else {
+                p.register_observer::<EntityObserver>();
+            }
+            assert!(matches!(p.run_to_tick(1),
+               Err(crate::error::ParserError::StringTable(
+                   crate::error::StringTableError::TableNotFoundById(found)
+               )) if found==id));
+        }
+    }
+}
