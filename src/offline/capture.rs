@@ -263,7 +263,7 @@ impl CaptureJob {
         if let Some(selected) = &mut selection {
             selected.resolve(&job.request.demo, &shots)?;
         }
-        run_isolated(
+        let finished = run_isolated(
             scratch.path(),
             "render-frame-worker",
             &job,
@@ -272,8 +272,35 @@ impl CaptureJob {
                 Trial::Longer => 360,
                 _ => 210 + (if local.is_some() { 180 } else { 60 }) * (shots.len() - 1) as u32,
             },
-        )?;
+        );
         super::boundary::closed()?;
+        if let Err(failure) = finished {
+            if self.record_playback
+                && self.effect_trial.held_clock()
+                && std::env::var_os("REPLAYLAB_DIAGNOSTICS").is_some()
+                && failure.downcast_ref::<Held>().is_some()
+                && root.join("incomplete.json").try_exists()?
+            {
+                let review = tempfile::Builder::new()
+                    .prefix("stopped-")
+                    .tempdir_in(parent)?;
+                for part in ["incomplete.json", "unstable.json", "depth"] {
+                    if root.join(part).try_exists()? {
+                        fs::rename(root.join(part), review.path().join(part))?;
+                    }
+                }
+                save(
+                    &review.path().join("unusable.json"),
+                    &json!({
+                        "outcome":"held","reason":format!("{failure:#}"),"trial":self.effect_trial,
+                        "job":out.file_name().and_then(|n|n.to_str()),"labels_produced":false,
+                        "state_sha256":sha(&review.path().join("incomplete.json"))?
+                    }),
+                )?;
+                eprintln!("Stopped playback {}", review.keep().display());
+            }
+            return Err(failure);
+        }
         let installed = files::Installed::verify(&job.request.game, false)?;
         ensure!(
             sha(&job.request.demo)? == shots[0].recording,
@@ -752,7 +779,26 @@ impl CaptureJob {
                                 probes.as_mut().map(|p| p as &mut dyn Samples),
                                 history.as_mut(),
                                 self.effect_trial,
-                            )?;
+                            );
+                            if let Err(failure) = &result
+                                && self.effect_trial.held_clock()
+                                && self.record_playback
+                                && std::env::var_os("REPLAYLAB_DIAGNOSTICS").is_some()
+                                && failure.downcast_ref::<Held>().is_some()
+                            {
+                                let launch = std::env::current_dir()?;
+                                save(
+                                    &folder.join("incomplete.json"),
+                                    &json!({
+                                        "status":"held","trial":self.effect_trial,"source":shot,
+                                        "launch":launch.file_name().and_then(|n|n.to_str()),
+                                        "worker":std::process::id(),"playback":history,
+                                        "program_sha256":sha(&std::env::current_exe()?)?,
+                                        "client_calls":world.monitor.value()?, "labels_produced":false
+                                    }),
+                                )?;
+                            }
+                            let result = result?;
                             log.check()?;
                             held = Some(result.held);
                             draw_checks += endpoints.checks - start;

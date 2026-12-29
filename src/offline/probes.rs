@@ -256,6 +256,21 @@ impl Samples for Probes<'_> {
                     .zip(self.background.chunks_exact(4))
                     .all(|(a, b)| a[..3] == b[..3])
             };
+            if !same && std::env::var_os("REPLAYLAB_DIAGNOSTICS").is_some() {
+                let path = self.root.join("depth").join(format!("{i}.z"));
+                let mut compressor =
+                    ZlibEncoder::new(File::create_new(&path)?, Compression::fast());
+                compressor.write_all(&data)?;
+                compressor.finish()?;
+                save(
+                    &self.root.join("unstable.json"),
+                    &json!({
+                        "status":"held","frame":frame,"passes":self.passes,"step":step,"actors":self.enabled,
+                        "last":{"step":step,"removed":self.plan[i],"z_sha256":sha(&path)?,"d24s8_sha256":digest(&raw)},
+                        "labels_produced":false
+                    }),
+                )?;
+            }
             require_view(same, "Scene depth did not repeat")?;
         }
         self.colors.push(pixels.to_vec());
