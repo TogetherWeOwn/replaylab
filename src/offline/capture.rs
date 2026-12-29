@@ -649,6 +649,26 @@ impl CaptureJob {
                         let mut rows = Vec::new();
                         let mut held = None;
                         let mut draw_checks = 0;
+                        if self.effect_trial.draw_history() {
+                            let sequence = Sequence {
+                                world,
+                                shot: first,
+                                messages: &log,
+                                held: None,
+                                follow: None,
+                                advance_free: false,
+                            };
+                            let start = endpoints.checks;
+                            let (times, info) = sequence.approach(endpoints, self.effect_trial)?;
+                            ensure!(
+                                times.len() == 2 * first.tick as usize + 1
+                                    && meta["jump"]["opening"] == json!([]),
+                                "Incomplete pre-roll"
+                            );
+                            meta["jump"]["opening"] = json!(times);
+                            meta["approach"] = info;
+                            draw_checks += endpoints.checks - start;
+                        }
                         let mut inventory: Option<Vec<Actor>> = None;
                         endpoints.check()?;
                         if let Some((source, _)) = &local {

@@ -185,6 +185,92 @@ fn probe_step(history: u32, step: u32) -> Option<u32> {
 }
 
 impl Sequence<'_, '_> {
+    pub fn approach(&self, endpoints: &mut Offline, trial: Trial) -> Result<(Vec<f32>, Value)> {
+        let world = self.world;
+        let p = &world.player;
+        let rt = p.rt;
+        let host = rt.host;
+        ensure!(
+            trial.draw_history()
+                && self.held.is_none()
+                && self.follow.is_none()
+                && self.shot.tick == 9202,
+            "Unplanned playback history"
+        );
+        let gfx = Graphics::new(rt, self.messages)?;
+        let mut observer = None;
+        let mut arrived = Vec::new();
+        let start = endpoints.checks;
+        let times = p.opening(world, self.shot.tick, trial, |step, dt| {
+            ensure!(
+                step as usize == arrived.len(),
+                "Unexpected preparation step"
+            );
+            endpoints.check()?;
+            if step == 0 {
+                observer = Some(Observer::new(p, self.shot)?);
+            }
+            let view = observer.context("No free camera")?;
+            let draw = trial == Trial::Approach && step >= 6;
+            let stationary = dt == 0.;
+            let current = float(p.local + 0xc0) * 64.;
+            let initial = p.relative();
+            stage(
+                "rendering before pause",
+                &format!("frame {step} at {initial} / {current}"),
+            );
+            gfx.locked(|| {
+                gfx.check("entered preparation")?;
+                method!(gfx.gpu,171,(),I=>6);
+                core_call!(host, RS, 14, ());
+                core_call!(host, "VMaterialSystem2_001", 20, ());
+                if draw {
+                    view.camera(world, self.shot, None)
+                        .with_context(|| format!("Approach camera at {step}"))?;
+                    gfx.request(step as I, step == 6, world.session)?;
+                }
+                world.pre_output(step as I, dt)?;
+                if step == 3 {
+                    view.roam(rt, self.shot.pose)?;
+                }
+                if draw {
+                    view.camera(world, self.shot, None)?;
+                    gfx.check("before approach output")?;
+                    method!(gfx.gpu,171,(),I=>1);
+                    world.output(dt)?;
+                } else {
+                    world.advance_without_drawing()?;
+                    method!(gfx.scene, 144, ());
+                    method!(gfx.gpu,171,(),I=>1);
+                }
+                gfx.flush(world, draw)?;
+                let mut digest = None;
+                if draw {
+                    view.camera(world, self.shot, None)?;
+                    if stationary || step >= 546 {
+                        digest = Some(super::capture::digest(&rt.target()?.rgba()?));
+                    }
+                }
+                gfx.present(rt, dt, draw, endpoints)?;
+                ensure!(
+                    initial == p.relative() && float(p.local + 0xc0) * 64. == current,
+                    "Preparation shifted the replay"
+                );
+                arrived.push((initial, current, dt, draw, digest));
+                Ok(())
+            })
+        })?;
+        let checks = endpoints.checks - start;
+        ensure!(
+            checks == 1100
+                && arrived.len() == 550
+                && int(gfx.gpu + 0x20) == 550
+                && p.relative() == self.shot.tick
+                && p.tick() == self.shot.engine_tick,
+            "Incomplete approach"
+        );
+        Ok((times, json!({"checks":checks,"frames":arrived})))
+    }
     fn subjects(&self, samples: Option<&dyn Samples>, at_end: bool) -> Result<Vec<Value>> {
         let p = &self.world.player;
         let mut subjects = Vec::with_capacity(2);
@@ -254,7 +340,10 @@ impl Sequence<'_, '_> {
         }
         let (observer, offset) = match self.held {
             Some(h) => (h.observer, h.last_step),
-            None => (Observer::new(p, shot)?, 0),
+            None => (
+                Observer::new(p, shot)?,
+                if trial.draw_history() { 550 } else { 0 },
+            ),
         };
         let dt = float(p.local + 0xe4);
         ensure!(dt > 0. && dt < 0.1, "Invalid client tick interval");

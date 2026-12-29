@@ -377,7 +377,13 @@ impl<'a> Player<'a> {
         ensure!(method!(self.jobs[5],3,I,I=>0) == 1, "Replay did not resume");
         Ok(names)
     }
-    fn opening(&self, world: &World, stop: u32, trial: super::history::Trial) -> Result<Vec<f32>> {
+    pub(super) fn opening(
+        &self,
+        world: &World,
+        stop: u32,
+        trial: super::history::Trial,
+        mut prepare: impl FnMut(u32, f32) -> Result<()>,
+    ) -> Result<Vec<f32>> {
         ensure!(
             self.relative() == 1 && (3..=16384).contains(&stop),
             "Unsupported opening"
@@ -459,6 +465,9 @@ impl<'a> Player<'a> {
                 }
                 world.advance_without_drawing()?;
             }
+            if trial.draw_history() && n + 550 > 2 * stop + 1 {
+                prepare(n + 550 - 2 * stop - 2, dt)?;
+            }
             let after = observed();
             let recorded = ((n - 1) / 2).max(1);
             let expected = if n <= 4 {
@@ -501,12 +510,19 @@ impl<'a> Player<'a> {
         let start = Instant::now();
         if entry.trial.continuous() {
             ensure!(entry.trace && shot.tick == 9202, "Unplanned full playback");
-            let opening = self.opening(world, shot.tick, entry.trial)?;
-            ensure!(
-                self.relative() == shot.tick && self.tick() == shot.engine_tick,
-                "Incomplete full playback"
-            );
-            stage("finished", "full playback");
+            let opening = if entry.trial.draw_history() {
+                Vec::new()
+            } else {
+                let opening = self.opening(world, shot.tick, entry.trial, |_, _| {
+                    anyhow::bail!("Unexpected drawing during opening")
+                })?;
+                ensure!(
+                    self.relative() == shot.tick && self.tick() == shot.engine_tick,
+                    "Incomplete full playback"
+                );
+                stage("finished", "full playback");
+                opening
+            };
             return Ok(Some(Jump {
                 opening,
                 origin: 1,
@@ -520,7 +536,9 @@ impl<'a> Player<'a> {
         }
         let opening = if entry.trial == super::history::Trial::Opening {
             ensure!(entry.trace && target > 2047, "Need a traced forward jump");
-            self.opening(world, 2047, entry.trial)?
+            self.opening(world, 2047, entry.trial, |_, _| {
+                anyhow::bail!("Unexpected drawing before seek")
+            })?
         } else {
             Vec::new()
         };

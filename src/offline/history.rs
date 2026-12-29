@@ -34,14 +34,19 @@ pub(crate) enum Trial {
     Continuous,
     NonRendered,
     Prepared,
+    Surface,
+    Approach,
     PauseSim,
     PausePre,
     PauseBoth,
 }
 
 impl Trial {
+    pub fn draw_history(self) -> bool {
+        matches!(self, Self::Surface | Self::Approach)
+    }
     pub fn continuous(self) -> bool {
-        matches!(self, Self::Continuous | Self::NonRendered | Self::Prepared)
+        self.draw_history() || matches!(self, Self::Continuous | Self::NonRendered | Self::Prepared)
     }
     pub fn simulated_stops(self) -> bool {
         matches!(
