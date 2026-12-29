@@ -13,6 +13,7 @@ struct ClientClock {
     fractions: [f32; 2],
     interval: f32,
     paused: [bool; 2],
+    match_state: [bool; 3],
 }
 impl ClientClock {
     fn sample(p: &Player) -> Result<Self> {
@@ -33,6 +34,7 @@ impl ClientClock {
             fractions: [float(at + 0x2c355c), float(at + 0x2c3560)],
             interval: float(at + 0x2c3564),
             paused: [flag(p.demo + 0x1231), flag(p.local + 0x2a5)],
+            match_state: p.replay_hold()?,
         })
     }
 }

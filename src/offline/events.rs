@@ -155,7 +155,8 @@ impl World<'_> {
         self.simulate_frame(elapsed)?;
         ensure!(
             float(p.local + 0xc4) == elapsed,
-            "Client effect clock drifted"
+            "Client effect clock drifted ({} vs {elapsed})",
+            float(p.local + 0xc4)
         );
         Ok(())
     }

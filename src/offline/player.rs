@@ -377,40 +377,54 @@ impl<'a> Player<'a> {
         ensure!(method!(self.jobs[5],3,I,I=>0) == 1, "Replay did not resume");
         Ok(names)
     }
-    fn verify_demo_route(&self) -> Result<()> {
+    pub fn replay_hold(&self) -> Result<[bool; 3]> {
         self.verify()?;
         let demo = self.demo;
         let base = self.rt.base;
+        let lib = self.rt.host.module("client")?;
+        let game = self.rt.host.get(GAME)?;
         ensure!(
             ptr(demo) == base + 0x4d9ed8
+                && ptr(base + 0x8b3fb0) == self.local
                 && slot(demo, 12) == base + 0x34c30
-                && slot(demo, 18) == base + 0x346c0,
-            "Unexpected demo player"
+                && slot(demo, 18) == base + 0x346c0
+                && int(demo + 0x10) == 1
+                && self.rt.client.client_type == lib.base + 0x2d966a0
+                && ptr(base + 0x62f7f8) == game
+                && ptr(game) == self.rt.client.client_type
+                && slot(game, 27) == lib.base + 0x1a4fd30
+                && 0x40da8d0 + 8 <= lib.len,
+            "Unexpected match playback route"
         );
-        let local = ptr(base + 0x8b3fb0);
-        let mode = int(demo + 0x10);
-        let flags = [
-            flag(demo + 0x1231),
-            flag(self.local + 0x2a5),
-            method!(demo, 12, B),
-        ];
+        let rules = ptr(lib.base + 0x40da8d0);
         ensure!(
-            local == self.local && mode == 0 && flags == [false; 3],
-            "Unconfirmed demo route (present {}, local {}, mode {mode}, paused {flags:?})",
-            local != 0,
-            local == self.local,
+            rules != 0
+                && ptr(rules) == lib.base + 0x292ee08
+                && slot(rules, 59) == lib.base + 0x1a7b690,
+            "Unconfirmed game rules during playback"
+        );
+        Ok([
+            method!(demo, 12, B),
+            flag(rules + 0x38),
+            flag(self.local + 0x2a5),
+        ])
+    }
+    fn verify_demo_route(&self) -> Result<()> {
+        let flags = self.replay_hold()?;
+        ensure!(
+            flags == [false; 3] && !flag(self.demo + 0x1231),
+            "Expected an active match before pause, received {flags:?}"
         );
         Ok(())
     }
     fn pause_recording(&self) -> Result<()> {
         self.verify_demo_route()?;
-        let demo = self.demo;
         let current = self.tick();
-        method!(demo,18,(),f32=>0.);
-        self.verify()?;
+        method!(self.demo,18,(),f32=>0.);
+        let flags = self.replay_hold()?;
         ensure!(
-            method!(demo, 12, B) && flag(self.local + 0x2a5) && self.tick() == current,
-            "Demo player did not hold the current tick"
+            flags == [true, true, false] && flag(self.demo + 0x1231) && self.tick() == current,
+            "Demo player did not hold the current match tick {flags:?}"
         );
         Ok(())
     }
