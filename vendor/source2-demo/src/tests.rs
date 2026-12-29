@@ -717,6 +717,143 @@ impl Observer for DemoLifecycleObserver {
     }
 }
 
+#[cfg(feature = "deadlock")]
+fn variable_gap_replay() -> Vec<u8> {
+    use crate::proto::{CDemoFullPacket, CNetMsgTick, NetMessages};
+    let packet = |tick| {
+        let msg = CNetMsgTick {
+            tick: Some(tick),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        CDemoPacket {
+            data: Some(packet_data(&[(NetMessages::NetTick as i32, &msg)])),
+        }
+    };
+    let full = |tick| {
+        CDemoFullPacket {
+            string_table: None,
+            packet: Some(packet(tick)),
+        }
+        .encode_to_vec()
+    };
+    replay_with_playback_ticks(
+        4030,
+        &[
+            (EDemoCommands::DemSyncTick, u32::MAX, sync_payload()),
+            (EDemoCommands::DemPacket, 1, packet(101).encode_to_vec()),
+            (EDemoCommands::DemFullPacket, 1, full(101)),
+            (EDemoCommands::DemPacket, 3601, packet(3701).encode_to_vec()),
+            (EDemoCommands::DemPacket, 3602, packet(3702).encode_to_vec()),
+            (EDemoCommands::DemPacket, 4002, packet(4102).encode_to_vec()),
+            (EDemoCommands::DemPacket, 4003, packet(4103).encode_to_vec()),
+            (EDemoCommands::DemFullPacket, 4003, full(5103)),
+            (EDemoCommands::DemPacket, 4004, packet(4104).encode_to_vec()),
+            (EDemoCommands::DemPacket, 4012, packet(4112).encode_to_vec()),
+            (EDemoCommands::DemFullPacket, 4012, full(5112)),
+            (EDemoCommands::DemPacket, 4020, packet(4120).encode_to_vec()),
+            (EDemoCommands::DemStop, 4030, vec![]),
+        ],
+    )
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_uses_actual_checkpoint_boundaries() {
+    let replay = variable_gap_replay();
+    for (tick, net) in [
+        (3601, 3701),
+        (3602, 3702),
+        (4002, 4102),
+        (4003, 5103),
+        (4004, 4104),
+        (4012, 5112),
+        (4020, 4120),
+    ] {
+        let mut p = Parser::from_slice(&replay).unwrap();
+        p.jump_to_tick(tick).unwrap();
+        assert_eq!((p.context().tick(), p.context().net_tick()), (tick, net));
+    }
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_preserves_the_next_command_after_returns() {
+    let replay = variable_gap_replay();
+    let mut p = Parser::from_reader(Cursor::new(&replay)).unwrap();
+    p.run_to_tick(4020).unwrap();
+    p.jump_to_tick(4003).unwrap();
+    assert_eq!(p.context().net_tick(), 5103);
+    p.run_to_tick(4004).unwrap();
+    assert_eq!(p.context().net_tick(), 4104);
+    p.jump_to_tick(4012).unwrap();
+    assert_eq!(p.context().net_tick(), 5112);
+    p.jump_to_tick(3602).unwrap();
+    assert_eq!(p.context().net_tick(), 3702);
+    p.run_to_tick(4002).unwrap();
+    assert_eq!(p.context().net_tick(), 4102);
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_without_checkpoints_decodes_the_available_packets() {
+    use crate::proto::{CNetMsgTick, NetMessages};
+    let wire = CNetMsgTick {
+        tick: Some(506),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let replay = replay_with_playback_ticks(
+        22,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (
+                EDemoCommands::DemPacket,
+                6,
+                demo_packet_payload(&[(NetMessages::NetTick as i32, &wire)]),
+            ),
+            (EDemoCommands::DemStop, 22, Vec::new()),
+        ],
+    );
+    let mut p = Parser::from_slice(&replay).unwrap();
+    p.jump_to_tick(6).unwrap();
+    assert_eq!((p.context().tick(), p.context().net_tick()), (6, 506));
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jumps_silence_intermediate_commands_and_restore_observers_after_an_error() {
+    let replay = variable_gap_replay();
+    let mut p = Parser::from_slice(&replay).unwrap();
+    let log = p.add_observer(DemoLifecycleObserver::default());
+    p.jump_to_tick(4003).unwrap();
+    assert!(log.borrow().demo_commands.is_empty());
+    assert!(p.jump_to_tick(4007).is_err());
+    assert!(log.borrow().demo_commands.is_empty());
+    p.run_to_tick(4012).unwrap();
+    assert_eq!(log.borrow().demo_commands.len(), 1);
+    assert_eq!(log.borrow().demo_commands[0].1, 4012);
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jumps_do_not_treat_missing_data_as_an_empty_world() {
+    let replay = replay_with_playback_ticks(
+        20,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (
+                EDemoCommands::DemFullPacket,
+                7,
+                crate::proto::CDemoFullPacket::default().encode_to_vec(),
+            ),
+            (EDemoCommands::DemStop, 20, vec![]),
+        ],
+    );
+    let mut p = Parser::from_slice(&replay).unwrap();
+    assert!(p.jump_to_tick(7).is_err());
+}
+
 #[test]
 fn parser_jump_to_zero_keeps_first_gameplay_tick_available() {
     let replay = replay_with_playback_ticks(
@@ -1127,6 +1264,99 @@ fn observer_macro_supports_custom_interests() {
         SelectiveObserver(true).interests(),
         Interests::RAW_PACKET_MESSAGE
     );
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn playback_uses_packets_and_keeps_requested_snapshots() {
+    #[derive(Default)]
+    struct SnapshotObserver {
+        inspect: bool,
+        entries: Vec<(u32, u32)>,
+    }
+
+    #[observer]
+    impl SnapshotObserver {
+        #[wants_full_packet_snapshot]
+        fn inspect_snapshot(&self, _: &Context) -> bool {
+            self.inspect
+        }
+
+        #[on_message]
+        fn record_packet_message(&mut self, ctx: &Context, id: u32) -> ObserverResult {
+            self.entries.push((ctx.tick(), id));
+            Ok(())
+        }
+    }
+
+    let full = |id| {
+        crate::proto::CDemoFullPacket {
+            string_table: None,
+            packet: Some(CDemoPacket {
+                data: Some(packet_data(&[(id, &[])])),
+            }),
+        }
+        .encode_to_vec()
+    };
+
+    let replay = replay_with_playback_ticks(
+        12,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (
+                EDemoCommands::DemPacket,
+                1,
+                demo_packet_payload(&[(4089, &[])]),
+            ),
+            (
+                EDemoCommands::DemPacket,
+                1,
+                demo_packet_payload(&[(4090, &[])]),
+            ),
+            (EDemoCommands::DemFullPacket, 1, full(4091)),
+            (
+                EDemoCommands::DemPacket,
+                5,
+                demo_packet_payload(&[(4092, &[])]),
+            ),
+            (EDemoCommands::DemFullPacket, 5, full(4093)),
+            (
+                EDemoCommands::DemPacket,
+                7,
+                demo_packet_payload(&[(4094, &[])]),
+            ),
+        ],
+    );
+    for split in [false, true] {
+        for inspect in [false, true] {
+            let mut parser = Parser::from_slice(&replay).unwrap();
+            let observer = parser.add_observer(SnapshotObserver {
+                inspect,
+                ..Default::default()
+            });
+            if split {
+                parser.run_to_tick(1).unwrap();
+            }
+            parser.run_to_end().unwrap();
+            let expected: &[(u32, u32)] = if inspect {
+                &[
+                    (1, 4089),
+                    (1, 4090),
+                    (1, 4091),
+                    (5, 4092),
+                    (5, 4093),
+                    (7, 4094),
+                ]
+            } else {
+                &[(1, 4089), (1, 4090), (5, 4092), (7, 4094)]
+            };
+            assert_eq!(
+                observer.borrow().entries,
+                expected,
+                "split {split} inspect {inspect}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1776,4 +2006,796 @@ fn writer_macro_typed_packet_callback_can_receive_msg_type() {
     .unwrap();
 
     assert_eq!(rewriter.typed_msg_type, NetMessages::NetTick as i32);
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn same_or_later_jump_replays_the_checkpoint_skipped_during_playback() {
+    use crate::proto::{CDemoFullPacket, CNetMsgTick, NetMessages};
+    let packet = |tick| {
+        let wire = CNetMsgTick {
+            tick: Some(tick),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        CDemoPacket {
+            data: Some(packet_data(&[(NetMessages::NetTick as i32, &wire)])),
+        }
+    };
+    let demo = replay_with_playback_ticks(
+        14,
+        &[
+            (EDemoCommands::DemSyncTick, u32::MAX, sync_payload()),
+            (EDemoCommands::DemPacket, 1, packet(101).encode_to_vec()),
+            (EDemoCommands::DemPacket, 3, packet(103).encode_to_vec()),
+            (
+                EDemoCommands::DemFullPacket,
+                3,
+                CDemoFullPacket {
+                    packet: Some(packet(203)),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (EDemoCommands::DemPacket, 4, demo_packet_payload(&[])),
+            (EDemoCommands::DemPacket, 5, demo_packet_payload(&[])),
+            (EDemoCommands::DemStop, 14, vec![]),
+        ],
+    );
+    for target in [4, 5] {
+        let mut p = Parser::from_slice(&demo).unwrap();
+        p.run_to_tick(4).unwrap();
+        assert_eq!(p.context().net_tick(), 103);
+        p.jump_to_tick(target).unwrap();
+        assert_eq!(p.context().net_tick(), 203);
+    }
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn empty_checkpoint_does_not_count_as_a_recorded_state() {
+    use crate::proto::CDemoFullPacket;
+    let demo = replay_with_playback_ticks(
+        20,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (
+                EDemoCommands::DemFullPacket,
+                7,
+                CDemoFullPacket {
+                    packet: Some(CDemoPacket::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (EDemoCommands::DemStop, 20, vec![]),
+        ],
+    );
+    let mut p = Parser::from_slice(&demo).unwrap();
+    assert!(p.jump_to_tick(7).is_err());
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn skipped_combat_log_is_not_dispatched_at_the_next_visible_tick() {
+    let damage = |value| {
+        let wire = crate::proto::CMsgCitadelCombatLogEntry {
+            r#type: Some(crate::proto::ECitadelCombatLogTypes::KECitadelCombatLogDamage as i32),
+            value: Some(value),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        demo_packet_payload(&[(CitadelUserMessageIds::KEUserMsgCombatLogEntry as i32, &wire)])
+    };
+    let demo = replay_with_playback_ticks(
+        20,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (EDemoCommands::DemPacket, 1, damage(123)),
+            (EDemoCommands::DemPacket, 2, damage(456)),
+            (EDemoCommands::DemStop, 20, vec![]),
+        ],
+    );
+    let mut p = Parser::from_slice(&demo).unwrap();
+    let w = p.register_observer::<CitadelCombatObserver>();
+    p.jump_to_tick(1).unwrap();
+    p.context.string_tables.tables.push(StringTable {
+        name: "CombatLogNames".into(),
+        ..Default::default()
+    });
+    p.context
+        .string_tables
+        .name_to_table
+        .insert("CombatLogNames".into(), 0);
+    p.run_to_tick(2).unwrap();
+    assert_eq!(w.borrow().values, vec![456]);
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn failed_checkpoint_cannot_be_bypassed_by_a_second_jump() {
+    let replay = replay_with_playback_ticks(
+        8,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (EDemoCommands::DemPacket, 1, demo_packet_payload(&[])),
+            (
+                EDemoCommands::DemFullPacket,
+                7,
+                crate::proto::CDemoFullPacket {
+                    packet: Some(CDemoPacket { data: Some(vec![]) }),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (EDemoCommands::DemPacket, 8, demo_packet_payload(&[])),
+        ],
+    );
+    for play in [true, false] {
+        let mut p = Parser::from_reader(Cursor::new(&replay)).unwrap();
+        if play {
+            p.run_to_tick(7).unwrap();
+        } else {
+            p.jump_to_tick(1).unwrap();
+        }
+        for tick in [7, 7, 8] {
+            assert!(matches!(
+                p.jump_to_tick(tick),
+                Err(ParserError::InvalidFrame(_))
+            ));
+        }
+        p.jump_to_tick(1).unwrap();
+        assert_eq!(p.context().tick(), 1);
+    }
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_after_end_does_not_accept_a_stop_as_a_recorded_tick() {
+    let replay = variable_gap_replay();
+    let mut p = Parser::from_slice(&replay).unwrap();
+    p.jump_to_tick(4020).unwrap();
+    p.run_to_end().unwrap();
+    assert!(matches!(
+        p.jump_to_tick(4030),
+        Err(ParserError::InvalidFrame(_))
+    ));
+    p.jump_to_tick(4020).unwrap();
+    assert_eq!(p.context().net_tick(), 4120);
+}
+
+#[cfg(feature = "deadlock")]
+fn table_rows(name: &str, key: &str, value: &[u8]) -> crate::proto::CDemoStringTables {
+    use crate::proto::c_demo_string_tables::{ItemsT, TableT};
+    crate::proto::CDemoStringTables {
+        tables: vec![TableT {
+            table_name: Some(name.into()),
+            items: vec![ItemsT {
+                str: Some(key.into()),
+                data: Some(value.to_vec()),
+            }],
+            ..Default::default()
+        }],
+    }
+}
+
+#[cfg(feature = "deadlock")]
+fn string_table_snapshot(name: &str, key: &str, value: &[u8]) -> Vec<u8> {
+    use crate::proto::{CDemoFullPacket, CNetMsgTick, NetMessages};
+    let tick = CNetMsgTick {
+        tick: Some(203),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    CDemoFullPacket {
+        string_table: Some(table_rows(name, key, value)),
+        packet: Some(CDemoPacket {
+            data: Some(packet_data(&[(NetMessages::NetTick as i32, &tick)])),
+        }),
+    }
+    .encode_to_vec()
+}
+
+#[cfg(feature = "deadlock")]
+fn create_table_packet(name: &str) -> Vec<u8> {
+    let create = crate::proto::CSvcMsgCreateStringTable {
+        name: Some(name.into()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    demo_packet_payload(&[(SvcMessages::SvcCreateStringTable as i32, &create)])
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_restores_a_table_created_after_sync_and_before_the_checkpoint() {
+    let demo = replay_with_playback_ticks(
+        14,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (
+                EDemoCommands::DemPacket,
+                1,
+                create_table_packet("instancebaseline"),
+            ),
+            (
+                EDemoCommands::DemFullPacket,
+                3,
+                string_table_snapshot("instancebaseline", "7", &[42]),
+            ),
+            (EDemoCommands::DemPacket, 4, demo_packet_payload(&[])),
+            (EDemoCommands::DemStop, 14, vec![]),
+        ],
+    );
+    for play in [true, false] {
+        let mut p = Parser::from_slice(&demo).unwrap();
+        if play {
+            p.run_to_tick(4).unwrap();
+        }
+        for tick in [4, 3, 4] {
+            p.jump_to_tick(tick).unwrap();
+            assert_eq!((p.context().tick(), p.context().net_tick()), (tick, 203));
+            let tables = p.context().string_tables();
+            assert_eq!(tables.iter().count(), 1);
+            let row = tables
+                .get_by_name("instancebaseline")
+                .unwrap()
+                .get_row(0)
+                .unwrap();
+            assert_eq!((row.key(), row.value()), ("7", Some([42].as_slice())));
+        }
+        p.jump_to_tick(0).unwrap();
+        assert_eq!(p.context().string_tables().iter().count(), 0);
+    }
+}
+
+#[cfg(feature = "deadlock")]
+fn table_key_update(id: i32) -> Vec<u8> {
+    // One new row with the key "k" and no value.
+    let update = crate::proto::CSvcMsgUpdateStringTable {
+        table_id: Some(id),
+        num_changed_entries: Some(1),
+        string_data: Some(vec![0x5b, 0x03, 0x00]),
+    }
+    .encode_to_vec();
+    demo_packet_payload(&[(SvcMessages::SvcUpdateStringTable as i32, &update)])
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_keeps_recorded_table_ids_across_checkpoints() {
+    let demo = replay_with_playback_ticks(
+        14,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (EDemoCommands::DemPacket, 1, create_table_packet("first")),
+            (
+                EDemoCommands::DemFullPacket,
+                3,
+                string_table_snapshot("first", "a", &[1]),
+            ),
+            (EDemoCommands::DemPacket, 4, create_table_packet("unlisted")),
+            (EDemoCommands::DemPacket, 5, create_table_packet("third")),
+            (
+                EDemoCommands::DemFullPacket,
+                6,
+                string_table_snapshot("third", "c", &[3]),
+            ),
+            (EDemoCommands::DemPacket, 7, create_table_packet("fourth")),
+            (EDemoCommands::DemPacket, 8, table_key_update(1)),
+            (EDemoCommands::DemStop, 14, vec![]),
+        ],
+    );
+    for start in [None, Some(4), Some(8)] {
+        let mut p = Parser::from_slice(&demo).unwrap();
+        p.register_observer::<StringTableStateObserver>();
+        if let Some(tick) = start {
+            p.run_to_tick(tick).unwrap();
+        }
+        p.jump_to_tick(8).unwrap();
+        let tables = p.context().string_tables();
+        let names: Vec<_> = tables.iter().map(|table| table.name()).collect();
+        assert_eq!(
+            names,
+            ["first", "unlisted", "third", "fourth"],
+            "start {start:?}"
+        );
+        let keys = |name| -> Vec<_> {
+            let table = tables.get_by_name(name).unwrap();
+            table.iter().map(|row| row.key().to_owned()).collect()
+        };
+        assert_eq!(keys("first"), ["a"]);
+        assert_eq!(keys("unlisted"), ["k"]);
+        assert_eq!(keys("third"), ["c"]);
+    }
+}
+
+#[cfg(feature = "deadlock")]
+#[derive(Default)]
+struct StringTableStateObserver;
+
+#[cfg(feature = "deadlock")]
+impl Observer for StringTableStateObserver {
+    fn interests(&self) -> Interests {
+        Interests::STRING_TABLE_STATE
+    }
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_keeps_updates_to_tables_absent_from_partial_snapshots() {
+    let rows = table_rows("second", "b", &[2]);
+    let demo = replay_with_playback_ticks(
+        14,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (EDemoCommands::DemPacket, 1, create_table_packet("first")),
+            (EDemoCommands::DemPacket, 2, table_key_update(0)),
+            (EDemoCommands::DemPacket, 3, create_table_packet("second")),
+            (EDemoCommands::DemStringTables, 4, rows.encode_to_vec()),
+            (EDemoCommands::DemPacket, 5, create_table_packet("third")),
+            (
+                EDemoCommands::DemFullPacket,
+                6,
+                string_table_snapshot("third", "c", &[3]),
+            ),
+            (EDemoCommands::DemPacket, 7, demo_packet_payload(&[])),
+        ],
+    );
+    let mut p = Parser::from_slice(&demo).unwrap();
+    p.register_observer::<StringTableStateObserver>();
+    let keys = |ctx: &Context| {
+        ctx.string_tables()
+            .iter()
+            .flat_map(|table| table.iter().map(|row| row.key().to_owned()))
+            .collect::<Vec<_>>()
+    };
+    p.run_to_tick(7).unwrap();
+    assert_eq!(keys(p.context()), ["k", "b", "c"]);
+    assert_eq!(p.context().net_tick(), u32::MAX);
+    p.jump_to_tick(7).unwrap();
+    assert_eq!(keys(p.context()), ["k", "b", "c"]);
+    assert_eq!(p.context().net_tick(), 203);
+    p.jump_to_tick(3).unwrap();
+    assert_eq!(keys(p.context()), ["k"]);
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_defers_decompression_past_the_target_tick() {
+    let compressed = EDemoCommands::DemPacket as u8 | EDemoCommands::DemIsCompressed as u8;
+    for tick in [4, 0] {
+        let mut demo = replay_with_playback_ticks(
+            14,
+            &[
+                (EDemoCommands::DemSyncTick, 0, sync_payload()),
+                (EDemoCommands::DemPacket, tick, demo_packet_payload(&[])),
+            ],
+        );
+        demo.extend([compressed, 7, 1, 1]);
+        let mut p = Parser::from_slice(&demo).unwrap();
+        p.jump_to_tick(tick).unwrap();
+        assert_eq!(p.context().tick(), tick);
+        assert!(matches!(
+            p.jump_to_tick(7),
+            Err(ParserError::SnapDecompress(_))
+        ));
+        p.jump_to_tick(tick).unwrap();
+    }
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn jump_keeps_the_table_defined_inside_the_first_checkpoint() {
+    use crate::proto::CDemoFullPacket;
+    let packet = CDemoPacket::decode(create_table_packet("first").as_slice()).unwrap();
+    let bootstrap = CDemoFullPacket {
+        string_table: None,
+        packet: Some(packet),
+    };
+    let demo = replay_with_playback_ticks(
+        12,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (EDemoCommands::DemFullPacket, 1, bootstrap.encode_to_vec()),
+            (EDemoCommands::DemPacket, 2, demo_packet_payload(&[])),
+            (
+                EDemoCommands::DemFullPacket,
+                3,
+                string_table_snapshot("first", "a", &[1]),
+            ),
+            (EDemoCommands::DemPacket, 4, demo_packet_payload(&[])),
+        ],
+    );
+    let mut p = Parser::from_reader(Cursor::new(&demo)).unwrap();
+    p.run_to_tick(4).unwrap();
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_name("first")
+            .unwrap()
+            .index(),
+        0
+    );
+    p.jump_to_tick(4).unwrap();
+    let table = p.context().string_tables().get_by_id(0).unwrap();
+    assert_eq!(table.name(), "first");
+    assert_eq!(table.get_row(0).unwrap().key(), "a");
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn ordinary_playback_keeps_table_created_in_first_checkpoint_after_packet() {
+    use crate::proto::CDemoFullPacket;
+
+    #[derive(Default)]
+    struct EntityStateObserver;
+    impl Observer for EntityStateObserver {
+        fn interests(&self) -> Interests {
+            Interests::ENTITY_STATE
+        }
+    }
+
+    let packet = CDemoPacket::decode(create_table_packet("first").as_slice()).unwrap();
+    let full = CDemoFullPacket {
+        string_table: None,
+        packet: Some(packet),
+    };
+    let demo = replay_with_playback_ticks(
+        12,
+        &[
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (
+                EDemoCommands::DemPacket,
+                1,
+                demo_packet_payload(&[(4090, &[])]),
+            ),
+            (EDemoCommands::DemFullPacket, 2, full.encode_to_vec()),
+            (EDemoCommands::DemPacket, 3, table_key_update(0)),
+            (EDemoCommands::DemStop, 12, vec![]),
+        ],
+    );
+
+    let mut p = Parser::from_reader(Cursor::new(&demo)).unwrap();
+    p.register_observer::<StringTableStateObserver>();
+    p.run_to_tick(3).unwrap();
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(0)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+
+    p.jump_to_tick(3).unwrap();
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(0)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+
+    let mut entity_parser = Parser::from_reader(Cursor::new(&demo)).unwrap();
+    entity_parser.register_observer::<EntityStateObserver>();
+    entity_parser.run_to_tick(3).unwrap();
+    assert_eq!(
+        entity_parser
+            .context()
+            .string_tables()
+            .get_by_name("first")
+            .unwrap()
+            .index(),
+        0
+    );
+}
+
+#[cfg(feature = "deadlock")]
+fn entity_create_packet_message(entries: &[(u32, u32)]) -> Vec<u8> {
+    use crate::proto::CSvcMsgPacketEntities;
+    use crate::stream::field_path::{FieldOp, FieldPathCodec};
+
+    let codec = FieldPathCodec::default();
+    let (finish_bits, finish_len) = (1_u32..=8)
+        .find_map(|len| {
+            (0..(1_u32 << len)).find_map(|bits| {
+                let bytes = bits.to_le_bytes();
+                let mut reader = SliceReader::new(&bytes);
+                let op = codec.read_op(&mut reader);
+                (op == FieldOp::FieldPathEncodeFinish
+                    && reader.bit_reader.bits_remaining() == Some(32 - len as usize))
+                .then_some((bits, len))
+            })
+        })
+        .expect("find FieldPathEncodeFinish code");
+
+    let mut entity_data = Vec::new();
+    {
+        let mut writer = BitstreamWriter::new(&mut entity_data);
+        let mut prev_index: i64 = -1;
+        for &(index, serial) in entries {
+            let delta = (index as i64 - prev_index - 1) as u32;
+            writer.write_ubit_var(delta).unwrap();
+            writer.write_bits(2, 2).unwrap(); // EntityEvents::Created
+            writer.write_bits(1, 0).unwrap(); // class_id = 0 (class_id_size = 1)
+            writer.write_bits(17, serial as u64).unwrap();
+            writer.write_var_u32(0).unwrap();
+            writer.write_bits(finish_len, finish_bits as u64).unwrap();
+            prev_index = index as i64;
+        }
+        writer.flush().unwrap();
+    }
+
+    CSvcMsgPacketEntities {
+        updated_entries: Some(entries.len() as i32),
+        entity_data: Some(entity_data),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+#[cfg(feature = "deadlock")]
+#[test]
+fn ordinary_playback_applies_table_changes_from_skipped_checkpoints_and_preserves_entities() {
+    use crate::proto::{
+        c_demo_class_info::ClassT, CDemoClassInfo, CDemoFullPacket, CDemoSendTables,
+        CSvcMsgCreateStringTable, CSvcMsgFlattenedSerializer, CSvcMsgUpdateStringTable,
+        ProtoFlattenedSerializerT,
+    };
+
+    #[derive(Default)]
+    struct PlaybackObserver {
+        entity_events: Vec<(u32, EntityEvents, u32, u32)>,
+    }
+
+    impl Observer for PlaybackObserver {
+        fn interests(&self) -> Interests {
+            Interests::ENTITY_STATE | Interests::ENTITY_EVENTS | Interests::STRING_TABLE_STATE
+        }
+
+        fn on_entity(
+            &mut self,
+            ctx: &Context,
+            event: EntityEvents,
+            entity: &Entity,
+        ) -> ObserverResult {
+            self.entity_events
+                .push((ctx.tick(), event, entity.index(), entity.serial()));
+            Ok(())
+        }
+    }
+
+    let send_tables = {
+        let fs = CSvcMsgFlattenedSerializer {
+            serializers: vec![ProtoFlattenedSerializerT {
+                serializer_name_sym: Some(0),
+                ..Default::default()
+            }],
+            symbols: vec!["TestUnit".into()],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut data = write_var_u64_to_vec(fs.len() as u64);
+        data.extend_from_slice(&fs);
+        CDemoSendTables { data: Some(data) }.encode_to_vec()
+    };
+    let class_info = CDemoClassInfo {
+        classes: vec![ClassT {
+            class_id: Some(0),
+            network_name: Some("TestUnit".into()),
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec();
+    let server_info = CSvcMsgServerInfo {
+        max_classes: Some(1),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let net_tick = |tick| {
+        CNetMsgTick {
+            tick: Some(tick),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let create_table_msg = |name: &str| {
+        CSvcMsgCreateStringTable {
+            name: Some(name.into()),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let update_table_msg = |id: i32| {
+        CSvcMsgUpdateStringTable {
+            table_id: Some(id),
+            num_changed_entries: Some(1),
+            string_data: Some(vec![0x5b, 0x03, 0x00]),
+        }
+        .encode_to_vec()
+    };
+
+    let bootstrap = CDemoFullPacket {
+        string_table: None,
+        packet: Some(CDemoPacket::decode(create_table_packet("first").as_slice()).unwrap()),
+    }
+    .encode_to_vec();
+    let skipped_checkpoint_1 = CDemoFullPacket {
+        string_table: Some(table_rows("first", "a", &[1])),
+        packet: Some(CDemoPacket {
+            data: Some(packet_data(&[
+                (NetMessages::NetTick as i32, &net_tick(303)),
+                (
+                    SvcMessages::SvcPacketEntities as i32,
+                    &entity_create_packet_message(&[(0, 99), (1, 88)]),
+                ),
+                (
+                    SvcMessages::SvcCreateStringTable as i32,
+                    &create_table_msg("second"),
+                ),
+            ])),
+        }),
+    }
+    .encode_to_vec();
+    let skipped_checkpoint_2 = CDemoFullPacket {
+        string_table: Some(table_rows("first", "b", &[2])),
+        packet: Some(CDemoPacket {
+            data: Some(packet_data(&[
+                (NetMessages::NetTick as i32, &net_tick(505)),
+                (
+                    SvcMessages::SvcCreateStringTable as i32,
+                    &create_table_msg("third"),
+                ),
+                (
+                    SvcMessages::SvcUpdateStringTable as i32,
+                    &update_table_msg(2),
+                ),
+            ])),
+        }),
+    }
+    .encode_to_vec();
+
+    let demo = replay_with_playback_ticks(
+        12,
+        &[
+            (EDemoCommands::DemSendTables, u32::MAX, send_tables),
+            (EDemoCommands::DemClassInfo, u32::MAX, class_info),
+            (
+                EDemoCommands::DemSignonPacket,
+                u32::MAX,
+                demo_packet_payload(&[(SvcMessages::SvcServerInfo as i32, &server_info)]),
+            ),
+            (EDemoCommands::DemSyncTick, 0, sync_payload()),
+            (EDemoCommands::DemFullPacket, 1, bootstrap),
+            (
+                EDemoCommands::DemPacket,
+                2,
+                demo_packet_payload(&[
+                    (NetMessages::NetTick as i32, &net_tick(102)),
+                    (
+                        SvcMessages::SvcPacketEntities as i32,
+                        &entity_create_packet_message(&[(0, 11)]),
+                    ),
+                ]),
+            ),
+            (EDemoCommands::DemFullPacket, 3, skipped_checkpoint_1),
+            (EDemoCommands::DemPacket, 4, table_key_update(1)),
+            (EDemoCommands::DemFullPacket, 5, skipped_checkpoint_2),
+            (EDemoCommands::DemPacket, 6, demo_packet_payload(&[])),
+            (EDemoCommands::DemStop, 12, vec![]),
+        ],
+    );
+
+    let mut p = Parser::from_reader(Cursor::new(&demo)).unwrap();
+    let obs = p.register_observer::<PlaybackObserver>();
+    p.run_to_tick(6).unwrap();
+
+    let names: Vec<_> = p
+        .context()
+        .string_tables()
+        .iter()
+        .map(|table| table.name())
+        .collect();
+    assert_eq!(names, ["first", "second", "third"]);
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(0)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "b"
+    );
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(1)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(2)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+    assert_eq!(p.context().net_tick(), 102);
+    assert_eq!(p.context().entities().get_by_index(0).unwrap().serial(), 11);
+    assert!(p.context().entities().get_by_index(1).is_err());
+    assert_eq!(
+        obs.borrow().entity_events,
+        vec![(2, EntityEvents::Created, 0, 11)]
+    );
+
+    p.jump_to_tick(4).unwrap();
+    assert_eq!(p.context().net_tick(), 303);
+    assert_eq!(p.context().entities().get_by_index(0).unwrap().serial(), 99);
+    assert_eq!(p.context().entities().get_by_index(1).unwrap().serial(), 88);
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(0)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "a"
+    );
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(1)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+
+    p.jump_to_tick(6).unwrap();
+    assert_eq!(p.context().net_tick(), 505);
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(0)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "b"
+    );
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(1)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
+    assert_eq!(
+        p.context()
+            .string_tables()
+            .get_by_id(2)
+            .unwrap()
+            .get_row(0)
+            .unwrap()
+            .key(),
+        "k"
+    );
 }

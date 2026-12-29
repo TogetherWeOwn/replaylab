@@ -100,6 +100,9 @@ where
 
     pub(crate) prologue_completed: bool,
     pub(crate) skip_deltas: bool,
+    pub(crate) playback_started: bool,
+    #[cfg(feature = "deadlock")]
+    seek_requires_rewind: bool,
 
     pub(crate) replay_info: CDemoFileInfo,
     pub(crate) last_tick: u32,
@@ -172,6 +175,9 @@ impl<'a> Parser<'a, SliceReader<'a>> {
 
             prologue_completed: false,
             skip_deltas: false,
+            playback_started: false,
+            #[cfg(feature = "deadlock")]
+            seek_requires_rewind: false,
 
             context: Context::new(replay_info.clone()),
 
@@ -267,6 +273,9 @@ where
 
             prologue_completed: false,
             skip_deltas: false,
+            playback_started: false,
+            #[cfg(feature = "deadlock")]
+            seek_requires_rewind: false,
 
             context: Context::new(replay_info.clone()),
 
@@ -447,6 +456,20 @@ where
         Ok(())
     }
 
+    #[cfg(feature = "deadlock")]
+    fn validate_checkpoint(full: &CDemoFullPacket) -> Result<(), ParserError> {
+        if full
+            .packet
+            .as_ref()
+            .is_none_or(|packet| packet.data().is_empty())
+        {
+            return Err(ParserError::InvalidFrame(
+                "missing or empty checkpoint packet",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn on_demo_command(
         &mut self,
         msg_type: EDemoCommands,
@@ -461,8 +484,20 @@ where
             }
             EDemoCommands::DemPacket | EDemoCommands::DemSignonPacket => {
                 self.dem_packet(CDemoPacket::decode(msg)?)?;
+                if self.prologue_completed && msg_type == EDemoCommands::DemPacket {
+                    self.playback_started = true;
+                }
             }
-            EDemoCommands::DemFullPacket => self.dem_full_packet(CDemoFullPacket::decode(msg)?)?,
+            EDemoCommands::DemFullPacket => {
+                let result = CDemoFullPacket::decode(msg)
+                    .map_err(ParserError::from)
+                    .and_then(|full| self.dem_full_packet(full));
+                #[cfg(feature = "deadlock")]
+                if result.is_err() {
+                    self.seek_requires_rewind = true;
+                }
+                result?;
+            }
             EDemoCommands::DemStringTables => {
                 self.dem_string_tables(CDemoStringTables::decode(msg)?)?
             }

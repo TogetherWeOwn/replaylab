@@ -328,3 +328,88 @@ where
             .clone()
     }
 }
+
+#[cfg(test)]
+mod rewrite_snapshot_tests {
+    use super::*;
+    use crate::entity::field::{Field, FieldDecoder, FieldModel, FieldType};
+    use crate::entity::Class;
+    use crate::parser::{Context, DemoRewriter, Parser, RewriteInterests};
+    use crate::proto::EDemoCommands;
+    use crate::FieldValue;
+    use std::{io::Cursor, rc::Rc};
+
+    #[derive(Default)]
+    struct Shorten(Vec<(String, FieldValue)>);
+
+    impl DemoRewriter for Shorten {
+        fn interests(&self) -> RewriteInterests {
+            RewriteInterests::ENTITY_FIELDS
+        }
+        fn replace_entity_field(
+            &mut self,
+            _: &Context,
+            _: EntityEvents,
+            _: &Entity,
+            name: &str,
+            value: &FieldValue,
+        ) -> Option<FieldValue> {
+            self.0.push((name.to_owned(), value.clone()));
+            (name == "items").then_some(FieldValue::Unsigned32(0))
+        }
+    }
+
+    fn assert_visits_all_input_fields(baseline: bool) {
+        let mut bytes = b"PBDEMS2\0\x10\0\0\0\0\0\0\0".to_vec();
+        crate::writer::write_demo_message(&mut bytes, EDemoCommands::DemFileInfo, 0, &[]).unwrap();
+        let mut parser = Parser::from_slice(&bytes).unwrap();
+        let mut serializer = Serializer::default();
+        serializer.fields.push(Rc::new(Field {
+            var_name: "items".into(),
+            send_node: None,
+            field_type: Rc::new(FieldType::new("CUtlVector< uint32 >")),
+            model: FieldModel::ValueVector(FieldDecoder::Unsigned32),
+            decoder: FieldDecoder::Unsigned32,
+        }));
+        let class = Rc::new(Class::new(0, "Inventory".into(), Rc::new(serializer)));
+        parser.context.classes.classes_vec.push(class.clone());
+        let mut writer = DemoWriter::new(parser, Cursor::new(Vec::new()));
+        let visits = writer.add_rewriter(Shorten::default());
+        // PlusOne, PushOneLeftDeltaZeroRightZero, Finish, count 1, entry 17.
+        let record = [54, 182, 128, 8];
+        if baseline {
+            assert!(writer
+                .rewrite_instance_baseline_data(0, &record)
+                .unwrap()
+                .is_some());
+        } else {
+            let mut item = Entity::new(0, 0, class, Default::default());
+            writer
+                .rewrite_fields(
+                    &mut SliceReader::new(&record),
+                    &FieldPathCodec::default(),
+                    EntityEvents::Updated,
+                    &mut item,
+                    true,
+                    true,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            visits.borrow().0,
+            vec![
+                ("items".to_owned(), FieldValue::Unsigned32(1)),
+                ("items.0000".to_owned(), FieldValue::Unsigned32(17)),
+            ]
+        );
+    }
+
+    #[test]
+    fn changing_a_count_keeps_the_input_baseline_values_available() {
+        assert_visits_all_input_fields(true);
+    }
+    #[test]
+    fn changing_a_count_keeps_the_input_update_values_available() {
+        assert_visits_all_input_fields(false);
+    }
+}

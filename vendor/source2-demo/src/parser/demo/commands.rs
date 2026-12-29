@@ -218,16 +218,26 @@ where
                     mask.contains(Interests::FULL_PACKET_SNAPSHOTS)
                         && observer.wants_full_packet_snapshot(&self.context)
                 });
-        if inspect_snapshot {
-            self.context.entities = Default::default();
-            self.context.baselines.states.clear();
-        }
-        if inspect_snapshot || self.context.last_full_packet_tick == u32::MAX || self.skip_deltas {
+        let bootstrap = self.context.last_full_packet_tick == u32::MAX
+            && !(cfg!(feature = "deadlock") && self.playback_started);
+        if inspect_snapshot || bootstrap || self.skip_deltas {
+            #[cfg(feature = "deadlock")]
+            Self::validate_checkpoint(&full_packet)?;
+            if inspect_snapshot || (cfg!(feature = "deadlock") && self.skip_deltas) {
+                self.context.entities = Default::default();
+                self.context.baselines.states.clear();
+            }
             if let Some(string_tables) = full_packet.string_table {
                 self.dem_string_tables(string_tables)?;
             }
             if let Some(packet) = full_packet.packet {
                 self.dem_packet(packet)?;
+            }
+        } else {
+            #[cfg(feature = "deadlock")]
+            {
+                self.seek_requires_rewind = true;
+                self.apply_full_packet_table_changes(full_packet)?;
             }
         }
 
@@ -262,7 +272,40 @@ where
     }
 
     fn dem_stop(&mut self) -> Result<(), ParserError> {
+        #[cfg(feature = "deadlock")]
+        {
+            self.seek_requires_rewind = true;
+        }
         self.on_stop()?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "deadlock")]
+impl<'a, R> Parser<'a, R>
+where
+    R: BitsReader + MessageReader,
+{
+    pub(crate) fn apply_full_packet_table_changes(
+        &mut self,
+        full_packet: CDemoFullPacket,
+    ) -> Result<(), ParserError> {
+        use SvcMessages::{SvcCreateStringTable, SvcUpdateStringTable};
+
+        if let Some(string_tables) = full_packet.string_table {
+            self.dem_string_tables(string_tables)?;
+        }
+        if let Some(packet) = full_packet.packet {
+            let mut frames = SliceReader::new(packet.data());
+            let mut payload = Vec::new();
+            while let Some(id) = frames.read_packet_message_into(&mut payload)? {
+                if let Ok(kind @ (SvcCreateStringTable | SvcUpdateStringTable)) =
+                    SvcMessages::try_from(id as i32)
+                {
+                    self.on_svc_message(kind, &payload)?;
+                }
+            }
+        }
         Ok(())
     }
 }
