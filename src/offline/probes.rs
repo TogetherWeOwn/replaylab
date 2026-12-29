@@ -89,8 +89,12 @@ impl Study {
     }
 }
 
-fn background_sample(_study: Option<Study>, _passes: usize) -> usize {
-    1
+fn background_sample(study: Option<Study>, passes: usize) -> usize {
+    if study.is_some_and(Study::every) {
+        (passes - 2) % STRIDE as usize
+    } else {
+        1
+    }
 }
 
 pub(super) struct Probes<'a> {
