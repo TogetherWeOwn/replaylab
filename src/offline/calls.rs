@@ -82,6 +82,14 @@ impl Monitor {
         Ok(())
     }
 
+    pub fn fixed_interval(&self, interval: f64) -> f64 {
+        if self.trial.fixed_interval() {
+            interval
+        } else {
+            0.
+        }
+    }
+
     pub fn duration(&self, interval: f32) -> f32 {
         if self.trial == Trial::ScheduledDuration {
             return interval;

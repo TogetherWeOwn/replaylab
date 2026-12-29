@@ -47,6 +47,7 @@ pub(super) struct Probes<'a> {
     first: u32,
     extended: bool,
     practice: bool,
+    repeat_only: bool,
     pub inventory: Vec<Actor>,
     enabled: Vec<Actor>,
     hidden: Vec<Actor>,
@@ -66,7 +67,16 @@ impl<'a> Probes<'a> {
         selection: Option<&'a Selection>,
         camera: Option<&'a [f64; 6]>,
         practice: bool,
+        repeat_only: bool,
     ) -> Result<Self> {
+        ensure!(
+            !repeat_only
+                || (selection.is_none()
+                    && !practice
+                    && camera.is_some()
+                    && std::env::var_os("REPLAYLAB_DIAGNOSTICS").is_some()),
+            "Expected a standalone scene control"
+        );
         let component = actors::layout(p)?;
         let first = if camera.is_some() || practice && display.is_some() {
             72
@@ -86,6 +96,7 @@ impl<'a> Probes<'a> {
             first,
             extended: p.rt.host.files.extended,
             practice,
+            repeat_only,
             inventory: vec![],
             enabled: vec![],
             hidden: vec![],
@@ -107,7 +118,8 @@ impl<'a> Probes<'a> {
     pub fn write(&self, width: usize) -> Result<String> {
         self.check()?;
         ensure!(
-            self.primary.is_some()
+            !self.repeat_only
+                && self.primary.is_some()
                 && self.hidden.is_empty()
                 && self.plan.len() == self.passes.len(),
             "Incomplete visibility measurement"
@@ -185,6 +197,9 @@ impl Samples for Probes<'_> {
                     .cloned()
                     .collect();
                 self.plan = omissions(self.enabled.len())?;
+                if self.repeat_only {
+                    self.plan.iter_mut().for_each(Vec::clear);
+                }
                 if let (Some(filter), Some(hits)) = (&self.filter, hits) {
                     self.excluded = self
                         .enabled
@@ -266,7 +281,7 @@ impl Samples for Probes<'_> {
                     &self.root.join("unstable.json"),
                     &json!({
                         "status":"held","frame":frame,"passes":self.passes,"step":step,"actors":self.enabled,
-                        "last":{"step":step,"removed":self.plan[i],"z_sha256":sha(&path)?,"d24s8_sha256":digest(&raw)},
+                        "repeat_only":self.repeat_only,"last":{"step":step,"removed":self.plan[i],"z_sha256":sha(&path)?,"d24s8_sha256":digest(&raw)},
                         "labels_produced":false
                     }),
                 )?;
@@ -279,6 +294,17 @@ impl Samples for Probes<'_> {
         compressor.write_all(&data)?;
         compressor.finish()?;
         self.passes.push(json!({"step":step,"removed":self.plan[i],"z_sha256":sha(&path)?,"d24s8_sha256":digest(&raw)}));
+        if self.repeat_only && self.passes.len() == self.plan.len() {
+            ensure!(
+                self.passes.iter().all(|row| row["removed"] == json!([])),
+                "Actors removed during control"
+            );
+            save(
+                &self.root.join("unstable.json"),
+                &json!({"status":"held","frame":frame,"passes":self.passes,"step":step,"actors":self.enabled,"labels_produced":false,"repeat_only":true}),
+            )?;
+            require_view(false, "Repeated scene control only")?;
+        }
         Ok(())
     }
 }

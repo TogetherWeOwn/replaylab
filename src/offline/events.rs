@@ -156,7 +156,7 @@ impl World<'_> {
             timing.is_none_or(|t| t.number == step + 1),
             "Output frame number shifted"
         );
-        event!(time,self,0x21d500,I=>step+1,f64=>elapsed,f64=>self.time().into(),f64=>dt,f64=>dt,f64=>0.,f64=>0.);
+        event!(time,self,0x21d500,I=>step+1,f64=>elapsed,f64=>self.time().into(),f64=>dt,f64=>dt,f64=>self.monitor.fixed_interval(dt),f64=>0.);
         self.dispatch(0x5b85a0, &mut time, "EventSetTime_t")?;
         event!(pre,self,0x21d590,f64=>self.time().into(),f64=>dt,f64=>dt,f32=>elapsed as f32,B=>false);
         self.dispatch(0x5b83e0, &mut pre, "EventClientPreOutput_t")?;

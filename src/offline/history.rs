@@ -43,6 +43,10 @@ pub(crate) enum Trial {
     HoldOutput,
     HoldRender,
     HoldInspect,
+    HoldRepeat,
+    HoldInterval,
+    HoldIntervalOpening,
+    HoldIntervalFull,
     HoldInspectOpening,
     HoldInspectFull,
     HoldOpening,
@@ -65,11 +69,17 @@ pub(crate) enum Trial {
 }
 
 impl Trial {
+    pub fn fixed_interval(self) -> bool {
+        matches!(
+            self,
+            Self::HoldInterval | Self::HoldIntervalOpening | Self::HoldIntervalFull
+        )
+    }
     pub fn keep_frame(self) -> bool {
         matches!(
             self,
-            Self::HoldInspect | Self::HoldInspectOpening | Self::HoldInspectFull
-        )
+            Self::HoldInspect | Self::HoldRepeat | Self::HoldInspectOpening | Self::HoldInspectFull
+        ) || self.fixed_interval()
     }
     pub fn inspect(self) -> bool {
         self.keep_frame() || self == Self::HoldRender
@@ -104,12 +114,16 @@ impl Trial {
             | Self::HoldTicks
             | Self::HoldRender
             | Self::HoldInspect
+            | Self::HoldRepeat
+            | Self::HoldInterval
             | Self::HoldOutput => 16,
-            Self::OpeningOutput | Self::Clocked | Self::HoldInspectOpening | Self::HoldOpening => {
-                512
-            }
+            Self::OpeningOutput
+            | Self::Clocked
+            | Self::HoldIntervalOpening
+            | Self::HoldInspectOpening
+            | Self::HoldOpening => 512,
             Self::ExtendedOutput | Self::Longer => 4095,
-            Self::Whole | Self::HoldInspectFull | Self::HoldFull => 18405,
+            Self::Whole | Self::HoldIntervalFull | Self::HoldInspectFull | Self::HoldFull => 18405,
             _ => 0,
         }
     }
