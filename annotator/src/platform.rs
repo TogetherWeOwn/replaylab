@@ -72,6 +72,22 @@ pub fn inspect(folder: &Path) -> Result<Manifest> {
 
 fn validate(
     folder: &Path,
+    emit: impl FnMut(&str, &[u8]) -> Result<()>,
+    pair: impl FnMut(&data::AuditRow, u64, usize) -> Result<()>,
+) -> Result<Manifest> {
+    ensure!(
+        !crate::coverage::has_pending(folder)?,
+        "Finish pending recording reviews and resume collection before packaging"
+    );
+    let root = data::dataset(folder).canonicalize()?;
+    crate::mask_check::alongside(
+        || crate::mask_check::verify_retained(&root),
+        || validate_pairs(&root, emit, pair),
+    )
+}
+
+fn validate_pairs(
+    root: &Path,
     mut emit: impl FnMut(&str, &[u8]) -> Result<()>,
     mut pair: impl FnMut(&data::AuditRow, u64, usize) -> Result<()>,
 ) -> Result<Manifest> {
@@ -80,11 +96,6 @@ fn validate(
     let mut counts = [0; 3];
     let mut annotations = 0;
     let mut labeled = 0;
-    ensure!(
-        !crate::coverage::has_pending(folder)?,
-        "Finish pending recording reviews and resume collection before packaging"
-    );
-    let root = data::dataset(folder).canonicalize()?;
     ensure!(
         !root.join("review-classes.json").try_exists()?
             && !root.join("events.json").try_exists()?
@@ -101,7 +112,7 @@ fn validate(
         "Invalid class map"
     );
     ensure!(
-        !crate::ledger::check(&root, &keys)?,
+        !crate::ledger::check(root, &keys)?,
         "Review legacy frames for expanded classes in Annotate before packaging"
     );
     if root.join("report.json").try_exists()? {
@@ -115,7 +126,7 @@ fn validate(
         );
     }
     if root.join("replaylab-review.json").is_file() {
-        data::Project::open(&root)?;
+        data::Project::open(root)?;
     }
     let mut ids = BTreeSet::new();
     let mut images = BTreeSet::new();
@@ -145,11 +156,11 @@ fn validate(
         );
         let path = format!("images/{s}/{id}.png");
         let txt = format!("labels/{s}/{id}.txt");
-        let bytes = checked(&root, &path, &row.image)?;
-        let annotation = checked(&root, &txt, &row.labels)?;
+        let bytes = checked(root, &path, &row.image)?;
+        let annotation = checked(root, &txt, &row.labels)?;
         let labels = std::str::from_utf8(&annotation)?;
         row.check_classes(labels, &keys)?;
-        crate::measurement::verify_export(&root, &row, labels, &keys)?;
+        crate::measurement::verify_export(root, &row, labels, &keys)?;
         let (mut replay, group) = row.identity()?;
         let (claim, event) = events::metadata(&root.join(&path), &row.image)?;
         ensure!(
@@ -209,7 +220,7 @@ fn validate(
         "Training needs a labeled training image and a separate validation match. Test is optional."
     );
     let yaml = data::yaml(&keys, &splits);
-    data::check_yaml(&root, &keys, &splits)?;
+    data::check_yaml(root, &keys, &splits)?;
     emit("data.yaml", yaml.as_bytes())?;
     digest.update(yaml.as_bytes());
     Ok(Manifest {

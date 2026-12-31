@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -58,14 +58,21 @@ fn bounds(mask: &Mask) -> BTreeMap<u16, Bounds> {
     result
 }
 
-fn receipt_path(job: &Path, mid: u32, view: u64) -> Result<(PathBuf, Option<Value>)> {
+struct Receipt {
+    recording: PathBuf,
+    source: PathBuf,
+    selection: Option<Value>,
+    depth: bool,
+}
+
+fn receipt_path(job: &Path, mid: u32, view: u64) -> Result<Receipt> {
     let wave = job.join(format!("waves/{mid}"));
-    let work = if wave.join("work").is_dir() {
-        wave.as_path()
+    let recording = if wave.join("work").is_dir() {
+        wave
     } else {
-        job
-    }
-    .join("work");
+        job.to_owned()
+    };
+    let work = recording.join("work");
     let plan = work.join(format!("cameras-{mid}.json"));
     if !plan.try_exists()? {
         let path = format!("{mid}/view-{view:06}");
@@ -89,7 +96,13 @@ fn receipt_path(job: &Path, mid: u32, view: u64) -> Result<(PathBuf, Option<Valu
             !batch.join("batch.json").try_exists()?,
             "Missing original camera plan"
         );
-        return Ok((batch.join(path), None));
+        let source = batch.join(path);
+        return Ok(Receipt {
+            recording,
+            depth: source.join("capture").try_exists()?,
+            source,
+            selection: None,
+        });
     }
     let list = read(&plan)?;
     let ids = list["ids"].as_array().context("Missing recorded views")?;
@@ -110,10 +123,12 @@ fn receipt_path(job: &Path, mid: u32, view: u64) -> Result<(PathBuf, Option<Valu
             && settings.get("render_classes") == list.get("render_classes"),
         "Changed batch plan"
     );
-    Ok((
-        batch.join(format!("{mid}/view-{view:06}")),
-        settings.get("render_classes").cloned(),
-    ))
+    Ok(Receipt {
+        recording,
+        source: batch.join(format!("{mid}/view-{view:06}")),
+        selection: settings.get("render_classes").cloned(),
+        depth: true,
+    })
 }
 
 fn check_pixels(
@@ -243,7 +258,7 @@ fn labels(
     mask: &Mask,
     lines: &str,
     size: u32,
-    original: &[Value],
+    unlabelled: &[&Value],
 ) -> Result<usize> {
     let objects = row["objects"]
         .as_array()
@@ -294,10 +309,7 @@ fn labels(
             "Changed state proposal"
         );
     }
-    for obj in original
-        .iter()
-        .filter(|o| !keys.iter().any(|key| o["class"] == *key))
-    {
+    for obj in unlabelled {
         let id: u16 = serde_json::from_value(obj["id"].clone())?;
         let found = ids.remove(&id).context("Missing original object")?;
         ensure!(
@@ -309,30 +321,24 @@ fn labels(
     Ok(objects.len())
 }
 
-fn depth_check(
-    capture: &Path,
-    row: &Value,
-    study: &Value,
-    mask: &Mask,
-    required: Option<&str>,
-    selection: Option<&Value>,
-) -> Result<BTreeSet<String>> {
-    let frame_file = capture.join("frame.json");
-    let visibility = capture.join("visibility.json");
-    let frame = read(&frame_file)?;
+fn read_capture(capture: &Path, row: &Value, study: &Value) -> Result<(Proof, Vec<u8>)> {
+    let frame_file = fs::read(capture.join("frame.json"))?;
+    let visibility = fs::read(capture.join("visibility.json"))?;
+    let frame: Value = serde_json::from_slice(&frame_file)?;
     data::check_free_camera(&frame)?;
     let source = &frame["source"];
-    let receipt = read(&visibility)?;
+    let receipt: Value = serde_json::from_slice(&visibility)?;
+    let png = fs::read(capture.join("frame.png"))?;
     ensure!(
-        study["capture"]["sha256"] == sha(&frame_file)?
+        study["capture"]["sha256"] == data::hash(&frame_file)
             && source["match"] == row["match"]
             && source["view"] == row["view"]
             && source["tick"] == row["tick"]
             && source["recording"] == row["recording"]
             && frame["frame"]["camera"] == row["camera"]
-            && frame["visibility_sha256"] == sha(&visibility)?
+            && frame["visibility_sha256"] == data::hash(&visibility)
             && frame["png_sha256"] == study["image"]
-            && study["image"] == sha(&capture.join("frame.png"))?
+            && study["image"] == data::hash(&png)
             && receipt["color_patches"] == study["color_patches"],
         "Original capture differs from the review"
     );
@@ -342,6 +348,17 @@ fn depth_check(
         &proof.passes,
         serde_json::from_value(frame["endpoint_checks"].clone())?,
     )?;
+    Ok((proof, png))
+}
+
+fn depth_check(
+    capture: &Path,
+    proof: &Proof,
+    study: &Value,
+    mask: &Mask,
+    required: Option<&str>,
+    selection: Option<&Value>,
+) -> Result<BTreeSet<String>> {
     let active = proof
         .actors
         .iter()
@@ -349,19 +366,63 @@ fn depth_check(
         .map(|a| a.entity)
         .collect::<Vec<_>>();
     let depth = client_depth::restore(&capture.join("depth"), &proof.passes, &active, 1280, 720)?;
-    check_pixels(study, &proof, &depth, mask, required, selection)
+    check_pixels(study, proof, &depth, mask, required, selection)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+enum LabelScope {
+    SelectedBeforeDraw,
+    Legacy,
+    PendingExpansion,
+}
+
+#[path = "retained.rs"]
+mod retained;
+
 #[derive(Default)]
-struct Checked {
+struct Checked<'a> {
+    saved: Option<&'a retained::Retained>,
     frames: usize,
     boxes: usize,
     depth_frames: usize,
     other_frames: usize,
+    review_rows: usize,
     hidden: BTreeSet<String>,
+    original_keys: BTreeMap<PathBuf, Vec<String>>,
 }
 
-impl Checked {
+impl Checked<'_> {
+    fn legacy_classes(
+        &mut self,
+        job: &Path,
+        recording: PathBuf,
+        keys: &[String],
+    ) -> Result<&[String]> {
+        let single_job = recording == job;
+        match self.original_keys.entry(recording) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let base = entry.key();
+                let folder = if base.join("for-review/review-classes.json").is_file() {
+                    "for-review"
+                } else {
+                    "dataset"
+                };
+                let old = crate::ledger::keys(&base.join(folder))?;
+                let valid = if single_job {
+                    keys.starts_with(&old)
+                } else {
+                    old.iter().all(|key| keys.contains(key))
+                };
+                ensure!(
+                    valid,
+                    "Original class IDs differ from the expanded registry"
+                );
+                Ok(entry.insert(old))
+            }
+        }
+    }
+
     fn frame(
         &mut self,
         job: &Path,
@@ -369,7 +430,7 @@ impl Checked {
         keys: &[String],
         row: &Value,
         required: Option<&str>,
-        targeted: bool,
+        scope: LabelScope,
     ) -> Result<()> {
         if row.get("mask").is_none() {
             ensure!(
@@ -377,6 +438,9 @@ impl Checked {
                 "Missing ID mask reference"
             );
             self.other_frames += 1;
+            if row.get("objects").is_none() && row["boxes"].is_array() {
+                self.review_rows += 1;
+            }
             return Ok(());
         }
         let mid: u32 = serde_json::from_value(row["match"].clone())?;
@@ -388,20 +452,25 @@ impl Checked {
             .filter(|s| data::split_ok(s))
             .context("Unknown split")?;
         ensure!(row["id"] == id, "Unexpected replay frame name");
-        let (source, selection) = receipt_path(job, mid, view)?;
+        let Receipt {
+            recording,
+            source,
+            selection,
+            depth,
+        } = receipt_path(job, mid, view)?;
         ensure!(
-            !targeted || selection.is_some(),
+            scope != LabelScope::SelectedBeforeDraw || selection.is_some(),
             "Missing original pre-draw selection"
         );
         let review = source.join("review");
-        let client = review.join("client.json");
-        let ids = review.join("ids.png");
-        let doc = read(&client)?;
+        let client = fs::read(review.join("client.json"))?;
+        let ids = fs::read(review.join("ids.png"))?;
+        let doc: Value = serde_json::from_slice(&client)?;
         let study = &doc["study"];
         ensure!(
-            sha(&client)? == row["review"]
+            data::hash(&client) == row["review"]
                 && doc["mask"] == row["mask"]
-                && sha(&ids)? == row["mask"]
+                && data::hash(&ids) == row["mask"]
                 && study["group"] == format!("match-{mid}")
                 && study["tick"] == tick
                 && study["recording"] == row["recording"]
@@ -421,16 +490,20 @@ impl Checked {
                 "Unselected object in original review"
             );
         }
-        let wanted = objects
+        let captured = if scope == LabelScope::PendingExpansion && selection.is_none() {
+            self.legacy_classes(job, recording, keys)?
+        } else {
+            keys
+        };
+        let (wanted, unlabelled): (Vec<_>, Vec<_>) = objects
             .iter()
-            .filter(|obj| keys.iter().any(|k| obj["class"] == *k))
-            .collect::<Vec<_>>();
+            .partition(|obj| captured.iter().any(|k| obj["class"] == *k));
         ensure!(
             row["objects"] == json!(wanted),
             "Objects differ from the original review"
         );
-        let image = root.join("images").join(split).join(format!("{id}.png"));
-        let (w, h) = image::image_dimensions(&image)?;
+        let image = fs::read(root.join("images").join(split).join(format!("{id}.png")))?;
+        let (w, h) = crate::dataset::png_size(&image)?;
         let digest = match (w, h) {
             (320, 320) => &doc["views"][0],
             (640, 640) => &doc["views"][1],
@@ -438,24 +511,42 @@ impl Checked {
             _ => anyhow::bail!("Unrecognized image dimensions"),
         };
         ensure!(
-            *digest == row["image"] && row["image"] == sha(&image)?,
+            *digest == row["image"] && row["image"] == data::hash(&image),
             "Training image differs from the review"
         );
         ensure!(
-            image::image_dimensions(&ids)? == (1280, 720),
+            crate::dataset::png_size(&ids)? == (1280, 720),
             "Expected a 1280 by 720 ID mask"
         );
-        let original = image::open(&ids)?;
+        let capture = source.join("capture");
+        let evidence = if depth || required.is_some() {
+            Some(read_capture(&capture, row, study)?)
+        } else {
+            None
+        };
+        let text = fs::read_to_string(root.join("labels").join(split).join(format!("{id}.txt")))?;
+        let entry = if let (Some(saved), Some((proof, _))) = (self.saved, &evidence) {
+            let inputs = serde_json::to_vec(&(row, keys, &text, &selection, scope, required))?;
+            let entry = saved.entry(&source, mid, &id, &inputs).ok();
+            if let Some(record) = &entry
+                && record.matches(&capture.join("depth"), &proof.passes)?
+            {
+                return Ok(());
+            }
+            entry
+        } else {
+            None
+        };
+        let original = image::load_from_memory_with_format(&ids, image::ImageFormat::Png)?;
         let mask = original
             .as_luma16()
             .context("Expected single-channel 16-bit pixel IDs")?;
-        let capture = source.join("capture");
-        if selection.is_some() || required.is_some() || targeted || capture.try_exists()? {
+        if let Some((proof, png)) = evidence {
             let hidden = std::thread::scope(|scope| -> Result<_> {
-                let pixels = std::thread::Builder::new().spawn_scoped(scope, || {
-                    crate::dataset::training_pixels_match(&capture, &image, w)
-                })?;
-                let depth = depth_check(&capture, row, study, mask, required, selection.as_ref());
+                let pixels = std::thread::Builder::new()
+                    .spawn_scoped(scope, || crate::dataset::pixels_match(&png, &image, w))?;
+                let depth =
+                    depth_check(&capture, &proof, study, mask, required, selection.as_ref());
                 let matched = pixels
                     .join()
                     .map_err(|_| anyhow::anyhow!("Training pixel check stopped"))??;
@@ -465,9 +556,23 @@ impl Checked {
             self.hidden.extend(hidden);
             self.depth_frames += 1;
         }
-        let text = fs::read_to_string(root.join("labels").join(split).join(format!("{id}.txt")))?;
-        self.boxes += labels(row, keys, mask, &text, w, objects)?;
+        self.boxes += labels(row, keys, mask, &text, w, &unlabelled)?;
+        if let Some(entry) = entry {
+            let _ = entry.save();
+        }
         self.frames += 1;
+        Ok(())
+    }
+
+    fn check_delivery(&self, root: &Path, job: &Path) -> Result<()> {
+        ensure!(
+            self.other_frames == 0
+                || (self.other_frames == self.review_rows
+                    && root.parent() == Some(job.join("revisions").as_path())
+                    && root.join("revision.json").is_file()
+                    && !root.join("report.json").try_exists()?),
+            "Missing original free camera evidence"
+        );
         Ok(())
     }
 }
@@ -527,7 +632,9 @@ pub(crate) fn trap_absent(root: &Path, report: &Value) -> Result<bool> {
         }
         let mid = serde_json::from_value(row["match"].clone())?;
         let view = row["view"].as_u64().context("Missing original view")?;
-        let (source, selection) = receipt_path(job, mid, view)?;
+        let Receipt {
+            source, selection, ..
+        } = receipt_path(job, mid, view)?;
         if selection.as_ref() != Some(classes) {
             return Ok(false);
         }
@@ -539,7 +646,7 @@ pub(crate) fn trap_absent(root: &Path, report: &Value) -> Result<bool> {
         {
             return Ok(false);
         }
-        checked.frame(job, root, &keys, &row, None, true)?;
+        checked.frame(job, root, &keys, &row, None, LabelScope::SelectedBeforeDraw)?;
     }
     let Some(events) = crate::events::inventory(root, report)? else {
         return Ok(false);
@@ -570,30 +677,138 @@ pub(crate) fn trap_absent(root: &Path, report: &Value) -> Result<bool> {
     Ok(checked.depth_frames > 0 || !events.is_empty())
 }
 
-pub fn verify(job: &Path, required: Option<&str>) -> Result<Value> {
-    let root = data::dataset(job);
-    let base = if job == root && (job.ends_with("dataset") || job.ends_with("for-review")) {
-        job.parent().unwrap_or(job)
-    } else if job.parent().is_some_and(|p| p.ends_with("revisions")) {
-        job.parent().and_then(Path::parent).unwrap_or(job)
+fn owner(root: &Path) -> &Path {
+    if root.ends_with("dataset") || root.ends_with("for-review") {
+        root.parent().unwrap_or(root)
+    } else if root.parent().is_some_and(|p| p.ends_with("revisions")) {
+        root.parent().and_then(Path::parent).unwrap_or(root)
     } else {
-        job
+        root
+    }
+}
+
+/// Run a read or a private staging write. Publish only after both checks pass.
+pub(crate) fn alongside<T>(
+    verify: impl FnOnce() -> Result<()> + Send,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    std::thread::scope(|scope| {
+        let task = std::thread::Builder::new().spawn_scoped(scope, verify)?;
+        let result = operation();
+        task.join()
+            .map_err(|_| anyhow::anyhow!("Retained mask check stopped"))??;
+        result
+    })
+}
+
+pub fn verify_stage(root: &Path, job: &Path) -> Result<()> {
+    let count = if let Ok(saved) = retained::Retained::open(root, job) {
+        check_retained_rows(root, job, &saved)?
+    } else {
+        let checked = check_rows(root, job, None)?;
+        checked.check_delivery(root, job)?;
+        checked.frames + checked.other_frames
     };
+    crate::dataset::check_pair_inventory(root, count)
+}
+
+fn check_retained_rows(root: &Path, job: &Path, saved: &retained::Retained) -> Result<usize> {
+    let (keys, label_scope) = settings(root)?;
+    let rows = std::sync::Mutex::new(crate::dataset::rows(root)?);
+    std::thread::scope(|scope| -> Result<usize> {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || std::sync::LazyLock::force(&retained::PROGRAM))?;
+        let work = || -> Result<usize> {
+            let mut count = 0;
+            let mut checked = Checked {
+                saved: Some(saved),
+                ..Checked::default()
+            };
+            loop {
+                let Some(row) = rows
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Mask check stopped"))?
+                    .next()
+                else {
+                    break;
+                };
+                let row = row?;
+                checked
+                    .frame(job, root, &keys, &row, None, label_scope)
+                    .with_context(|| format!("Mask check failed for {}", row["id"]))?;
+                count += 1;
+            }
+            checked.check_delivery(root, job)?;
+            Ok(count)
+        };
+        let threads = (0..3)
+            .map(|_| std::thread::Builder::new().spawn_scoped(scope, work))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut count = work()?;
+        for t in threads {
+            count += t
+                .join()
+                .map_err(|_| anyhow::anyhow!("Mask check stopped"))??;
+        }
+        Ok(count)
+    })
+}
+
+pub fn verify_retained(root: &Path) -> Result<()> {
+    let resolved = root.canonicalize()?;
+    let root = resolved.as_path();
+    let base = owner(root);
+    if base != root
+        && (base.join("job.json").try_exists()?
+            || base.join("work").try_exists()?
+            || base.join("collection.json").try_exists()?
+            || base.join("waves").try_exists()?)
+    {
+        verify_stage(root, base)?;
+    }
+    Ok(())
+}
+
+fn settings(root: &Path) -> Result<(Vec<String>, LabelScope)> {
     let keys: Vec<String> = serde_json::from_value(read(&root.join("classes.json"))?)?;
     let report = root.join("report.json");
     let map = root.join("id-map.json");
+    let map = if map.try_exists()? {
+        read(&map)?
+    } else {
+        Value::Null
+    };
     let targeted = if report.try_exists()? {
         read(&report)?.get("render_classes").is_some()
     } else {
-        map.try_exists()? && read(&map)?["capture"]["filtered"] == true
+        map["capture"]["filtered"] == true
     };
+    let scope = if targeted {
+        LabelScope::SelectedBeforeDraw
+    } else if map["review_required"] == true {
+        LabelScope::PendingExpansion
+    } else {
+        LabelScope::Legacy
+    };
+    Ok((keys, scope))
+}
+
+fn check_rows(root: &Path, base: &Path, required: Option<&str>) -> Result<Checked<'static>> {
+    let (keys, label_scope) = settings(root)?;
     let mut checked = Checked::default();
-    for line in BufReader::new(fs::File::open(root.join("audit.jsonl"))?).lines() {
-        let row: Value = serde_json::from_str(&line?)?;
+    for row in crate::dataset::rows(root)? {
+        let row = row?;
         checked
-            .frame(base, &root, &keys, &row, required, targeted)
+            .frame(base, root, &keys, &row, required, label_scope)
             .with_context(|| format!("Mask check failed for {}", row["id"]))?;
     }
+    Ok(checked)
+}
+
+pub fn verify(job: &Path, required: Option<&str>) -> Result<Value> {
+    let root = data::dataset(job);
+    let base = if job == root { owner(job) } else { job };
+    let checked = check_rows(&root, base, required)?;
     ensure!(
         checked.frames > 0,
         "Choose a Studio job with retained free camera ID masks"

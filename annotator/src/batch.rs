@@ -47,29 +47,26 @@ pub struct Selection {
 
 pub fn selection(names: &[String]) -> Result<Selection> {
     let base: Vec<String> = serde_json::from_str(include_str!("../../studio/classes.json"))?;
-    let catalogue = studio::entities();
-    let automatic: Vec<_> = catalogue
-        .iter()
-        .filter(|r| r.2)
-        .map(|r| r.0.clone())
-        .collect();
+    let automatic: Vec<String> =
+        serde_json::from_value(crate::targets::contract()["measured"].take())?;
     let requested = match names {
         [k] if k == "*" => base.clone(),
         [k] if k == "all" => automatic.clone(),
-        [k] if k == "everything" => catalogue.iter().map(|r| r.0.clone()).collect(),
+        [k] if k == "everything" => studio::entities().iter().map(|r| r.0.clone()).collect(),
         _ => names.to_vec(),
     };
-    let known: BTreeSet<_> = catalogue.iter().map(|r| &r.0).collect();
     let unique: BTreeSet<_> = requested.iter().collect();
-    ensure!(
-        !requested.is_empty() && requested.len() == unique.len() && unique.is_subset(&known),
-        "Unknown or repeated class"
-    );
     let measured: Vec<_> = automatic
         .into_iter()
         .filter(|k| unique.contains(k))
         .collect();
     let review = measured.len() != requested.len();
+    ensure!(
+        !requested.is_empty()
+            && requested.len() == unique.len()
+            && (!review || unique.is_subset(&studio::entities().iter().map(|r| &r.0).collect())),
+        "Unknown or repeated class"
+    );
     let extras = measured
         .iter()
         .filter(|k| !base.contains(k))
@@ -640,11 +637,11 @@ pub(crate) fn execute_with_targets(
         None
     };
     let out = dest.unwrap_or_else(|| temporary.as_ref().unwrap().path());
-    if dest.is_some()
-        && out.join("job.json").exists()
-        && crate::data::dataset(out).join("classes.json").exists()
-    {
-        let mut prior = read(&out.join("job.json"))?;
+    let jobfile = out.join("job.json");
+    let active = out.join("active.json").try_exists()?;
+    let classes = crate::data::dataset(out).join("classes.json");
+    if dest.is_some() && (active || (jobfile.try_exists()? && classes.try_exists()?)) {
+        let mut prior = read(&jobfile)?;
         apply_storage_limits(&mut prior, &value)?;
         let changed = prior["classes"] != value["classes"];
         prior["classes"] = value["classes"].clone();
@@ -652,14 +649,13 @@ pub(crate) fn execute_with_targets(
             prior == value,
             "Only class selection and storage limits can change in an existing job"
         );
-        if changed || crate::ledger::active(out).is_some() {
+        if changed || active {
             return crate::ledger::expand(profile, out);
         }
     }
     let _job = lock(out)?;
     let work = out.join("work");
     let result = out.join(if keys.review { "for-review" } else { "dataset" });
-    let jobfile = out.join("job.json");
     ensure!(
         jobfile.exists() || (!work.exists() && !result.exists()),
         "Choose a fresh job folder"
@@ -714,10 +710,17 @@ pub(crate) fn execute_with_targets(
             "Changed renderer receipt"
         );
         ensure!(
-            read(&result.join("classes.json"))? == json!(keys.measured)
-                && dataset::verify(&result, draw && !keys.review)?["size"] == job.size,
+            read(&result.join("classes.json"))? == json!(keys.measured),
             "Changed export"
         );
+        let masks = || crate::mask_check::verify_stage(&result, out);
+        let verified = if draw && !keys.review {
+            masks()?;
+            dataset::verify(&result, true)?
+        } else {
+            crate::mask_check::alongside(masks, || dataset::verify(&result, false))?
+        };
+        ensure!(verified["size"] == job.size, "Changed export");
         return Ok(result);
     }
     fs::create_dir_all(&work)?;
@@ -832,6 +835,7 @@ pub(crate) fn execute_with_targets(
             targeted.then_some(&keys.requested),
         )?;
         dataset::verify(stage.path(), draw && !keys.review)?;
+        crate::mask_check::verify_stage(stage.path(), out)?;
         fs::rename(stage.path(), &result)?;
     }
     Ok(result)
@@ -925,6 +929,21 @@ fn missing_targets_in_the_background_must_be_clear_and_stable() -> Result<()> {
     let old = dir.path().join("cameras-2.json");
     save(&old, &json!({"ids":[0]}))?;
     assert!(camera_needs(&old, &needs, &keys)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn automatic_class_ids_match_the_full_catalogue() -> Result<()> {
+    let measured: Vec<_> = studio::entities()
+        .iter()
+        .filter(|r| r.2)
+        .map(|r| r.0.clone())
+        .collect();
+    assert_eq!(selection(&["all".into()])?.requested, measured);
+    let subset = selection(&["hero_52".into(), "hero_1".into()])?;
+    assert_eq!(subset.measured, ["hero_1", "hero_52"]);
+    assert!(!subset.review);
+    assert!(selection(&["hero_1".into(), "unknown_class".into()]).is_err());
     Ok(())
 }
 

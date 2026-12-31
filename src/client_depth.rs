@@ -1,3 +1,4 @@
+#[cfg(test)]
 use crate::install::sha;
 use anyhow::{Context, Result, ensure};
 use flate2::{Decompress, FlushDecompress, Status};
@@ -37,14 +38,24 @@ pub(super) fn check_timeline(schema: u32, passes: &[Pass], checks: usize) -> Res
     Ok(())
 }
 
+impl Pass {
+    pub(super) fn compressed(&self, path: &Path, size: usize) -> Result<Vec<u8>> {
+        let file = path.symlink_metadata()?;
+        ensure!(
+            file.is_file() && file.len() <= size as u64 + 65536,
+            "Unexpected compressed depth file"
+        );
+        let z = fs::read(path)?;
+        ensure!(
+            format!("{:x}", Sha256::digest(&z)) == self.z_sha256,
+            "Unexpected compressed depth file"
+        );
+        Ok(z)
+    }
+}
+
 fn sample(path: &Path, record: &Pass, size: usize, base: Option<&[u8]>) -> Result<Vec<u8>> {
-    ensure!(
-        path.symlink_metadata()?.is_file()
-            && fs::metadata(path)?.len() <= size as u64 + 65536
-            && sha(path)? == record.z_sha256,
-        "Unexpected compressed depth file"
-    );
-    let z = fs::read(path)?;
+    let z = record.compressed(path, size)?;
     let mut raw = vec![0; size];
     let mut decoder = Decompress::new(true);
     let status = decoder.decompress(&z, &mut raw, FlushDecompress::Finish)?;
