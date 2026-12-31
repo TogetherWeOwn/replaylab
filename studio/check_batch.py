@@ -813,6 +813,24 @@ def check():
         assert read(checkpoint)["done"] == [10]
         assert read(recovery / "waves/10/job.json")["budget_gib"] == 70
         assert read(recovery / "waves/10/job.json")["reserve_gib"] == 2
+        active = recovery / "active.json"
+        published = (sha(checkpoint), sha(active))
+        for _ in range(2):
+            assert json.loads(run(*resume))["reason"] == "complete"
+        frame = recovery / "waves/10/work/10-00000/10/view-000001/capture/frame.png"
+        original_frame = frame.read_bytes()
+        original_times = frame.stat()
+        frame.unlink()
+        run(*resume, valid=False)
+        assert (sha(checkpoint), sha(active)) == published
+        other_frame = dest / "work/20-00000/20/view-000001/capture/frame.png"
+        frame.write_bytes(other_frame.read_bytes())
+        os.utime(frame, ns=(original_times.st_atime_ns, original_times.st_mtime_ns))
+        run(*resume, valid=False)
+        assert (sha(checkpoint), sha(active)) == published
+        frame.write_bytes(original_frame)
+        assert json.loads(run(*resume))["reason"] == "complete"
+        assert (sha(checkpoint), sha(active)) == published
         wrong = root / "library/22/22.dem"
         wrong.parent.mkdir()
         wrong.write_bytes((root / "library/20/20.dem").read_bytes().replace(b"6965", b"6962"))

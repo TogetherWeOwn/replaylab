@@ -733,6 +733,7 @@ impl Collect {
                 .any(|r| r == "capture");
             if !publishing && stats["complete"] == true {
                 break if waiting.is_empty() {
+                    crate::mask_check::verify_retained(&data::dataset(job))?;
                     "complete"
                 } else {
                     "review"
